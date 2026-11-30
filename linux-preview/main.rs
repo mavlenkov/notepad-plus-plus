@@ -14,6 +14,7 @@ use messages::*;
 mod encoding;
 mod search;
 mod search_results;
+mod sort_lines;
 mod summary;
 use encoding::Encoding;
 
@@ -24,6 +25,16 @@ type Load = extern "C" fn(View, *const c_char, *mut DocumentInfo) -> *const c_ch
 type Restore =
     extern "C" fn(View, *const u8, usize, Encoding, u32, *mut DocumentInfo) -> *const c_char;
 type Save = extern "C" fn(View, *mut c_void, *mut DocumentInfo, bool) -> *const c_char;
+type SortLines = unsafe extern "C" fn(
+    *const *const c_char,
+    *const usize,
+    usize,
+    u32,
+    bool,
+    usize,
+    usize,
+    *mut usize,
+) -> isize;
 
 #[repr(C)]
 struct DocumentInfo {
@@ -41,6 +52,7 @@ unsafe extern "C" {
         search: Search,
         matches: search_results::FindMatches,
         stats: extern "C" fn(View, *mut summary::DocumentStats) -> bool,
+        sort: SortLines,
     ) -> i32;
     fn send_message(view: View, id: u32, value: usize, data: isize) -> isize;
     fn install_document(view: View, bytes: *const u8, length: usize) -> bool;
@@ -217,6 +229,44 @@ extern "C" fn save_document(
     ptr::null()
 }
 
+// C++ owns all slices for the duration of the call. Return an index for each
+// output line, or the zero-based input line that could not be sorted.
+unsafe extern "C" fn sort_line_order(
+    data: *const *const c_char,
+    lengths: *const usize,
+    count: usize,
+    kind: u32,
+    descending: bool,
+    first_column: usize,
+    last_column: usize,
+    output: *mut usize,
+) -> isize {
+    if count == 0 {
+        return -1;
+    }
+    let data = unsafe { slice::from_raw_parts(data, count) };
+    let lengths = unsafe { slice::from_raw_parts(lengths, count) };
+    let mut lines = Vec::with_capacity(count);
+    for (i, (&ptr, &len)) in data.iter().zip(lengths).enumerate() {
+        let bytes = if len == 0 {
+            &[]
+        } else {
+            unsafe { slice::from_raw_parts(ptr.cast::<u8>(), len) }
+        };
+        match std::str::from_utf8(bytes) {
+            Ok(text) => lines.push(text),
+            Err(_) => return i as isize,
+        }
+    }
+    match sort_lines::order(&lines, kind, descending, (first_column, last_column)) {
+        Ok(order) => {
+            unsafe { slice::from_raw_parts_mut(output, count) }.copy_from_slice(&order);
+            -1
+        }
+        Err(line) => line as isize,
+    }
+}
+
 fn main() {
     let mut args: Vec<_> = std::env::args_os()
         .map(|value| {
@@ -240,6 +290,7 @@ fn main() {
             search::execute,
             search_results::enumerate,
             summary::collect,
+            sort_line_order,
         )
     });
 }

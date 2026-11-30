@@ -50,6 +50,8 @@
 #include "find-dialog.h"
 #include "folding.h"
 #include "languages.h"
+#include "line-sort.h"
+#include "locale-sort.h"
 #include "navigation.h"
 #include "recent-files.h"
 #include "search-results.h"
@@ -263,7 +265,7 @@ QString fileKey(const QString &path)
 class PreviewWindow final : public QMainWindow
 {
 public:
-	PreviewWindow(Load load, Restore restore, Save save, Search search, FindMatches matches, CollectStats stats);
+	PreviewWindow(Load load, Restore restore, Save save, Search search, FindMatches matches, CollectStats stats, NppLineSort::Sort sort);
 	bool addDocument(Source source, const QString &path = {}, DocumentPage *replaced = nullptr, const SessionStore::Entry *entry = nullptr);
 	void openPaths(const QStringList &paths);
 	bool startSession(bool bypass, bool demo);
@@ -280,6 +282,7 @@ private:
 	Search _search;
 	FindMatches _matches;
 	CollectStats _stats;
+	NppLineSort::Sort _sort;
 	SearchResults *_results;
 	ViewOptions *_viewOptions;
 	UpstreamMenu _menus;
@@ -1519,6 +1522,10 @@ void PreviewWindow::addEditMenu()
 			}
 			updateActiveInfo(currentDocument());
 		});
+	for (int id : NppLineSort::commandIds)
+		onCommand(id, [this, id] { NppLineSort::execute(*currentDocument(), id, _sort); });
+	for (int id : {IDM_EDIT_SORTLINES_LOCALE_ASCENDING, IDM_EDIT_SORTLINES_LOCALE_DESCENDING})
+		onCommand(id, [this, id] { NppLocaleSort::execute(*currentDocument(), id == IDM_EDIT_SORTLINES_LOCALE_DESCENDING); });
 	for (int id : NppEdit::commandIds)
 		onCommand(id, [this, id] { NppEdit::execute(*currentDocument(), id); });
 	for (int id : {IDM_EDIT_FULLPATHTOCLIP, IDM_EDIT_FILENAMETOCLIP, IDM_EDIT_CURRENTDIRTOCLIP})
@@ -1541,7 +1548,9 @@ void PreviewWindow::updateReadOnlyActions(DocumentPage *page)
 	_menus.command(IDM_EDIT_TOGGLEREADONLY)->setChecked(!writable);
 	for (int id : NppEdit::commandIds)
 		_menus.command(id)->setEnabled(writable);
-	for (int id : {IDM_EDIT_CUT, IDM_EDIT_DELETE, IDM_FORMAT_TODOS, IDM_FORMAT_TOUNIX, IDM_FORMAT_TOMAC,
+	for (int id : NppLineSort::commandIds)
+		_menus.command(id)->setEnabled(writable);
+	for (int id : {IDM_EDIT_CUT, IDM_EDIT_DELETE, IDM_EDIT_SORTLINES_LOCALE_ASCENDING, IDM_EDIT_SORTLINES_LOCALE_DESCENDING, IDM_FORMAT_TODOS, IDM_FORMAT_TOUNIX, IDM_FORMAT_TOMAC,
 		IDM_FORMAT_CONV2_AS_UTF_8, IDM_FORMAT_CONV2_UTF_8, IDM_FORMAT_CONV2_UTF_16LE, IDM_FORMAT_CONV2_UTF_16BE})
 		_menus.command(id)->setEnabled(writable);
 }
@@ -1858,8 +1867,8 @@ void PreviewWindow::addLanguageActions()
 	}
 }
 
-PreviewWindow::PreviewWindow(Load load, Restore restore, Save save, Search search, FindMatches matches, CollectStats stats) :
-	_load(load), _restore(restore), _save(save), _search(search), _matches(matches), _stats(stats), _menus(menuBar())
+PreviewWindow::PreviewWindow(Load load, Restore restore, Save save, Search search, FindMatches matches, CollectStats stats, NppLineSort::Sort sort) :
+	_load(load), _restore(restore), _save(save), _search(search), _matches(matches), _stats(stats), _sort(sort), _menus(menuBar())
 {
 	onCommand(IDM_FILE_NEW, [this] { addDocument(Source::Untitled); });
 	onCommand(IDM_FILE_OPEN, &PreviewWindow::openFiles);
@@ -1994,11 +2003,11 @@ PreviewWindow::PreviewWindow(Load load, Restore restore, Save save, Search searc
 }
 }
 
-extern "C" int open_window(int argc, char **argv, Load load, Restore restore, Save save, Search search, FindMatches matches, CollectStats stats)
+extern "C" int open_window(int argc, char **argv, Load load, Restore restore, Save save, Search search, FindMatches matches, CollectStats stats, NppLineSort::Sort sort)
 {
 	QApplication app(argc, argv);
 	app.setWindowIcon(QIcon(":/app/npp.ico"));
-	PreviewWindow window(load, restore, save, search, matches, stats);
+	PreviewWindow window(load, restore, save, search, matches, stats, sort);
 	QStringList paths;
 	bool parseOptions = true, demo = false, noSession = false, openSession = false;
 	for (const auto &arg : app.arguments().mid(1))
