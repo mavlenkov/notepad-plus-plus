@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <limits>
 #include <memory>
 #include <utility>
@@ -5,6 +6,7 @@
 #include <QAction>
 #include <QApplication>
 #include <QCheckBox>
+#include <QClipboard>
 #include <QCloseEvent>
 #include <QDialog>
 #include <QDir>
@@ -38,14 +40,17 @@
 #include "Lexilla.h"
 
 namespace {
+enum class Encoding : unsigned { Utf8, Utf8Bom, Utf16Le, Utf16Be };
+constexpr const char *encodingNames[] = {"UTF-8", "UTF-8 BOM", "UTF-16 LE BOM", "UTF-16 BE BOM"};
+
 struct DocumentInfo
 {
 	const char *endings;
-	bool utf8Bom;
+	Encoding encoding;
 };
 
 using Load = const char *(*)(void *, const char *, bool, DocumentInfo *);
-using Save = const char *(*)(void *, void *, DocumentInfo *);
+using Save = const char *(*)(void *, void *, DocumentInfo *, bool);
 using Search = const char *(*)(void *, unsigned, unsigned, unsigned, const char *, const char *, intptr_t *);
 
 bool usesRustLexer(const QString &path)
@@ -133,13 +138,13 @@ extern "C" bool install_document(void *view, const char *bytes, size_t length, b
 	return true;
 }
 
-extern "C" bool commit_utf8(void *destination, const char *bytes, size_t length, bool bom)
+extern "C" bool commit_bytes(void *destination, const char *bytes, size_t length, const char *prefix, size_t prefixLength)
 {
 	auto &file = *static_cast<QSaveFile *>(destination);
 	file.setDirectWriteFallback(false);
 	if (!file.open(QIODevice::WriteOnly))
 		return false;
-	if (bom && file.write("\xEF\xBB\xBF", 3) != 3)
+	if (prefixLength && file.write(prefix, prefixLength) != static_cast<qint64>(prefixLength))
 		return false;
 	const auto size = static_cast<qint64>(length);
 	if (size && file.write(bytes, size) != size)
@@ -149,6 +154,7 @@ extern "C" bool commit_utf8(void *destination, const char *bytes, size_t length,
 
 namespace {
 enum class Source { Example, Untitled, File };
+enum class CloseChoice { Ask, Save, Discard };
 constexpr auto saveAllConfirmation = "SaveAllConfirm";
 
 class DocumentPage final : public ScintillaEditBase
@@ -160,6 +166,7 @@ public:
 	int _number = 0;
 	QString _path;
 	DocumentInfo _info{};
+	Encoding _savedEncoding = Encoding::Utf8;
 	bool _rust = false;
 
 	QString name() const
@@ -190,7 +197,7 @@ public:
 		return _source == Source::Untitled && !isDirty() && send(SCI_GETLENGTH) == 0;
 	}
 
-	bool isDirty() const { return send(SCI_GETMODIFY) != 0; }
+	bool isDirty() const { return send(SCI_GETMODIFY) || _info.encoding != _savedEncoding; }
 
 	void setRustLexer(bool rust)
 	{
@@ -264,8 +271,11 @@ private:
 	bool saveDocument(DocumentPage *page);
 	void saveAll();
 	bool saveAs(DocumentPage *page);
-	bool writeFile(DocumentPage *page, const QString &path);
-	bool mayClose(DocumentPage *page);
+	bool writeFile(DocumentPage *page, const QString &path, bool copy = false);
+	bool mayClose(DocumentPage *page, CloseChoice *remaining = nullptr);
+	void closeGroup(int command);
+	void reloadFile();
+	void updateEditActions();
 	void closeTab(int index);
 	void removePage(DocumentPage *page);
 };
@@ -327,7 +337,7 @@ void PreviewWindow::updateActiveInfo(DocumentPage *page)
 	_menus.command(IDM_LANG_RUST)->setChecked(page->_rust);
 	_menus.command(IDM_LANG_TEXT)->setChecked(!page->_rust);
 	_format->setText(tr("%1  ·  %2  ·  %3").arg(page->_rust ? "Rust" : "Текст",
-		page->_info.utf8Bom ? "UTF-8 BOM" : "UTF-8", QString::fromUtf8(page->_info.endings)));
+		encodingNames[static_cast<unsigned>(page->_info.encoding)], QString::fromUtf8(page->_info.endings)));
 	updatePosition(page);
 	updateSaveActions();
 }
@@ -358,12 +368,13 @@ bool PreviewWindow::addDocument(Source source, const QString &path, DocumentPage
 		return false;
 	}
 
+	page->_savedEncoding = page->_info.encoding;
 	auto *editor = page.get();
 	const int index = _tabs->addTab(editor, _savedIcon, editor->name().replace('&', "&&"));
 	page.release(); // The tab widget now owns the editor.
 	_tabs->setTabToolTip(index, path.isEmpty() ? editor->name() : path);
-	connect(editor, &ScintillaEditBase::savePointChanged, this, [this, editor](bool dirty) {
-		updateCaption(editor, dirty);
+	connect(editor, &ScintillaEditBase::savePointChanged, this, [this, editor] {
+		updateCaption(editor, editor->isDirty());
 		updateSaveActions();
 	});
 	connect(editor, &ScintillaEditBase::updateUi, this, [this, editor] {
@@ -381,7 +392,7 @@ bool PreviewWindow::addDocument(Source source, const QString &path, DocumentPage
 void PreviewWindow::openFiles()
 {
 	const QString currentPath = currentDocument()->_path;
-	const auto paths = QFileDialog::getOpenFileNames(this, tr("Открыть файл UTF-8"),
+	const auto paths = QFileDialog::getOpenFileNames(this, tr("Открыть файл"),
 		currentPath.isEmpty() ? QString() : QFileInfo(currentPath).absolutePath());
 	openPaths(paths);
 }
@@ -405,9 +416,37 @@ void PreviewWindow::openPaths(const QStringList &paths)
 	}
 }
 
+void PreviewWindow::reloadFile()
+{
+	auto *page = currentDocument();
+	if (page->_source != Source::File)
+		return;
+	if (page->isDirty() && QMessageBox::question(this, tr("Обновить с диска"),
+		tr("Изменения в документе будут потеряны. Загрузить файл заново?"),
+		QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes)
+		return;
+	const auto anchor = page->send(SCI_GETANCHOR);
+	const auto caret = page->send(SCI_GETCURRENTPOS);
+	const auto line = page->send(SCI_GETFIRSTVISIBLELINE);
+	const auto path = QFile::encodeName(page->_path);
+	if (const char *error = _load(page, path.constData(), page->_rust, &page->_info))
+	{
+		showFileError(tr("Не удалось открыть файл"), QString::fromUtf8(error), page->_path);
+		return;
+	}
+	page->_savedEncoding = page->_info.encoding;
+	const auto length = page->send(SCI_GETLENGTH);
+	page->send(SCI_SETSEL, qMin(anchor, length), qMin(caret, length));
+	page->send(SCI_SETFIRSTVISIBLELINE, line);
+	updateCaption(page, false);
+	updateActiveInfo(page);
+	statusBar()->showMessage(tr("Файл загружен заново"));
+}
+
 void PreviewWindow::updateSaveActions()
 {
 	const auto *current = currentDocument();
+	_menus.command(IDM_FILE_RELOAD)->setEnabled(current && current->_source == Source::File);
 	bool dirty = current && current->isDirty();
 	_saveAction->setEnabled(dirty);
 	for (int i = 0; !dirty && i < _tabs->count(); ++i)
@@ -499,18 +538,18 @@ bool PreviewWindow::saveAs(DocumentPage *page)
 	return !path.isEmpty() && writeFile(page, path);
 }
 
-bool PreviewWindow::writeFile(DocumentPage *page, const QString &path)
+bool PreviewWindow::writeFile(DocumentPage *page, const QString &path, bool copy)
 {
-	if (auto *existing = findFile(path, page))
+	if (auto *existing = findFile(path, copy ? nullptr : page))
 	{
-		showFileError(tr("Не удалось сохранить файл"), tr("Этот файл уже открыт в другой вкладке."), path);
+		showFileError(tr("Не удалось сохранить файл"), tr("Этот файл уже открыт в редакторе."), path);
 		_tabs->setCurrentWidget(existing);
 		existing->setFocus();
 		return false;
 	}
 
 	QSaveFile destination(path);
-	if (const char *error = _save(page, &destination, &page->_info))
+	if (const char *error = _save(page, &destination, &page->_info, !copy))
 	{
 		const auto reason = destination.error() == QFileDevice::NoError
 			? QString::fromUtf8(error) : destination.errorString();
@@ -518,6 +557,12 @@ bool PreviewWindow::writeFile(DocumentPage *page, const QString &path)
 		return false;
 	}
 
+	if (copy)
+	{
+		statusBar()->showMessage(tr("Копия сохранена"));
+		return true;
+	}
+	page->_savedEncoding = page->_info.encoding;
 	const bool detectLanguage = page->_source != Source::File
 		|| QFileInfo(page->_path).suffix().compare(QFileInfo(path).suffix(), Qt::CaseInsensitive) != 0;
 	const bool rust = detectLanguage ? usesRustLexer(path) : page->_rust;
@@ -532,10 +577,12 @@ bool PreviewWindow::writeFile(DocumentPage *page, const QString &path)
 	return true;
 }
 
-bool PreviewWindow::mayClose(DocumentPage *page)
+bool PreviewWindow::mayClose(DocumentPage *page, CloseChoice *remaining)
 {
-	if (!page->isDirty())
+	if (!page->isDirty() || (remaining && *remaining == CloseChoice::Discard))
 		return true;
+	if (remaining && *remaining == CloseChoice::Save)
+		return saveDocument(page);
 
 	_tabs->setCurrentWidget(page);
 	QMessageBox dialog(QMessageBox::Question, tr("Сохранить изменения?"),
@@ -544,10 +591,22 @@ bool PreviewWindow::mayClose(DocumentPage *page)
 	dialog.setInformativeText(page->_path);
 	auto *save = dialog.addButton(tr("Сохранить"), QMessageBox::AcceptRole);
 	auto *discard = dialog.addButton(tr("Отбросить правки"), QMessageBox::DestructiveRole);
+	auto *saveAll = remaining ? dialog.addButton(tr("Сохранить все"), QMessageBox::YesRole) : nullptr;
+	auto *discardAll = remaining ? dialog.addButton(tr("Отбросить все"), QMessageBox::NoRole) : nullptr;
 	auto *keep = dialog.addButton(tr("Продолжить редактирование"), QMessageBox::RejectRole);
 	dialog.setDefaultButton(keep);
 	dialog.setEscapeButton(keep);
 	dialog.exec();
+	if (saveAll && dialog.clickedButton() == saveAll)
+	{
+		*remaining = CloseChoice::Save;
+		return saveDocument(page);
+	}
+	if (discardAll && dialog.clickedButton() == discardAll)
+	{
+		*remaining = CloseChoice::Discard;
+		return true;
+	}
 	if (dialog.clickedButton() == save)
 		return saveDocument(page);
 	return dialog.clickedButton() == discard;
@@ -571,12 +630,63 @@ void PreviewWindow::closeTab(int index)
 		removePage(page);
 }
 
-void PreviewWindow::closeEvent(QCloseEvent *event)
+void PreviewWindow::closeGroup(int command)
 {
-	// Keep every page alive until all decisions are made. A later Cancel restores the session.
+	const int active = _tabs->currentIndex();
+	QList<DocumentPage *> targets;
+	int dirty = 0;
 	for (int i = 0; i < _tabs->count(); ++i)
 	{
-		if (!mayClose(documentAt(i)))
+		auto *page = documentAt(i);
+		if ((command == IDM_FILE_CLOSEALL_BUT_CURRENT && i == active)
+			|| (command == IDM_FILE_CLOSEALL_TOLEFT && i >= active)
+			|| (command == IDM_FILE_CLOSEALL_TORIGHT && i <= active)
+			|| (command == IDM_FILE_CLOSEALL_UNCHANGED && page->isDirty()))
+			continue;
+		targets.append(page);
+		dirty += page->isDirty();
+	}
+	if (command == IDM_FILE_CLOSEALL_TOLEFT || command == IDM_FILE_CLOSEALL_TORIGHT || command == IDM_FILE_CLOSEALL_UNCHANGED)
+		std::reverse(targets.begin(), targets.end());
+	CloseChoice remaining = CloseChoice::Ask;
+	QList<DocumentPage *> ready;
+	for (auto *page : targets)
+	{
+		if (!mayClose(page, dirty > 1 || remaining != CloseChoice::Ask ? &remaining : nullptr))
+		{
+			if (command == IDM_FILE_CLOSEALL)
+				return;
+			break;
+		}
+		ready.append(page);
+	}
+	// Create the replacement before removing the final page so the editor always has a tab.
+	if (ready.size() == _tabs->count() && !ready.isEmpty())
+	{
+		if (ready.size() == 1 && ready.first()->isUnchangedEmptyDraft())
+			return;
+		for (int i = 0; i < ready.size() - 1; ++i)
+			removePage(ready[i]);
+		addDocument(Source::Untitled, {}, ready.last());
+	}
+	else
+	{
+		for (auto *page : ready)
+			removePage(page);
+	}
+}
+
+void PreviewWindow::closeEvent(QCloseEvent *event)
+{
+	// Keep every page alive until all decisions are made.
+	CloseChoice remaining = CloseChoice::Ask;
+	int dirty = 0;
+	for (int i = 0; i < _tabs->count(); ++i)
+		dirty += documentAt(i)->isDirty();
+	const bool allowAll = dirty > 1;
+	for (int i = 0; i < _tabs->count(); ++i)
+	{
+		if (!mayClose(documentAt(i), allowAll ? &remaining : nullptr))
 		{
 			event->ignore();
 			return;
@@ -742,8 +852,29 @@ PreviewWindow::PreviewWindow(Load load, Save save, Search search) :
 	onCommand(IDM_FILE_OPEN, &PreviewWindow::openFiles);
 	_saveAction = onCommand(IDM_FILE_SAVE, [this] { saveDocument(currentDocument()); });
 	onCommand(IDM_FILE_SAVEAS, [this] { saveAs(currentDocument()); });
+	onCommand(IDM_FILE_SAVECOPYAS, [this] {
+		auto *page = currentDocument();
+		const auto path = QFileDialog::getSaveFileName(this, tr("Сохранить копию как"), page->suggestedPath());
+		if (!path.isEmpty())
+			writeFile(page, path, true);
+	});
+	for (auto [id, encoding] : {std::pair{IDM_FORMAT_CONV2_AS_UTF_8, Encoding::Utf8},
+		std::pair{IDM_FORMAT_CONV2_UTF_8, Encoding::Utf8Bom}, std::pair{IDM_FORMAT_CONV2_UTF_16LE, Encoding::Utf16Le},
+		std::pair{IDM_FORMAT_CONV2_UTF_16BE, Encoding::Utf16Be}})
+	{
+		onCommand(id, [this, encoding] {
+			auto *page = currentDocument();
+			page->_info.encoding = encoding;
+			updateCaption(page, page->isDirty());
+			updateActiveInfo(page);
+		});
+	}
 	_saveAllAction = onCommand(IDM_FILE_SAVEALL, &PreviewWindow::saveAll);
 	onCommand(IDM_FILE_CLOSE, [this] { closeTab(_tabs->currentIndex()); });
+	onCommand(IDM_FILE_RELOAD, &PreviewWindow::reloadFile);
+	for (int id : {IDM_FILE_CLOSEALL, IDM_FILE_CLOSEALL_BUT_CURRENT, IDM_FILE_CLOSEALL_TOLEFT,
+		IDM_FILE_CLOSEALL_TORIGHT, IDM_FILE_CLOSEALL_UNCHANGED})
+		onCommand(id, [this, id] { closeGroup(id); });
 	onCommand(IDM_FILE_EXIT, &QWidget::close);
 	_tabs = new DocumentTabs(this);
 	const bool dark = palette().color(QPalette::Base).lightness() < 128;

@@ -11,18 +11,20 @@ mod messages {
     include!(concat!(env!("PREVIEW_BUILD_DIR"), "/messages.rs"));
 }
 use messages::*;
+mod encoding;
 mod search;
+use encoding::Encoding;
 
 type View = *mut c_void;
 type Search =
     extern "C" fn(View, u32, u32, u32, *const c_char, *const c_char, *mut isize) -> *const c_char;
 type Load = extern "C" fn(View, *const c_char, bool, *mut DocumentInfo) -> *const c_char;
-type Save = extern "C" fn(View, *mut c_void, *mut DocumentInfo) -> *const c_char;
+type Save = extern "C" fn(View, *mut c_void, *mut DocumentInfo, bool) -> *const c_char;
 
 #[repr(C)]
 struct DocumentInfo {
     endings: *const c_char,
-    utf8_bom: bool,
+    encoding: Encoding,
 }
 
 unsafe extern "C" {
@@ -35,7 +37,13 @@ unsafe extern "C" {
     ) -> i32;
     fn send_message(view: View, id: u32, value: usize, data: isize) -> isize;
     fn install_document(view: View, bytes: *const u8, length: usize, rust: bool) -> bool;
-    fn commit_utf8(file: *mut c_void, bytes: *const u8, length: usize, bom: bool) -> bool;
+    fn commit_bytes(
+        file: *mut c_void,
+        bytes: *const u8,
+        length: usize,
+        prefix: *const u8,
+        prefix_length: usize,
+    ) -> bool;
 }
 
 fn line_endings(text: &[u8], default_mode: u32) -> (u32, &'static CStr) {
@@ -103,13 +111,11 @@ extern "C" fn load_document(
             Err(reason) => return reason.as_ptr(),
         },
     };
-    let (text, utf8_bom) = match data.strip_prefix(b"\xef\xbb\xbf") {
-        Some(text) => (text, true),
-        None => (data.as_slice(), false),
+    let (encoding, text) = match Encoding::decode(&data) {
+        Ok(decoded) => decoded,
+        Err(reason) => return reason.as_ptr(),
     };
-    if std::str::from_utf8(text).is_err() {
-        return c"Для открытия нужен текст в кодировке UTF-8.".as_ptr();
-    }
+    let text = text.as_bytes();
     let (eol, endings) = line_endings(text, SC_EOL_LF);
     if !unsafe { install_document(view, text.as_ptr(), text.len(), rust) } {
         return c"Не удалось создать документ в редакторе.".as_ptr();
@@ -124,7 +130,7 @@ extern "C" fn load_document(
     unsafe {
         *info = DocumentInfo {
             endings: endings.as_ptr(),
-            utf8_bom,
+            encoding,
         }
     };
     ptr::null()
@@ -134,6 +140,7 @@ extern "C" fn save_document(
     view: View,
     file: *mut c_void,
     info: *mut DocumentInfo,
+    mark_saved: bool,
 ) -> *const c_char {
     let send = |id, value, data| unsafe { send_message(view, id, value, data) };
     let Ok(length) = usize::try_from(send(SCI_GETLENGTH, 0, 0)) else {
@@ -150,17 +157,29 @@ extern "C" fn save_document(
         }
         unsafe { slice::from_raw_parts(data, length) }
     };
-    if std::str::from_utf8(text).is_err() {
+    let Ok(source) = std::str::from_utf8(text) else {
         return c"Текст содержит некорректные байты UTF-8.".as_ptr();
-    }
-    let (eol, endings) = line_endings(text, default_mode);
+    };
     let info = unsafe { &mut *info };
-    if !unsafe { commit_utf8(file, text.as_ptr(), text.len(), info.utf8_bom) } {
+    let bytes = info.encoding.encode(source);
+    let prefix = info.encoding.prefix();
+    if !unsafe {
+        commit_bytes(
+            file,
+            bytes.as_ptr(),
+            bytes.len(),
+            prefix.as_ptr(),
+            prefix.len(),
+        )
+    } {
         return c"Не удалось записать документ.".as_ptr();
     }
-    info.endings = endings.as_ptr();
-    send(SCI_SETEOLMODE, eol as usize, 0);
-    send(SCI_SETSAVEPOINT, 0, 0);
+    if mark_saved {
+        let (eol, endings) = line_endings(text, default_mode);
+        info.endings = endings.as_ptr();
+        send(SCI_SETEOLMODE, eol as usize, 0);
+        send(SCI_SETSAVEPOINT, 0, 0);
+    }
     ptr::null()
 }
 

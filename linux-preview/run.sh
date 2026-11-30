@@ -47,7 +47,7 @@ mkdir -p -- "$work/tmp"
     fi
 
     binary="$work/npp-linux-preview"
-    if [[ ! -x "$binary" || "$preview/main.rs" -nt "$binary" || "$preview/search.rs" -nt "$binary" || "$preview/пример.rs" -nt "$binary" ||
+    if [[ ! -x "$binary" || "$preview/main.rs" -nt "$binary" || "$preview/encoding.rs" -nt "$binary" || "$preview/search.rs" -nt "$binary" || "$preview/пример.rs" -nt "$binary" ||
         "$scih" -nt "$binary" || "$boosth" -nt "$binary" || "$bridge" -nt "$binary" ]]; then
         sed -nE 's/^#define ((SCI_|SCFIND_|SC_CP_|SC_EOL_)[A-Z0-9_]+)[[:blank:]]+(0x[[:xdigit:]]+|[0-9]+)[[:space:]]*$/pub const \1: u32 = \3;/p' \
             "$scih" "$boosth" > "$work/messages.rs"
