@@ -219,6 +219,7 @@ class PreviewWindow final : public QMainWindow
 public:
 	PreviewWindow(Load load, Save save, Search search);
 	bool addDocument(Source source, const QString &path = {}, DocumentPage *replaced = nullptr);
+	void openPaths(const QStringList &paths);
 
 protected:
 	void closeEvent(QCloseEvent *event) override;
@@ -382,8 +383,14 @@ void PreviewWindow::openFiles()
 	const QString currentPath = currentDocument()->_path;
 	const auto paths = QFileDialog::getOpenFileNames(this, tr("Открыть файл UTF-8"),
 		currentPath.isEmpty() ? QString() : QFileInfo(currentPath).absolutePath());
-	for (const auto &path : paths)
+	openPaths(paths);
+}
+
+void PreviewWindow::openPaths(const QStringList &paths)
+{
+	for (const auto &argument : paths)
 	{
+		const auto path = QFileInfo(argument).absoluteFilePath();
 		if (auto *existing = findFile(path))
 		{
 			_tabs->setCurrentWidget(existing);
@@ -774,17 +781,19 @@ PreviewWindow::PreviewWindow(Load load, Save save, Search search) :
 }
 }
 
-extern "C" int open_window(Load load, Save save, Search search)
+extern "C" int open_window(int argc, char **argv, Load load, Save save, Search search)
 {
-	int argc = 1;
-	char name[] = "npp-linux-preview";
-	char *argv[] = {name, nullptr};
 	QApplication app(argc, argv);
 	app.setWindowIcon(QIcon(":/app/npp.ico"));
 	PreviewWindow window(load, save, search);
-	if (!window.addDocument(Source::Example))
+	auto paths = app.arguments().mid(1);
+	const bool demo = !paths.isEmpty() && paths.first() == "--demo";
+	if (demo || (!paths.isEmpty() && paths.first() == "--"))
+		paths.removeFirst();
+	if (!window.addDocument(demo ? Source::Example : Source::Untitled))
 		return 1;
 	window.show();
+	window.openPaths(paths);
 	const auto snapshot = qEnvironmentVariable("NPP_PREVIEW_SNAPSHOT");
 	if (!snapshot.isEmpty())
 		QTimer::singleShot(350, &window, [&window, snapshot] { window.grab().save(snapshot); });

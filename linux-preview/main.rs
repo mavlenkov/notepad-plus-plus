@@ -1,4 +1,4 @@
-use std::ffi::{CStr, OsStr, c_char, c_void};
+use std::ffi::{CStr, CString, OsStr, c_char, c_void};
 use std::fs;
 use std::io::ErrorKind;
 use std::os::unix::ffi::OsStrExt;
@@ -26,7 +26,13 @@ struct DocumentInfo {
 }
 
 unsafe extern "C" {
-    fn open_window(load: Load, save: Save, search: Search) -> i32;
+    fn open_window(
+        argc: i32,
+        argv: *mut *mut c_char,
+        load: Load,
+        save: Save,
+        search: Search,
+    ) -> i32;
     fn send_message(view: View, id: u32, value: usize, data: isize) -> isize;
     fn install_document(view: View, bytes: *const u8, length: usize, rust: bool) -> bool;
     fn commit_utf8(file: *mut c_void, bytes: *const u8, length: usize, bom: bool) -> bool;
@@ -159,7 +165,27 @@ extern "C" fn save_document(
 }
 
 fn main() {
-    std::process::exit(unsafe { open_window(load_document, save_document, search::execute) });
+    let mut args: Vec<_> = std::env::args_os()
+        .map(|value| {
+            CString::new(value.as_bytes())
+                .expect("Unix argument")
+                .into_bytes_with_nul()
+        })
+        .collect();
+    let mut argv: Vec<_> = args
+        .iter_mut()
+        .map(|value| value.as_mut_ptr().cast())
+        .collect();
+    argv.push(ptr::null_mut());
+    std::process::exit(unsafe {
+        open_window(
+            args.len() as i32,
+            argv.as_mut_ptr(),
+            load_document,
+            save_document,
+            search::execute,
+        )
+    });
 }
 
 #[cfg(test)]

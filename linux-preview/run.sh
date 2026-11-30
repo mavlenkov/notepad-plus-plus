@@ -58,4 +58,7 @@ mkdir -p -- "$work/tmp"
     fi
 ) 9>"$work/preview-build.lock"
 
-exec "$work/npp-linux-preview"
+if [[ $# == 1 && $1 == --build-only ]]; then
+    exit 0
+fi
+exec "$work/npp-linux-preview" "$@"

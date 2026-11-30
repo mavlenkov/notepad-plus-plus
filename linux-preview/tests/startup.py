@@ -1,0 +1,50 @@
+"""Exercise the public launcher on a private X11 display (requires Xvfb and xdotool)."""
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import time
+
+preview = Path(__file__).resolve().parents[1]
+work = preview / "work"
+subprocess.run([preview / "run.sh", "--build-only"], check=True)
+with tempfile.TemporaryDirectory(dir=work) as directory:
+    root = Path(directory)
+    env = dict(os.environ, QT_QPA_PLATFORM="xcb", QT_QPA_PLATFORMTHEME="generic",
+               XDG_CONFIG_HOME=directory, XDG_RUNTIME_DIR=directory, TMPDIR=directory,
+               DBUS_SESSION_BUS_ADDRESS="unix:path=" + directory + "/unused")
+    env.pop("WAYLAND_DISPLAY", None)
+    env.pop("NPP_PREVIEW_SNAPSHOT", None)
+    with subprocess.Popen(["Xvfb", "-displayfd", "1", "-screen", "0", "1280x800x24",
+                           "-nolisten", "tcp"], stdout=subprocess.PIPE, env=env) as server:
+        try:
+            env["DISPLAY"] = ":" + str(int(server.stdout.readline()))
+            assert env["DISPLAY"] != os.environ.get("DISPLAY")
+
+            def verify(args, expected):
+                with subprocess.Popen([preview / "run.sh", *args], cwd=root, env=env) as app:
+                    def xdo(*args):
+                        return subprocess.check_output(["xdotool", *args], env=env, text=True, timeout=10).strip()
+
+                    try:
+                        window = xdo("search", "--sync", "--onlyvisible", "--pid", str(app.pid),
+                                     "--name", r"Notepad\+\+ для Linux").splitlines()[0]
+                        xdo("windowfocus", "--sync", window)
+                        for index, title in enumerate(expected):
+                            if index:
+                                xdo("key", "ctrl+Page_Up")
+                            deadline = time.monotonic() + 3
+                            while not xdo("getwindowname", window).startswith(title + " — "):
+                                assert time.monotonic() < deadline, (title, xdo("getwindowname", window))
+                                time.sleep(.04)
+                    finally:
+                        app.terminate()
+            verify([], ["новый 1"])
+            verify(["--demo"], ["пример.rs"])
+            for name in ("один файл.txt", "--demo"):
+                (root / name).write_text(name)
+            verify(["--", "один файл.txt", "--demo", "./один файл.txt"],
+                   [str(root / "один файл.txt"), str(root / "--demo"), str(root / "один файл.txt")])
+            print("PASS blank startup, demo, relative paths, Unicode, option-like filename and duplicate tabs")
+        finally:
+            server.terminate()
