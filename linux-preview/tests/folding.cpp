@@ -124,5 +124,22 @@ int main(int argc, char **argv)
 	tabs->setCurrentWidget(&python);
 	key(python, "Alt+0");
 	require(python.send(SCI_GETALLLINESVISIBLE), "normal text has no foldable headers");
+	QByteArray deep;
+	for (int width : {0, 3, 8, 9, 17, 19, 23, 31})
+		deep += QByteArray(width, ' ') + "if True:\n";
+	deep += QByteArray(34, ' ') + "pass\n";
+	deep += QByteArray("print(0)\n").repeated(100);
+	python.send(SCI_SETREADONLY, false);
+	python.sends(SCI_SETTEXT, 0, deep.constData());
+	require(Languages::apply(python, IDM_LANG_PYTHON), "deep indentation fixture");
+	NppFolding::languageChanged(python, IDM_LANG_PYTHON);
+	for (int depth = 1; depth <= 8; ++depth)
+	{
+		menus.command(IDM_VIEW_FOLD + depth)->trigger();
+		for (int header = 0; header < 8; ++header)
+			require(expanded(python, header) == (header != depth - 1), "single selected depth in an eight-level document");
+		menus.command(IDM_VIEW_UNFOLD + depth)->trigger();
+		require(python.send(SCI_GETALLLINESVISIBLE) && python.updatesEnabled(), "bulk operation restores painting and all visible lines");
+	}
 	std::puts("PASS native fold markers, mouse gestures, shortcut levels, current/all blocks, Python/C++/Rust, tabs, plain text and bookmarks");
 }
