@@ -1763,10 +1763,16 @@ void PreviewWindow::addSearchMenu()
 		const auto *editor = currentDocument();
 		return editor && !editor->send(SCI_GETSELECTIONEMPTY);
 	}, &_preferences);
-	auto show = [this, dialog](bool replace) { dialog->showTab(replace, textForFind(*currentDocument())); };
+	auto *next = onCommand(IDM_SEARCH_FINDNEXT, [dialog] { dialog->repeat(false, FindDialog::Query::Last); });
+	auto *previous = onCommand(IDM_SEARCH_FINDPREV, [dialog] { dialog->repeat(true, FindDialog::Query::Last); });
+	next->setEnabled(false);
+	previous->setEnabled(false);
+	auto show = [this, dialog, next, previous](bool replace) {
+		next->setEnabled(true);
+		previous->setEnabled(true);
+		dialog->showTab(replace, textForFind(*currentDocument()));
+	};
 	onCommand(IDM_SEARCH_FIND, [show] { show(false); });
-	onCommand(IDM_SEARCH_FINDNEXT, [dialog] { dialog->repeat(false); });
-	onCommand(IDM_SEARCH_FINDPREV, [dialog] { dialog->repeat(true); });
 	onCommand(IDM_SEARCH_REPLACE, [show] { show(true); });
 }
 

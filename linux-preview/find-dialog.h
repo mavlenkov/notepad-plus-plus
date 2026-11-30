@@ -26,17 +26,20 @@
 #include <QTabBar>
 #include <QToolButton>
 
+#include "find-history.h"
+
 class FindDialog : public QDialog
 {
 public:
 	enum class Action : unsigned { Next, Previous, Replace, ReplaceAll, Count, ReplaceAllOpen, FindAllCurrent, FindAllOpen };
+	enum class Query { Field, Last };
 	enum class Mode : unsigned { Normal, Extended, Regex };
 	enum Flag : unsigned { WholeWord = 1, MatchCase = 2, Wrap = 4, DotNewline = 8, InSelection = 16, Backwards = 32 };
 	using Handler = std::function<QString(Action, Mode, unsigned, const QString &, const QString &)>;
 
 	FindDialog(QWidget *owner, Handler handler, std::function<void()> focusEditor, std::function<bool()> hasSelection, QSettings *prefs = nullptr);
 	void showTab(bool replace, const QString &selectedText = {});
-	void repeat(bool backwards);
+	void repeat(bool backwards, Query query = Query::Field);
 
 protected:
 	void reject() override;
@@ -45,12 +48,13 @@ protected:
 
 private:
 	Handler _handler;
+	QString _lastSearch;
 	std::function<void()> _focusEditor;
 	std::function<bool()> _hasSelection;
 	QTabBar *_tabs;
 	QGridLayout *_body;
-	QComboBox *_find;
-	QComboBox *_replacement;
+	FindHistoryField *_find;
+	FindHistoryField *_replacement;
 	QLabel *_replacementLabel;
 	QToolButton *_swap;
 	QPushButton *_next;
@@ -76,15 +80,15 @@ private:
 	QSlider *_opacity = nullptr;
 	QLabel *_status;
 
-	QComboBox *makeField(const QString &name);
+	FindHistoryField *makeField(const QString &name, QSettings *prefs, bool replacement);
+	void bindPreferences(QSettings &prefs, QRadioButton *normal);
 	QPushButton *makeButton(const QString &text);
 	void setTab(int index);
 	void updateMode();
 	void updateSelection();
 	void updateOpacity();
 	void findByDirection();
-	void run(Action action);
-	static void remember(QComboBox *field);
+	void run(Action action, Query query = Query::Field);
 };
 
 inline FindDialog::FindDialog(QWidget *owner, Handler handler, std::function<void()> focusEditor,
@@ -109,8 +113,8 @@ inline FindDialog::FindDialog(QWidget *owner, Handler handler, std::function<voi
 	_body->setVerticalSpacing(3);
 	_body->setColumnStretch(1, 1);
 
-	_find = makeField(tr("Найти"));
-	_replacement = makeField(tr("Заменить на"));
+	_find = makeField(tr("Найти"), prefs, false);
+	_replacement = makeField(tr("Заменить на"), prefs, true);
 	auto *findLabel = new QLabel(tr("Найти:"), this);
 	findLabel->setBuddy(_find);
 	_replacementLabel = new QLabel(tr("Заменить на:"), this);
@@ -163,11 +167,7 @@ inline FindDialog::FindDialog(QWidget *owner, Handler handler, std::function<voi
 	_confirmAll = new QCheckBox(this);
 	_confirmAll->setToolTip(tr("Подтвердите действие «Заменить всё во всех открытых документах»"));
 	_confirmAll->setAccessibleName(_confirmAll->toolTip());
-	_confirmAll->setChecked(!prefs || prefs->value("Search/ConfirmReplaceAllOpen", true).toBool());
-	if (prefs)
-		connect(_confirmAll, &QCheckBox::toggled, this, [prefs](bool checked) {
-			prefs->setValue("Search/ConfirmReplaceAllOpen", checked);
-		});
+	_confirmAll->setChecked(true);
 	_body->addWidget(_confirmAll, 3, 5);
 	_body->addWidget(_count, 1, 4);
 	_body->addWidget(_replace, 1, 4);
@@ -254,26 +254,55 @@ inline FindDialog::FindDialog(QWidget *owner, Handler handler, std::function<voi
 	new QShortcut(QKeySequence(Qt::Key_F3), this, [this] { repeat(false); });
 	new QShortcut(QKeySequence(Qt::SHIFT | Qt::Key_F3), this, [this] { repeat(true); });
 	_previous->hide();
+	if (prefs)
+		bindPreferences(*prefs, normal);
 	setTab(0);
 	updateMode();
+	updateOpacity();
 	resize(675, sizeHint().height());
 }
 
-inline QComboBox *FindDialog::makeField(const QString &name)
+inline FindHistoryField *FindDialog::makeField(const QString &name, QSettings *prefs, bool replacement)
 {
-	auto *field = new QComboBox(this);
-	field->setEditable(true);
-	field->setInsertPolicy(QComboBox::NoInsert);
-	field->setCompleter(nullptr);
-	field->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
-	field->setMinimumContentsLength(16);
-	field->setMaxCount(10);
-	field->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+	auto *field = new FindHistoryField(this, prefs, replacement);
 	field->setAccessibleName(name);
 	field->lineEdit()->setAccessibleName(name);
 	field->lineEdit()->installEventFilter(this);
 	field->installEventFilter(this);
 	return field;
+}
+
+inline void FindDialog::bindPreferences(QSettings &prefs, QRadioButton *normal)
+{
+	auto bindCheck = [this, &prefs](QAbstractButton *button, const char *key) {
+		button->setChecked(prefs.value(key, button->isChecked()).toBool());
+		connect(button, &QAbstractButton::toggled, this, [&prefs, key](bool checked) { prefs.setValue(key, checked); });
+	};
+	bindCheck(_matchCase, "Search/MatchCase");
+	bindCheck(_wholeWord, "Search/MatchWord");
+	bindCheck(_backwards, "Search/Backwards");
+	bindCheck(_wrap, "Search/Wrap");
+	bindCheck(_dotNewline, "Search/DotMatchesNewline");
+	bindCheck(_twoDirections, "Search/TwoButtons");
+	bindCheck(_confirmAll, "Search/ConfirmReplaceAllOpen");
+	const auto mode = prefs.value("Search/Mode", 0).toInt();
+	(mode == 2 ? _regex : mode == 1 ? _extended : normal)->setChecked(true);
+	for (auto *radio : {normal, _extended, _regex})
+		connect(radio, &QRadioButton::toggled, this, [this, &prefs, radio](bool checked) {
+			if (checked)
+				prefs.setValue("Search/Mode", radio == _regex ? 2 : radio == _extended ? 1 : 0);
+		});
+
+	const auto transparency = prefs.value("Search/TransparencyMode", 1).toInt();
+	_transparency->setChecked(transparency != 0);
+	_always->setChecked(transparency == 2);
+	_opacity->setValue(prefs.value("Search/Opacity", 150).toInt());
+	auto saveTransparency = [this, &prefs] {
+		prefs.setValue("Search/TransparencyMode", _transparency->isChecked() ? (_always->isChecked() ? 2 : 1) : 0);
+	};
+	connect(_transparency, &QGroupBox::toggled, this, saveTransparency);
+	connect(_always, &QRadioButton::toggled, this, saveTransparency);
+	connect(_opacity, &QSlider::valueChanged, this, [&prefs](int value) { prefs.setValue("Search/Opacity", value); });
 }
 
 inline QPushButton *FindDialog::makeButton(const QString &text)
@@ -317,6 +346,7 @@ inline void FindDialog::updateMode()
 	const bool regex = _regex->isChecked();
 	if (regex)
 	{
+		const QSignalBlocker direction(_backwards), word(_wholeWord);
 		_backwards->setChecked(false);
 		_wholeWord->setChecked(false);
 	}
@@ -379,8 +409,10 @@ inline void FindDialog::findByDirection()
 	repeat(!_twoDirections->isChecked() && reverse);
 }
 
-inline void FindDialog::repeat(bool backwards)
+inline void FindDialog::repeat(bool backwards, Query query)
 {
+	if (query == Query::Last && _lastSearch.isEmpty())
+		return;
 	if (backwards && _regex->isChecked())
 	{
 		const auto answer = QMessageBox::information(isVisible() ? static_cast<QWidget *>(this) : parentWidget(),
@@ -391,42 +423,30 @@ inline void FindDialog::repeat(bool backwards)
 			showTab(false);
 		return;
 	}
-	run(backwards ? Action::Previous : Action::Next);
+	run(backwards ? Action::Previous : Action::Next, query);
 }
 
-inline void FindDialog::remember(QComboBox *field)
+inline void FindDialog::run(Action action, Query query)
 {
-	const auto text = field->currentText();
-	if (text.isEmpty())
-		return;
-	const auto previous = field->findText(text, Qt::MatchExactly | Qt::MatchCaseSensitive);
-	if (previous != 0)
-	{
-		const QSignalBlocker block(field);
-		if (previous != -1)
-			field->removeItem(previous);
-		field->insertItem(0, text);
-		field->setCurrentIndex(0);
-	}
-}
-
-inline void FindDialog::run(Action action)
-{
-	const auto pattern = _find->currentText();
-	if (pattern.isEmpty())
-	{
-		showTab(_tabs->currentIndex() == 1);
-		return;
-	}
+	const auto pattern = query == Query::Last ? _lastSearch : _find->currentText();
 	if (action == Action::ReplaceAllOpen && _confirmAll->isChecked()
 		&& QMessageBox::question(this, tr("Вы уверены?"),
 			tr("Вы точно хотите заменить все совпадения во всех открытых документах?"),
 			QMessageBox::Ok | QMessageBox::Cancel, QMessageBox::Cancel) != QMessageBox::Ok)
 		return;
 	const auto replacement = _replacement->currentText();
-	remember(_find);
-	if (action == Action::Replace || action == Action::ReplaceAll || action == Action::ReplaceAllOpen)
-		remember(_replacement);
+	if (query == Query::Field)
+	{
+		_find->remember();
+		_lastSearch = pattern;
+		if (action == Action::Replace || action == Action::ReplaceAll || action == Action::ReplaceAllOpen)
+			_replacement->remember();
+	}
+	if (pattern.isEmpty())
+	{
+		_status->setText(action == Action::Count ? tr("Подсчёт: 0 совпадений") : QString());
+		return;
+	}
 	Mode mode = Mode::Normal;
 	if (_regex->isChecked())
 		mode = Mode::Regex;
