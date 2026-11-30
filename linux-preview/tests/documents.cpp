@@ -46,6 +46,19 @@ void verify()
 	const QByteArray utf8 = QString::fromUtf8("Я🌍\r\n").toUtf8();
 	const QByteArray original = read("unicode.txt");
 	assert(text() == utf8);
+	doc->send(SCI_SETSEL, 0, 6);
+	QTimer::singleShot(0, [] {
+		auto *dialog = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+		assert(dialog && dialog->windowTitle() == "Информация о Файле");
+		const auto lines = dialog->text().split('\n');
+		assert(lines.first().endsWith("/unicode.txt"));
+		assert(lines.contains("Символов (без окончания строки) :  2"));
+		assert(lines.contains("Слов :  1") && lines.contains("Строк :  2") && lines.contains("Длина :  8"));
+		assert(lines.contains("2 выделенных символов (6 байт) в 1 диапазоне(ах)"));
+		dialog->accept();
+	});
+	command(IDM_VIEW_SUMMARY);
+	assert(doc->send(SCI_GETANCHOR) == 0 && doc->send(SCI_GETCURRENTPOS) == 6 && !window->isWindowModified());
 	command(IDM_FORMAT_CONV2_UTF_16BE);
 	assert(window->isWindowModified());
 	QTimer::singleShot(0, [] {

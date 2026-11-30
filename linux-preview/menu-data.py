@@ -113,6 +113,28 @@ def read_keys():
     return keys, display
 
 
+def tab_context():
+    source = (SRC / "NppNotification.cpp").read_text(encoding="utf-8")
+    block = source.split("else // default tab context menu", 1)[1].split("_tabPopupMenu.create", 1)[0]
+    ids = read_ids()
+    labels = {int(item.attrib["CMDID"]): item.attrib["name"] for item in
+              ET.parse(SRC.parent / "installer/nativeLang/russian.xml").findall(".//Menu/TabBar/Item")}
+    groups = {}
+    rows = []
+    calls = re.findall(r'itemUnitArray\.push_back\(MenuItemUnit\((.*?)\)\);', block)
+    if not calls:
+        raise ValueError("Missing default tab context menu")
+    for call in calls:
+        command, default, folder = re.fullmatch(r'(\w+), (?:L"([^"]+)"|NULL)(?:, L"([^"]+)")?', call).groups()
+        group = ""
+        if folder:
+            index = groups.setdefault(folder, len(groups))
+            group = labels[index]
+        label = labels.get(ids.get(command), default or "")
+        rows.append(f'{{{command}, {json.dumps(label, ensure_ascii=False)}, {json.dumps(group, ensure_ascii=False)}}},')
+    return "\n".join(rows) + "\n"
+
+
 def generate():
     resource = (SRC / "Notepad_plus.rc").read_text(encoding="utf-8-sig")
     rows = resource.split("IDR_M30_MENU MENU", 1)[1].splitlines()
@@ -173,8 +195,10 @@ def generate():
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", nargs="?", type=Path, help="Write to this file (default: stdout)")
-    output = parser.parse_args().output
-    table = generate()
+    parser.add_argument("--tab-context", action="store_true", help="Emit the default tab context menu")
+    args = parser.parse_args()
+    output = args.output
+    table = tab_context() if args.tab_context else generate()
     if output:
         output.write_text(table, encoding="utf-8")
     else:

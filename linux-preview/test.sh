@@ -10,6 +10,7 @@ python3 "$preview/tests/startup.py"
 "$preview/tests/documents.sh"
 "$preview/tests/documents.sh" find-in-tabs
 "$preview/tests/documents.sh" file-history
-for suite in edit-commands bookmarks recent-files toolbar test-languages view-options search-results; do
+"$preview/tests/documents.sh" tab-context
+for suite in edit-commands bookmarks recent-files toolbar test-languages view-options search-results editor-status folding; do
     bash "$preview/tests/$suite.sh"
 done

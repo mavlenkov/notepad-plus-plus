@@ -8,6 +8,7 @@
 #include <QCheckBox>
 #include <QClipboard>
 #include <QCloseEvent>
+#include <QDateTime>
 #include <QDialog>
 #include <QDir>
 #include <QFile>
@@ -17,7 +18,6 @@
 #include <QGridLayout>
 #include <QIcon>
 #include <QListWidget>
-#include <QLabel>
 #include <QMainWindow>
 #include <QMenuBar>
 #include <QMessageBox>
@@ -34,12 +34,15 @@
 #include "bookmarks.h"
 #include "document-tabs.h"
 #include "edit-commands.h"
+#include "editor-status.h"
 #include "editor-toolbar.h"
 #include "find-dialog.h"
+#include "folding.h"
 #include "languages.h"
 #include "navigation.h"
 #include "recent-files.h"
 #include "search-results.h"
+#include "tab-context.h"
 #include "view-options.h"
 #include "upstream-menu.h"
 #include "ScintillaEditBase.h"
@@ -50,7 +53,6 @@
 
 namespace {
 enum class Encoding : unsigned { Utf8, Utf8Bom, Utf16Le, Utf16Be };
-constexpr const char *encodingNames[] = {"UTF-8", "UTF-8 BOM", "UTF-16 LE BOM", "UTF-16 BE BOM"};
 
 struct DocumentInfo
 {
@@ -58,6 +60,11 @@ struct DocumentInfo
 	Encoding encoding;
 };
 
+struct DocumentStats
+{
+	size_t bytes, lines, characters, words, selectedBytes, selectedCharacters, selectedRanges;
+};
+using CollectStats = bool (*)(void *, DocumentStats *);
 using Load = const char *(*)(void *, const char *, DocumentInfo *);
 using Save = const char *(*)(void *, void *, DocumentInfo *, bool);
 using Search = const char *(*)(void *, unsigned, unsigned, unsigned, const char *, const char *, intptr_t *);
@@ -194,6 +201,7 @@ public:
 		if (!Languages::apply(*this, id))
 			return false;
 		ViewOptions::languageChanged(*this, id);
+		NppFolding::languageChanged(*this, id);
 		_language = id;
 		return true;
 	}
@@ -210,7 +218,7 @@ QString fileKey(const QString &path)
 class PreviewWindow final : public QMainWindow
 {
 public:
-	PreviewWindow(Load load, Save save, Search search, FindMatches matches);
+	PreviewWindow(Load load, Save save, Search search, FindMatches matches, CollectStats stats);
 	bool addDocument(Source source, const QString &path = {}, DocumentPage *replaced = nullptr);
 	void openPaths(const QStringList &paths);
 
@@ -222,14 +230,14 @@ private:
 	Save _save;
 	Search _search;
 	FindMatches _matches;
+	CollectStats _stats;
 	SearchResults *_results;
 	ViewOptions *_viewOptions;
 	UpstreamMenu _menus;
 	RecentFiles *_recentFiles;
 	DocumentTabs *_tabs;
 	NppNavigation *_navigation = nullptr;
-	QLabel *_position;
-	QLabel *_format;
+	EditorStatus *_editorStatus;
 	QIcon _savedIcon;
 	QIcon _unsavedIcon;
 	QAction *_saveAction;
@@ -269,7 +277,9 @@ private:
 	void reloadFile();
 	void updateReadOnlyActions(DocumentPage *page);
 	void updateEditActions();
+	void updateUndoActions(const DocumentPage *page);
 	void addViewMenu();
+	void showSummary();
 	int _zoom = 0;
 	void closeTab(int index);
 	void removePage(DocumentPage *page);
@@ -306,9 +316,7 @@ void PreviewWindow::updatePosition(const DocumentPage *page)
 {
 	if (_navigation)
 		_navigation->refresh();
-	const auto cursor = page->send(SCI_GETCURRENTPOS);
-	_position->setText(tr("Строка %1  ·  Столбец %2  ").arg(page->send(SCI_LINEFROMPOSITION, cursor) + 1)
-		.arg(page->send(SCI_GETCOLUMN, cursor) + 1));
+	_editorStatus->refresh(*page);
 }
 
 void PreviewWindow::updateCaption(DocumentPage *page, bool dirty)
@@ -333,10 +341,9 @@ void PreviewWindow::updateActiveInfo(DocumentPage *page)
 	setWindowModified(page->isDirty());
 	for (int id : Languages::commands())
 		_menus.command(id)->setChecked(id == page->_language);
-	_format->setText(tr("%1  ·  %2  ·  %3").arg(page->_language == IDM_LANG_TEXT ? tr("Текст") : Languages::label(page->_language),
-		encodingNames[static_cast<unsigned>(page->_info.encoding)], QString::fromUtf8(page->_info.endings)));
+	_editorStatus->setDocument(*page, Languages::description(page->_language), static_cast<unsigned>(page->_info.encoding), page->_info.endings);
 	_menus.command(IDM_VIEW_WRAP)->setChecked(page->send(SCI_GETWRAPMODE) != SC_WRAP_NONE);
-	updatePosition(page);
+	_navigation->refresh();
 	updateSaveActions();
 	updateReadOnlyActions(page);
 	updateEditActions();
@@ -359,6 +366,7 @@ bool PreviewWindow::addDocument(Source source, const QString &path, DocumentPage
 		page->_number = freeNumber(replaced);
 	styleEditor(*page);
 	NppBookmarks::install(*page, qobject_cast<QMenu *>(_menus.command(IDM_SEARCH_TOGGLE_BOOKMARK)->parent()));
+	NppFolding::install(*page);
 
 	const auto filename = source == Source::File ? QFile::encodeName(path) : QByteArray("");
 	const auto *input = source == Source::Example ? nullptr : filename.constData();
@@ -385,7 +393,7 @@ bool PreviewWindow::addDocument(Source source, const QString &path, DocumentPage
 		if (editor == currentDocument())
 		{
 			updatePosition(editor);
-			updateEditActions();
+			updateUndoActions(editor);
 		}
 	});
 	connect(editor, &ScintillaEditBase::zoom, this, [this, editor](int zoom) {
@@ -406,7 +414,6 @@ bool PreviewWindow::addDocument(Source source, const QString &path, DocumentPage
 	_tabs->setCurrentWidget(editor);
 	if (replaced)
 		removePage(replaced);
-	statusBar()->showMessage(source == Source::File ? tr("Копия файла в памяти") : tr("Черновик в памяти"));
 	editor->setFocus();
 	return true;
 }
@@ -795,15 +802,23 @@ void PreviewWindow::updateEditActions()
 	auto *page = currentDocument();
 	if (!page)
 		return;
-	const bool writable = !page->send(SCI_GETREADONLY);
-	_menus.command(IDM_EDIT_UNDO)->setEnabled(writable && page->send(SCI_CANUNDO));
-	_menus.command(IDM_EDIT_REDO)->setEnabled(writable && page->send(SCI_CANREDO));
+	updateUndoActions(page);
 	_menus.command(IDM_EDIT_PASTE)->setEnabled(page->send(SCI_CANPASTE));
 	_menus.command(IDM_EDIT_CURRENTDIRTOCLIP)->setEnabled(!page->_path.isEmpty());
 }
 
+void PreviewWindow::updateUndoActions(const DocumentPage *page)
+{
+	const bool writable = !page->send(SCI_GETREADONLY);
+	_menus.command(IDM_EDIT_UNDO)->setEnabled(writable && page->send(SCI_CANUNDO));
+	_menus.command(IDM_EDIT_REDO)->setEnabled(writable && page->send(SCI_CANREDO));
+}
+
 void PreviewWindow::addViewMenu()
 {
+	for (int id : NppFolding::commandIds)
+		onCommand(id, [this, id] { NppFolding::execute(*currentDocument(), id); });
+	onCommand(IDM_VIEW_SUMMARY, &PreviewWindow::showSummary);
 	_zoom = _preferences.value("View/Zoom", 0).toInt();
 	onCommand(IDM_VIEW_ZOOMIN, [this] { currentDocument()->send(SCI_ZOOMIN); });
 	onCommand(IDM_VIEW_ZOOMOUT, [this] { currentDocument()->send(SCI_ZOOMOUT); });
@@ -814,6 +829,37 @@ void PreviewWindow::addViewMenu()
 		page->send(SCI_SETWRAPMODE, checked ? SC_WRAP_WORD : SC_WRAP_NONE);
 		page->send(SCI_SETFIRSTVISIBLELINE, page->send(SCI_VISIBLEFROMDOCLINE, firstLine));
 	})->setCheckable(true);
+}
+
+void PreviewWindow::showSummary()
+{
+	auto *page = currentDocument();
+	DocumentStats stats{};
+	if (!_stats(page, &stats))
+	{
+		showFileError(tr("Информация о Файле"), tr("Не удалось прочитать текст из редактора."), page->_path);
+		return;
+	}
+	QStringList rows;
+	const QLocale locale;
+	if (page->_source == Source::File)
+	{
+		const QFileInfo file(page->_path);
+		rows << tr("Полный путь к файлу :  ") + page->_path;
+		if (file.birthTime().isValid())
+			rows << tr("Создан :  ") + locale.toString(file.birthTime(), QLocale::ShortFormat);
+		if (file.lastModified().isValid())
+			rows << tr("Изменён :  ") + locale.toString(file.lastModified(), QLocale::ShortFormat);
+	}
+	rows << tr("Символов (без окончания строки) :  ") + locale.toString(stats.characters)
+	     << tr("Слов :  ") + locale.toString(stats.words)
+	     << tr("Строк :  ") + locale.toString(stats.lines)
+	     << tr("Длина :  ") + locale.toString(stats.bytes)
+	     << tr("%1 выделенных символов (%2 байт) в %3 диапазоне(ах)")
+	            .arg(locale.toString(stats.selectedCharacters), locale.toString(stats.selectedBytes), locale.toString(stats.selectedRanges));
+	QMessageBox dialog(QMessageBox::NoIcon, tr("Информация о Файле"), rows.join('\n'), QMessageBox::Ok, this);
+	dialog.setTextFormat(Qt::PlainText);
+	dialog.exec();
 }
 
 QString textForFind(ScintillaEditBase &editor)
@@ -1008,8 +1054,8 @@ void PreviewWindow::addLanguageActions()
 	}
 }
 
-PreviewWindow::PreviewWindow(Load load, Save save, Search search, FindMatches matches) :
-	_load(load), _save(save), _search(search), _matches(matches), _menus(menuBar())
+PreviewWindow::PreviewWindow(Load load, Save save, Search search, FindMatches matches, CollectStats stats) :
+	_load(load), _save(save), _search(search), _matches(matches), _stats(stats), _menus(menuBar())
 {
 	onCommand(IDM_FILE_NEW, [this] { addDocument(Source::Untitled); });
 	onCommand(IDM_FILE_OPEN, &PreviewWindow::openFiles);
@@ -1065,16 +1111,29 @@ PreviewWindow::PreviewWindow(Load load, Save save, Search search, FindMatches ma
 	for (int id : NppBookmarks::commandIds)
 		onCommand(id, [this, id] { NppBookmarks::execute(*currentDocument(), id); });
 	addTabMenu();
+	new TabContext(*_tabs, _menus);
 	_recentFiles = new RecentFiles(_menus, _preferences, [this](const QStringList &paths) { openPaths(paths); });
 	addLanguageActions();
 	_navigation = new NppNavigation(this, _menus, [this] { return currentDocument(); });
 	addPreferencesMenu();
 	addToolBar(Qt::TopToolBarArea, new EditorToolBar(_menus, this));
 
-	_position = new QLabel(statusBar());
-	statusBar()->addPermanentWidget(_position);
-	_format = new QLabel(statusBar());
-	statusBar()->addPermanentWidget(_format);
+	_editorStatus = new EditorStatus(this, [this](EditorStatus::Part part, QPoint at) {
+		using Part = EditorStatus::Part;
+		int id = 0;
+		switch (part)
+		{
+			case Part::Language: id = IDM_LANG_TEXT; break;
+			case Part::Endings: id = IDM_FORMAT_TODOS; break;
+			case Part::Charset: id = IDM_FORMAT_CONV2_AS_UTF_8; break;
+			case Part::Size: _menus.command(IDM_VIEW_SUMMARY)->trigger(); return;
+			case Part::Position: _menus.command(IDM_SEARCH_GOTOLINE)->trigger(); return;
+			case Part::Typing: return;
+		}
+		if (auto *menu = qobject_cast<QMenu *>(_menus.command(id)->parent()))
+			menu->popup(at);
+	});
+	setStatusBar(_editorStatus);
 	connect(_tabs, &QTabWidget::currentChanged, this, [this](int index) {
 		if (auto *editor = documentAt(index))
 		{
@@ -1093,11 +1152,11 @@ PreviewWindow::PreviewWindow(Load load, Save save, Search search, FindMatches ma
 }
 }
 
-extern "C" int open_window(int argc, char **argv, Load load, Save save, Search search, FindMatches matches)
+extern "C" int open_window(int argc, char **argv, Load load, Save save, Search search, FindMatches matches, CollectStats stats)
 {
 	QApplication app(argc, argv);
 	app.setWindowIcon(QIcon(":/app/npp.ico"));
-	PreviewWindow window(load, save, search, matches);
+	PreviewWindow window(load, save, search, matches, stats);
 	auto paths = app.arguments().mid(1);
 	const bool demo = !paths.isEmpty() && paths.first() == "--demo";
 	if (demo || (!paths.isEmpty() && paths.first() == "--"))

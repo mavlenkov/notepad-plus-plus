@@ -58,8 +58,8 @@ def language_sources():
     cpp = (SCINTILLA / "ScintillaEditView.cpp").read_text()
     header = (SCINTILLA / "ScintillaEditView.h").read_text()
     labels = {}
-    for key, short, lang, lexer in re.findall(r'\{L"([^"]+)",\s*L"([^"]+)",\s*L"[^"]*",\s*(L_\w+),\s*"([^"]+)"\}', cpp):
-        labels[lang] = (key, short, lexer)
+    for key, short, desc, lang, lexer in re.findall(r'\{L"([^"]+)",\s*L"([^"]+)",\s*L"([^"]*)",\s*(L_\w+),\s*"([^"]+)"\}', cpp):
+        labels[lang] = (key, short, lexer, desc)
     menu = find_body((SRC / "Notepad_plus.cpp").read_text(), "LangType Notepad_plus::menuID2LangType(")
     commands = {lang: cmd for cmd, lang in re.findall(r"case (IDM_LANG_\w+)\s*:\s*return (L_\w+);", menu)}
     commands.pop("L_USER", None)  # Win32 UDL is a separate lexer, outside the Linux engine build.
@@ -206,7 +206,7 @@ def generate():
         if key not in by_key:
             continue
         lang, command = by_key[key]
-        _, label, lexer = labels[lang]
+        _, label, lexer, description = labels[lang]
         if key in MARKUP:
             lexer = labels["L_HTML"][2]
         names, lists, groups, props, eol, chars = config(key, lang, setups, cpp)
@@ -224,7 +224,7 @@ def generate():
             for offset in range(size):
                 if item := get_words(source, f"substyle{first+offset}"):
                     words.append((first_style+offset, item))
-        definitions.append((command, literal(label if lang!="L_TEXT" else "Текст"), literal(lexer),
+        definitions.append((command, literal(label if lang!="L_TEXT" else "Текст"), literal(description), literal(lexer),
                             literal(language.get("ext","")), literal(chars),
                             styles.add(merge_styles(light,names)), styles.add(merge_styles(dark,names)),
                             keywords.add(words), substyles.add(alloc),

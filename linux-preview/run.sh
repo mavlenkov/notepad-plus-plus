@@ -27,7 +27,8 @@ mkdir -p -- "$work/tmp"
     fi
     generate_table() {
         local generator=$1 table=$2
-        python3 "$generator" > "$table.new"
+        shift 2
+        python3 "$generator" "$@" > "$table.new"
         if cmp -s -- "$table.new" "$table"; then
             rm -- "$table.new"
         else
@@ -36,6 +37,7 @@ mkdir -p -- "$work/tmp"
     }
     menu_data="$work/menu-data.inc"
     generate_table "$preview/menu-data.py" "$menu_data"
+    generate_table "$preview/menu-data.py" "$work/tab-context.inc" --tab-context
     generate_table "$preview/language-data.py" "$work/language-data.inc"
     generate_table "$preview/view-data.py" "$work/view-data.inc"
     scih="$repo/scintilla/include/Scintilla.h"
@@ -43,10 +45,10 @@ mkdir -p -- "$work/tmp"
     lexh="$repo/lexilla/include/SciLexer.h"
     if [[ ! -s "$bridge" || "$preview/window.cpp" -nt "$bridge" || "$preview/document-tabs.h" -nt "$bridge" || "$preview/find-dialog.h" -nt "$bridge" ||
         "$preview/search-results.h" -nt "$bridge" || "$preview/view-options.h" -nt "$bridge" || "$work/view-data.inc" -nt "$bridge" ||
-        "$preview/bookmarks.h" -nt "$bridge" || "$preview/recent-files.h" -nt "$bridge" || "$repo/PowerEditor/src/rgba_icons.h" -nt "$bridge" ||
+        "$preview/bookmarks.h" -nt "$bridge" || "$preview/editor-status.h" -nt "$bridge" || "$preview/folding.h" -nt "$bridge" || "$preview/recent-files.h" -nt "$bridge" || "$repo/PowerEditor/src/rgba_icons.h" -nt "$bridge" ||
         "$preview/navigation.h" -nt "$bridge" || "$preview/editor-toolbar.h" -nt "$bridge" || "$work/toolbar-data.inc" -nt "$bridge" || "$preview/edit-commands.h" -nt "$bridge" ||
         "$preview/languages.h" -nt "$bridge" || "$work/language-data.inc" -nt "$bridge" ||
-        "$preview/upstream-menu.h" -nt "$bridge" || "$menu_data" -nt "$bridge" || "$repo/PowerEditor/src/menuCmdID.h" -nt "$bridge" ||
+        "$preview/upstream-menu.h" -nt "$bridge" || "$preview/tab-context.h" -nt "$bridge" || "$work/tab-context.inc" -nt "$bridge" || "$menu_data" -nt "$bridge" || "$repo/PowerEditor/src/menuCmdID.h" -nt "$bridge" ||
         "$tab_icons" -nt "$bridge" || "$scih" -nt "$bridge" || "$lexh" -nt "$bridge" || "$0" -nt "$bridge" ]]; then
         pkg-config --cflags --libs Qt6Widgets > "$work/qt-widgets.flags"
         c++ -std=c++17 -O1 -fPIC -shared -Wl,-z,defs -DSCINTILLA_QT=1 \
@@ -58,7 +60,7 @@ mkdir -p -- "$work/tmp"
     fi
 
     binary="$work/npp-linux-preview"
-    if [[ ! -x "$binary" || "$preview/main.rs" -nt "$binary" || "$preview/search_results.rs" -nt "$binary" || "$preview/encoding.rs" -nt "$binary" || "$preview/search.rs" -nt "$binary" || "$preview/пример.rs" -nt "$binary" ||
+    if [[ ! -x "$binary" || "$preview/main.rs" -nt "$binary" || "$preview/summary.rs" -nt "$binary" || "$preview/search_results.rs" -nt "$binary" || "$preview/encoding.rs" -nt "$binary" || "$preview/search.rs" -nt "$binary" || "$preview/пример.rs" -nt "$binary" ||
         "$scih" -nt "$binary" || "$boosth" -nt "$binary" || "$bridge" -nt "$binary" ]]; then
         sed -nE 's/^#define ((SCI_|SCFIND_|SC_CP_|SC_EOL_)[A-Z0-9_]+)[[:blank:]]+(0x[[:xdigit:]]+|[0-9]+)[[:space:]]*$/pub const \1: u32 = \3;/p' \
             "$scih" "$boosth" > "$work/messages.rs"
