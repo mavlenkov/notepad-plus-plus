@@ -248,6 +248,61 @@ void checkpoint(const QString &dir, const QString &source, bool interrupt)
 			!QFileInfo::exists(dir + "/session.xml.bak") && !QFileInfo::exists(dir + "/.clear-pending"), "interrupted clear restored old session");
 	}
 }
+
+void acceptRecovery(const QString &dir, const QString &source, bool damageXml)
+{
+	QString error, archive, oldBackup;
+	Snapshot state;
+	{
+		SessionStore writer(dir);
+		check(writer.open(state, error) == Status::Empty && !writer.acceptRecovered(archive, error) && archive.isEmpty(), "accepted a fresh session");
+		state = sample(source);
+		check(writer.save(state, error), error);
+		oldBackup = backups(dir).first();
+		state.files[1].contents = QByteArray("последние изменения");
+		check(writer.save(state, error), error);
+	}
+	QStringList newer = backups(dir);
+	newer.removeAll(oldBackup);
+	check(newer.size() == 1, "expected one newer generation");
+	put(dir + '/' + (damageXml ? QStringLiteral("session.xml") : newer.first()), QByteArray("bad\0\xff", 5));
+	put(dir + "/личный файл", "обычный файл");
+	QMap<QString, QByteArray> evidence;
+	auto names = backups(dir);
+	names << "session.xml" << "session.xml.bak";
+	for (const auto &name : names)
+		evidence.insert(name, data(dir + '/' + name));
+	{
+		SessionStore reader(dir);
+		check(reader.open(state, error) == Status::Recovered && !reader.writable(), error);
+		// A matching filename can be an unsafe object, even when it is orphaned
+		// and the selected fallback snapshot does not reference it.
+		const QString unsafe = dir + "/buffer-" + QString(64, 'a') + ".utf8";
+		check(QFile::link(source, unsafe), "cannot prepare unsafe recovery archive");
+		check(!reader.acceptRecovered(archive, error) && !error.isEmpty() && !reader.writable() && archive.isEmpty() &&
+			QDir(dir).entryList({"recovery-*"}, QDir::Dirs).isEmpty() && QFileInfo(unsafe).isSymLink(), "unsafe archive accepted or left partial copies");
+		for (auto it = evidence.cbegin(); it != evidence.cend(); ++it)
+			check(data(dir + '/' + it.key()) == it.value(), "failed archive changed a source");
+		check(QFile::remove(unsafe), "unsafe fixture");
+		check(reader.acceptRecovered(archive, error) && reader.writable() && error.isEmpty(), error);
+		check(QFileInfo(archive).absolutePath() == dir && mode(archive) == 0700, "archive directory/permissions");
+		for (auto it = evidence.cbegin(); it != evidence.cend(); ++it)
+			check(data(archive + '/' + it.key()) == it.value() && mode(archive + '/' + it.key()) == 0600, "archive is not a private, byte-exact copy");
+		check(!QFileInfo::exists(archive + "/личный файл") && data(dir + "/session.xml") == evidence["session.xml.bak"], "wrong repaired baseline");
+		state.files[1].contents = QByteArray("новые правки после восстановления");
+		check(reader.save(state, error), error);
+	}
+	{
+		SessionStore next(dir);
+		Snapshot again;
+		check(next.open(again, error) == Status::Loaded && next.writable() && again.files[1].contents == state.files[1].contents,
+			"new edits after confirmed recovery were not restored");
+		check(next.clear(error), error);
+	}
+	for (auto it = evidence.cbegin(); it != evidence.cend(); ++it)
+		check(data(archive + '/' + it.key()) == it.value(), "later clear damaged the accepted recovery archive");
+	check(data(dir + "/личный файл") == "обычный файл" && data(source) == "исходный файл", "user files changed");
+}
 }
 
 int main(int argc, char **argv)
@@ -261,7 +316,9 @@ int main(int argc, char **argv)
 			SessionStore second(args[2]);
 			Snapshot s;
 			QString err;
-			check(second.open(s, err) == Status::Busy && !err.isEmpty() && !second.writable() && !second.clear(err), "incorrect lock state");
+			QString archive;
+			check(second.open(s, err) == Status::Busy && !err.isEmpty() && !second.writable() && !second.clear(err) &&
+				!second.acceptRecovered(archive, err) && archive.isEmpty(), "incorrect lock state");
 			return 0;
 		}
 		check(args.size() == 2, "supply a project-local test directory");
@@ -277,7 +334,10 @@ int main(int argc, char **argv)
 			unsafeBackup(run.filePath(QString::number(n)), source, n);
 		checkpoint(run.filePath("explicit"), source, false);
 		checkpoint(run.filePath("interrupted-explicit"), source, true);
+		acceptRecovery(run.filePath("accepted-xml"), source, true);
+		acceptRecovery(run.filePath("accepted-buffer"), source, false);
 		std::puts("PASS session metadata, previous generations, empty and unchanged backups, ownership, process lock, interrupted commit, fallback, traversal, symlink, missing data, explicit discard and interrupted reset");
+		std::puts("PASS explicit recovery, byte-exact private archive, refusal of unsafe files, resumed autosaves and retained evidence across reset");
 	}
 	catch (const std::exception &error)
 	{

@@ -11,12 +11,14 @@
 #include <unistd.h>
 
 #include <QCryptographicHash>
+#include <QDateTime>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
 #include <QMap>
 #include <QSaveFile>
 #include <QSet>
+#include <QTemporaryDir>
 #include <QUuid>
 #include <QXmlStreamReader>
 #include <QXmlStreamWriter>
@@ -112,7 +114,12 @@ public:
 				return Status::Error;
 			out = std::move(loaded);
 			if (!finishCheckpoint(checkpoint, message))
+			{
+				_recoverySource = checkpointName;
+				_xml = std::move(checkpoint);
+				_refs = std::move(refs);
 				return Status::Recovered;
+			}
 			collectUnused(refs, {});
 			_xml = std::move(checkpoint);
 			_refs = std::move(refs);
@@ -132,6 +139,11 @@ public:
 			decode(previous, loaded, refs, secondaryError))
 		{
 			out = std::move(loaded);
+			_recoverySource = previousName;
+			_xml = std::move(previous);
+			_refs = std::move(refs);
+			_primaryWasPresent = sawCurrent;
+			_primaryAtRecovery = std::move(current);
 			message = QStringLiteral("Автосессия недоступна. Открыта предыдущая версия. Автозапись приостановлена: %1")
 				.arg(primaryError.isEmpty() ? QStringLiteral("отсутствует session.xml") : primaryError);
 			return Status::Recovered;
@@ -145,6 +157,52 @@ public:
 		message = QStringLiteral("Не удалось восстановить автосессию. Содержимое каталога %1 сохранено. %2 %3")
 			.arg(_root, primaryError, secondaryError).trimmed();
 		return Status::Error;
+	}
+
+	// Called only after the user explicitly chooses the recovered generation.
+	bool acceptRecovered(QString &archivePath, QString &error)
+	{
+		archivePath.clear();
+		error.clear();
+		if (_recoverySource.isEmpty() || _writable)
+		{
+			error = QStringLiteral("Нет восстановленной автосессии для подтверждения.");
+			return false;
+		}
+		const auto validate = [&] {
+			QByteArray source, primary;
+			bool exists = false;
+			if (!readBytes(_recoverySource, source, exists, error))
+				return false;
+			bool changed = !exists || source != _xml;
+			if (_recoverySource == previousName)
+			{
+				if (!readBytes(currentName, primary, exists, error))
+					return false;
+				changed |= exists != _primaryWasPresent || primary != _primaryAtRecovery;
+			}
+			if (changed)
+			{
+				error = QStringLiteral("Файлы сессии изменились после восстановления. Требуется повторное открытие сессии.");
+				return false;
+			}
+			for (const auto &name : _refs)
+				if (!ensureBackup(name, std::nullopt, error))
+					return false;
+			return true;
+		};
+		if (!validate() || !archiveRecovery(archivePath, error))
+			return false;
+		if (!validate() || (_recoverySource == checkpointName ? !finishCheckpoint(_xml, error) : !atomicWrite(currentName, _xml, error)))
+		{
+			error += QStringLiteral(" Исходные файлы сохранены в %1.").arg(archivePath);
+			return false;
+		}
+		collectUnused(_refs, {});
+		_recoverySource.clear();
+		_primaryAtRecovery.clear();
+		_writable = true;
+		return true;
 	}
 
 	bool save(const Snapshot &snapshot, QString &error, bool retirePrevious = false)
@@ -289,6 +347,8 @@ private:
 	bool _configured, _writable = false;
 	int _dir = -1, _lock = -1;
 	QByteArray _xml;
+	QByteArray _recoverySource, _primaryAtRecovery;
+	bool _primaryWasPresent = false;
 	QMap<QString, QByteArray> _refs;
 	struct Fingerprint { ino_t inode; off_t size; timespec mtime, ctime; };
 	QMap<QByteArray, Fingerprint> _verified;
@@ -353,6 +413,85 @@ private:
 			old.mtime.tv_nsec == st.st_mtim.tv_nsec && old.ctime.tv_sec == st.st_ctim.tv_sec && old.ctime.tv_nsec == st.st_ctim.tv_nsec;
 	}
 	static Fingerprint fingerprint(const struct stat &st) { return {st.st_ino, st.st_size, st.st_mtim, st.st_ctim}; }
+	bool archiveRecovery(QString &path, QString &error) const
+	{
+		const auto stamp = QDateTime::currentDateTimeUtc().toString("yyyyMMdd-HHmmss");
+		QTemporaryDir archive(anchored() + "/recovery-" + stamp + "-XXXXXX"); // Creates a new directory, mode 0700.
+		if (!archive.isValid())
+		{
+			error = QStringLiteral("Не удалось создать архив восстановления: %1").arg(archive.errorString());
+			return false;
+		}
+		QList<QByteArray> names = resetFiles();
+		names.append(resetName);
+		QMap<QByteArray, Fingerprint> copied;
+		auto problem = [&](const QByteArray &name, const QString &reason) {
+			error = QStringLiteral("Не удалось создать безопасную копию %1: %2").arg(QString::fromLatin1(name), reason);
+			return false;
+		};
+		for (const auto &name : names)
+		{
+			const int fd = ::openat(_dir, name.constData(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+			if (fd < 0 && errno == ENOENT && !validName(name))
+				continue; // An absent manifest is itself part of the recovery state.
+			if (fd < 0)
+				return problem(name, QString::fromLocal8Bit(std::strerror(errno)));
+			QFile in;
+			if (!in.open(fd, QIODevice::ReadOnly, QFileDevice::AutoCloseHandle))
+			{
+				::close(fd);
+				return problem(name, in.errorString());
+			}
+			struct stat before{}, after{};
+			if (!privateFile(fd, before))
+				return problem(name, QStringLiteral("ожидался обычный приватный файл"));
+			// Do not validate damaged contents as text: preserve their exact original bytes.
+			QFile out(archive.filePath(QString::fromLatin1(name)));
+			if (!out.open(QIODevice::WriteOnly | QIODevice::NewOnly))
+				return problem(name, out.errorString());
+			if (::fchmod(out.handle(), 0600))
+				return problem(name, QString::fromLocal8Bit(std::strerror(errno)));
+			char buffer[64 * 1024];
+			qint64 size;
+			while ((size = in.read(buffer, sizeof(buffer))) > 0)
+				if (out.write(buffer, size) != size)
+					return problem(name, out.errorString());
+			if (size < 0)
+				return problem(name, in.errorString());
+			if (!out.flush() || ::fsync(out.handle()))
+				return problem(name, QStringLiteral("не удалось зафиксировать копию на диске"));
+			if (!privateFile(fd, after) || !matches(fingerprint(before), after))
+				return problem(name, QStringLiteral("файл изменился во время копирования"));
+			copied.insert(name, fingerprint(after));
+		}
+		auto now = resetFiles();
+		now.append(resetName);
+		if (now != names)
+			return problem("session.xml", QStringLiteral("изменился состав файлов во время копирования"));
+		for (const auto &name : now)
+		{
+			struct stat current{};
+			const auto it = copied.constFind(name);
+			if (::fstatat(_dir, name.constData(), &current, AT_SYMLINK_NOFOLLOW) == 0)
+			{
+				if (it == copied.cend() || !matches(*it, current))
+					return problem(name, QStringLiteral("исходный файл изменился"));
+			}
+			else if (errno != ENOENT || it != copied.cend())
+				return problem(name, QString::fromLocal8Bit(std::strerror(errno)));
+		}
+		const auto leaf = QFileInfo(archive.path()).fileName();
+		const int dir = ::openat(_dir, QFile::encodeName(leaf).constData(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+		if (dir < 0)
+			return problem("session.xml", QString::fromLocal8Bit(std::strerror(errno)));
+		const bool durable = ::fsync(dir) == 0 && ::fsync(_dir) == 0;
+		::close(dir);
+		if (!durable)
+			return problem("session.xml", QStringLiteral("не удалось зафиксировать каталог архива на диске"));
+		archive.setAutoRemove(false); // Later saves and an explicit reset leave recovery archives intact.
+		path = QDir(_root).filePath(leaf);
+		return true;
+	}
 	void collectUnused(const QMap<QString, QByteArray> &current, const QMap<QString, QByteArray> &previous)
 	{
 		QSet<QByteArray> keep;
