@@ -31,12 +31,15 @@
 #include <QTimer>
 #include <QUrl>
 
+#include "bookmarks.h"
 #include "document-tabs.h"
 #include "edit-commands.h"
 #include "editor-toolbar.h"
 #include "find-dialog.h"
 #include "languages.h"
 #include "navigation.h"
+#include "search-results.h"
+#include "view-options.h"
 #include "upstream-menu.h"
 #include "ScintillaEditBase.h"
 #include "SciLexer.h"
@@ -189,6 +192,7 @@ public:
 			return true;
 		if (!Languages::apply(*this, id))
 			return false;
+		ViewOptions::languageChanged(*this, id);
 		_language = id;
 		return true;
 	}
@@ -205,7 +209,7 @@ QString fileKey(const QString &path)
 class PreviewWindow final : public QMainWindow
 {
 public:
-	PreviewWindow(Load load, Save save, Search search);
+	PreviewWindow(Load load, Save save, Search search, FindMatches matches);
 	bool addDocument(Source source, const QString &path = {}, DocumentPage *replaced = nullptr);
 	void openPaths(const QStringList &paths);
 
@@ -216,6 +220,9 @@ private:
 	Load _load;
 	Save _save;
 	Search _search;
+	FindMatches _matches;
+	SearchResults *_results;
+	ViewOptions *_viewOptions;
 	UpstreamMenu _menus;
 	DocumentTabs *_tabs;
 	NppNavigation *_navigation = nullptr;
@@ -239,6 +246,7 @@ private:
 	void updateSaveActions();
 	void addEditMenu();
 	void addSearchMenu();
+	QString findAll(const QByteArray &needle, unsigned mode, unsigned flags, bool allDocuments);
 	void addTabMenu();
 	void addDocumentList(QMenu *menu, bool numbered);
 	void addLanguageActions();
@@ -257,6 +265,7 @@ private:
 	bool mayClose(DocumentPage *page, CloseChoice *remaining = nullptr);
 	void closeGroup(int command);
 	void reloadFile();
+	void updateReadOnlyActions(DocumentPage *page);
 	void updateEditActions();
 	void addViewMenu();
 	int _zoom = 0;
@@ -327,6 +336,7 @@ void PreviewWindow::updateActiveInfo(DocumentPage *page)
 	_menus.command(IDM_VIEW_WRAP)->setChecked(page->send(SCI_GETWRAPMODE) != SC_WRAP_NONE);
 	updatePosition(page);
 	updateSaveActions();
+	updateReadOnlyActions(page);
 	updateEditActions();
 }
 
@@ -346,6 +356,7 @@ bool PreviewWindow::addDocument(Source source, const QString &path, DocumentPage
 	if (source == Source::Untitled)
 		page->_number = freeNumber(replaced);
 	styleEditor(*page);
+	NppBookmarks::install(*page, qobject_cast<QMenu *>(_menus.command(IDM_SEARCH_TOGGLE_BOOKMARK)->parent()));
 
 	const auto filename = source == Source::File ? QFile::encodeName(path) : QByteArray("");
 	const auto *input = source == Source::Example ? nullptr : filename.constData();
@@ -359,6 +370,7 @@ bool PreviewWindow::addDocument(Source source, const QString &path, DocumentPage
 		page->setLanguage(IDM_LANG_TEXT);
 	page->_savedEncoding = page->_info.encoding;
 	page->send(SCI_SETZOOM, _zoom);
+	_viewOptions->attach(*page);
 	auto *editor = page.get();
 	const int index = _tabs->addTab(editor, _savedIcon, editor->name().replace('&', "&&"));
 	page.release(); // The tab widget now owns the editor.
@@ -433,6 +445,7 @@ void PreviewWindow::reloadFile()
 		tr("Изменения в документе будут потеряны. Загрузить файл заново?"),
 		QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes)
 		return;
+	const bool readOnly = page->send(SCI_GETREADONLY);
 	const auto anchor = page->send(SCI_GETANCHOR);
 	const auto caret = page->send(SCI_GETCURRENTPOS);
 	const auto line = page->send(SCI_GETFIRSTVISIBLELINE);
@@ -444,6 +457,8 @@ void PreviewWindow::reloadFile()
 	}
 	page->_savedEncoding = page->_info.encoding;
 	page->setLanguage(page->_manualLanguage ? page->_language : page->detectLanguage(page->_path), true);
+	_viewOptions->attach(*page);
+	page->send(SCI_SETREADONLY, readOnly);
 	const auto length = page->send(SCI_GETLENGTH);
 	page->send(SCI_SETSEL, qMin(anchor, length), qMin(caret, length));
 	page->send(SCI_SETFIRSTVISIBLELINE, line);
@@ -724,6 +739,17 @@ void PreviewWindow::addEditMenu()
 	action(IDM_EDIT_PASTE, SCI_PASTE);
 	action(IDM_EDIT_DELETE, SCI_CLEAR);
 	action(IDM_EDIT_SELECTALL, SCI_SELECTALL);
+	onCommand(IDM_EDIT_TOGGLEREADONLY, [this](bool enabled) {
+		auto *page = currentDocument();
+		page->send(SCI_SETREADONLY, enabled);
+		updateActiveInfo(page);
+	})->setCheckable(true);
+	for (int id : {IDM_EDIT_SETREADONLYFORALLDOCS, IDM_EDIT_CLEARREADONLYFORALLDOCS})
+		onCommand(id, [this, id] {
+			for (int i = 0; i < _tabs->count(); ++i)
+				documentAt(i)->send(SCI_SETREADONLY, id == IDM_EDIT_SETREADONLYFORALLDOCS);
+			updateActiveInfo(currentDocument());
+		});
 	for (int id : NppEdit::commandIds)
 		onCommand(id, [this, id] { NppEdit::execute(*currentDocument(), id); });
 	for (int id : {IDM_EDIT_FULLPATHTOCLIP, IDM_EDIT_FILENAMETOCLIP, IDM_EDIT_CURRENTDIRTOCLIP})
@@ -740,13 +766,25 @@ void PreviewWindow::addEditMenu()
 	connect(qobject_cast<QMenu *>(_menus.command(IDM_EDIT_UNDO)->parent()), &QMenu::aboutToShow, this, &PreviewWindow::updateEditActions);
 }
 
+void PreviewWindow::updateReadOnlyActions(DocumentPage *page)
+{
+	const bool writable = !page->send(SCI_GETREADONLY);
+	_menus.command(IDM_EDIT_TOGGLEREADONLY)->setChecked(!writable);
+	for (int id : NppEdit::commandIds)
+		_menus.command(id)->setEnabled(writable);
+	for (int id : {IDM_EDIT_CUT, IDM_EDIT_DELETE, IDM_FORMAT_TODOS, IDM_FORMAT_TOUNIX, IDM_FORMAT_TOMAC,
+		IDM_FORMAT_CONV2_AS_UTF_8, IDM_FORMAT_CONV2_UTF_8, IDM_FORMAT_CONV2_UTF_16LE, IDM_FORMAT_CONV2_UTF_16BE})
+		_menus.command(id)->setEnabled(writable);
+}
+
 void PreviewWindow::updateEditActions()
 {
 	auto *page = currentDocument();
 	if (!page)
 		return;
-	_menus.command(IDM_EDIT_UNDO)->setEnabled(page->send(SCI_CANUNDO));
-	_menus.command(IDM_EDIT_REDO)->setEnabled(page->send(SCI_CANREDO));
+	const bool writable = !page->send(SCI_GETREADONLY);
+	_menus.command(IDM_EDIT_UNDO)->setEnabled(writable && page->send(SCI_CANUNDO));
+	_menus.command(IDM_EDIT_REDO)->setEnabled(writable && page->send(SCI_CANREDO));
 	_menus.command(IDM_EDIT_PASTE)->setEnabled(page->send(SCI_CANPASTE));
 	_menus.command(IDM_EDIT_CURRENTDIRTOCLIP)->setEnabled(!page->_path.isEmpty());
 }
@@ -784,15 +822,91 @@ QString textForFind(ScintillaEditBase &editor)
 	return text ? QString::fromUtf8(text, end - start) : QString();
 }
 
+QString PreviewWindow::findAll(const QByteArray &needle, unsigned mode, unsigned flags, bool allDocuments)
+{
+	_results->beginSearch(QString::fromUtf8(needle));
+	flags |= FindDialog::Wrap;
+	if (allDocuments)
+		flags &= ~FindDialog::InSelection;
+	const int files = allDocuments ? _tabs->count() : 1;
+	for (int i = 0; i < files; ++i)
+	{
+		auto *page = allDocuments ? documentAt(i) : currentDocument();
+		_results->beginFile(page, page->_path.isEmpty() ? page->name() : page->_path, page->_path);
+		if (auto *error = _matches(page, mode, flags, needle.constData(), _results, &SearchResults::receive))
+		{
+			_results->discardSearch();
+			return QString::fromUtf8(error);
+		}
+	}
+	const auto count = _results->finishSearch(files);
+	for (int id : {IDM_FOCUS_ON_FOUND_RESULTS, IDM_SEARCH_GOTONEXTFOUND, IDM_SEARCH_GOTOPREVFOUND})
+		_menus.command(id)->setEnabled(true);
+	return tr("Найдено совпадений: %1").arg(count);
+}
+
 void PreviewWindow::addSearchMenu()
 {
+	_results = new SearchResults(this, [this](QWidget *document, const QString &path, qintptr start, qintptr end) {
+		auto *page = documentAt(_tabs->indexOf(document));
+		if (!page && !path.isEmpty())
+		{
+			openPaths({path});
+			page = findFile(path);
+		}
+		if (!page)
+		{
+			statusBar()->showMessage(tr("Документ закрыт"));
+			return;
+		}
+		_tabs->setCurrentWidget(page);
+		const auto length = page->send(SCI_GETLENGTH);
+		page->send(SCI_SETSEL, qMin(start, length), qMin(end, length));
+		page->send(SCI_SCROLLCARET);
+		page->setFocus();
+	});
+	addDockWidget(Qt::BottomDockWidgetArea, _results);
+	_results->hide();
+	onCommand(IDM_FOCUS_ON_FOUND_RESULTS, [this] { _results->focusResults(); })->setEnabled(false);
+	onCommand(IDM_SEARCH_GOTONEXTFOUND, [this] { _results->nextHit(false); })->setEnabled(false);
+	onCommand(IDM_SEARCH_GOTOPREVFOUND, [this] { _results->nextHit(true); })->setEnabled(false);
 	auto run = [this](FindDialog::Action action, FindDialog::Mode mode, unsigned flags,
 		const QString &pattern, const QString &replacement) {
 		const auto needle = pattern.toUtf8();
 		const auto insert = replacement.toUtf8();
 		intptr_t count = 0;
-		auto message = QString::fromUtf8(_search(currentDocument(), static_cast<unsigned>(action),
-			static_cast<unsigned>(mode), flags, needle.constData(), insert.constData(), &count));
+		QString message;
+		if (action == FindDialog::Action::FindAllCurrent || action == FindDialog::Action::FindAllOpen)
+		{
+			message = findAll(needle, static_cast<unsigned>(mode), flags, action == FindDialog::Action::FindAllOpen);
+		}
+		else if (action == FindDialog::Action::ReplaceAllOpen)
+		{
+			const auto whole = (flags | FindDialog::Wrap) & ~FindDialog::InSelection;
+			for (int i = 0; i < _tabs->count(); ++i)
+			{
+				auto *page = documentAt(i);
+				if (page->send(SCI_GETREADONLY))
+					continue;
+				intptr_t replaced = 0;
+				const auto result = _search(page, static_cast<unsigned>(FindDialog::Action::ReplaceAll),
+					static_cast<unsigned>(mode), whole, needle.constData(), insert.constData(), &replaced);
+				if (replaced < 0)
+				{
+					message = QString::fromUtf8(result);
+					break;
+				}
+				count += replaced;
+			}
+			if (message.isEmpty())
+				message = count == 1 ? tr("Замена в открытых файлах: заменено 1 совпадение")
+					: tr("Замена в открытых файлах: заменено %1 совпадений").arg(count);
+		}
+		else
+		{
+			message = QString::fromUtf8(_search(currentDocument(), static_cast<unsigned>(action),
+				static_cast<unsigned>(mode), flags, needle.constData(), insert.constData(), &count));
+		}
 		message.replace("$INT_REPLACE$", QString::number(count)).replace("$STR_REPLACE$", pattern);
 		statusBar()->showMessage(message);
 		return message;
@@ -804,7 +918,7 @@ void PreviewWindow::addSearchMenu()
 	}, [this] {
 		const auto *editor = currentDocument();
 		return editor && !editor->send(SCI_GETSELECTIONEMPTY);
-	});
+	}, &_preferences);
 	auto show = [this, dialog](bool replace) { dialog->showTab(replace, textForFind(*currentDocument())); };
 	onCommand(IDM_SEARCH_FIND, [show] { show(false); });
 	onCommand(IDM_SEARCH_FINDNEXT, [dialog] { dialog->repeat(false); });
@@ -881,8 +995,8 @@ void PreviewWindow::addLanguageActions()
 	}
 }
 
-PreviewWindow::PreviewWindow(Load load, Save save, Search search) :
-	_load(load), _save(save), _search(search), _menus(menuBar())
+PreviewWindow::PreviewWindow(Load load, Save save, Search search, FindMatches matches) :
+	_load(load), _save(save), _search(search), _matches(matches), _menus(menuBar())
 {
 	onCommand(IDM_FILE_NEW, [this] { addDocument(Source::Untitled); });
 	onCommand(IDM_FILE_OPEN, &PreviewWindow::openFiles);
@@ -933,7 +1047,10 @@ PreviewWindow::PreviewWindow(Load load, Save save, Search search) :
 	setCentralWidget(_tabs);
 	addEditMenu();
 	addViewMenu();
+	_viewOptions = new ViewOptions(_menus, _preferences, *_tabs);
 	addSearchMenu();
+	for (int id : NppBookmarks::commandIds)
+		onCommand(id, [this, id] { NppBookmarks::execute(*currentDocument(), id); });
 	addTabMenu();
 	addLanguageActions();
 	_navigation = new NppNavigation(this, _menus, [this] { return currentDocument(); });
@@ -962,11 +1079,11 @@ PreviewWindow::PreviewWindow(Load load, Save save, Search search) :
 }
 }
 
-extern "C" int open_window(int argc, char **argv, Load load, Save save, Search search)
+extern "C" int open_window(int argc, char **argv, Load load, Save save, Search search, FindMatches matches)
 {
 	QApplication app(argc, argv);
 	app.setWindowIcon(QIcon(":/app/npp.ico"));
-	PreviewWindow window(load, save, search);
+	PreviewWindow window(load, save, search, matches);
 	auto paths = app.arguments().mid(1);
 	const bool demo = !paths.isEmpty() && paths.first() == "--demo";
 	if (demo || (!paths.isEmpty() && paths.first() == "--"))

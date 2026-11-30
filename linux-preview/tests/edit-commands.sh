@@ -12,7 +12,7 @@ fi
 export TMPDIR="$testdir"
 python3 "$preview/menu-data.py" "$testdir/menu-data.inc"
 pkg-config --cflags --libs Qt6Widgets Qt6Test > "$testdir/qt.flags"
-mkdir -p -m 700 -- "$testdir/runtime"
+install -d -m 700 -- "$testdir/runtime"
 for test in edit-commands navigation; do
     c++ -std=c++17 -O1 -fPIC -DSCINTILLA_QT=1 \
         -I"$repo/scintilla/qt/ScintillaEditBase" -I"$repo/scintilla/include" \

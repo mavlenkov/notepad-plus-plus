@@ -65,6 +65,14 @@ fn extended(text: &str) -> Vec<u8> {
     String::from_utf16_lossy(&output).into_bytes()
 }
 
+fn input(mode: u32, value: &CStr) -> Cow<'_, [u8]> {
+    if mode == EXTENDED {
+        Cow::Owned(extended(&value.to_string_lossy()))
+    } else {
+        Cow::Borrowed(value.to_bytes())
+    }
+}
+
 struct Query<'a> {
     view: View,
     pattern: Cow<'a, [u8]>,
@@ -222,7 +230,12 @@ impl Query<'_> {
         })
     }
 
-    fn all(&self, replacing: bool, count: &mut isize) -> SearchResult<()> {
+    fn all(
+        &self,
+        replacing: bool,
+        count: &mut isize,
+        mut visit: impl FnMut(Range<isize>) -> SearchResult<()>,
+    ) -> SearchResult<()> {
         let selection = self.selection();
         let length = self.send(SCI_GETLENGTH, 0, 0);
         let in_selection = self.options & IN_SELECTION != 0;
@@ -247,6 +260,7 @@ impl Query<'_> {
             if found.end > scope.end {
                 break;
             }
+            visit(found.clone())?;
             let last = found.end == scope.end;
             let matched = found.end - found.start;
             let inserted = if replacing {
@@ -280,6 +294,32 @@ impl Query<'_> {
     }
 }
 
+pub(super) fn for_each_match(
+    view: View,
+    mode: u32,
+    options: u32,
+    pattern: &CStr,
+    visit: impl FnMut(Range<isize>) -> SearchResult<()>,
+) -> SearchResult<()> {
+    if pattern.is_empty() {
+        return Ok(());
+    }
+    let query = Query {
+        view,
+        mode,
+        options,
+        pattern: input(mode, pattern),
+        replacement: Cow::Borrowed(&[]),
+    };
+    let start = query.send(SCI_GETTARGETSTART, 0, 0);
+    let end = query.send(SCI_GETTARGETEND, 0, 0);
+    let flags = query.send(SCI_GETSEARCHFLAGS, 0, 0);
+    let result = query.all(false, &mut 0, visit);
+    query.send(SCI_SETTARGETRANGE, start, end);
+    query.send(SCI_SETSEARCHFLAGS, flags, 0);
+    result
+}
+
 pub(super) extern "C" fn execute(
     view: View,
     action: u32,
@@ -291,13 +331,6 @@ pub(super) extern "C" fn execute(
 ) -> *const c_char {
     let pattern = unsafe { CStr::from_ptr(pattern) };
     let replacement = unsafe { CStr::from_ptr(replacement) };
-    fn input(mode: u32, value: &CStr) -> Cow<'_, [u8]> {
-        if mode == EXTENDED {
-            Cow::Owned(extended(&value.to_string_lossy()))
-        } else {
-            Cow::Borrowed(value.to_bytes())
-        }
-    }
     let count = unsafe { &mut *count };
     *count = 0;
     if pattern.is_empty() {
@@ -311,8 +344,14 @@ pub(super) extern "C" fn execute(
         replacement: input(mode, replacement),
     };
     let result = match action {
+        REPLACE_ALL if query.send(SCI_GETREADONLY, 0, 0) != 0 => Err(
+            c"Замена всех: Невозможно заменить текст. Текущий документ доступен только для чтения.",
+        ),
+        REPLACE if query.send(SCI_GETREADONLY, 0, 0) != 0 => {
+            Err(c"Замена: Невозможно заменить текст. Текущий документ доступен только для чтения.")
+        }
         NEXT | PREVIOUS | REPLACE => query.single(action),
-        COUNT => query.all(false, count).map(|()| {
+        COUNT => query.all(false, count, |_| Ok(())).map(|()| {
             if *count == 1 {
                 c"Подсчёт: 1 совпадение"
             } else {
@@ -321,7 +360,7 @@ pub(super) extern "C" fn execute(
         }),
         REPLACE_ALL => {
             query.send(SCI_BEGINUNDOACTION, 0, 0);
-            let result = query.all(true, count);
+            let result = query.all(true, count, |_| Ok(()));
             query.send(SCI_ENDUNDOACTION, 0, 0);
             result.map(|()| {
                 if *count == 1 {
@@ -333,7 +372,13 @@ pub(super) extern "C" fn execute(
         }
         _ => Err(c"Поиск: Ошибка поиска"),
     };
-    result.unwrap_or_else(|error| error).as_ptr()
+    match result {
+        Ok(message) => message.as_ptr(),
+        Err(error) => {
+            *count = -1;
+            error.as_ptr()
+        }
+    }
 }
 
 #[cfg(test)]

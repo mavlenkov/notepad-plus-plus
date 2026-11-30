@@ -21,6 +21,7 @@
 #include <QRadioButton>
 #include <QShortcut>
 #include <QSignalBlocker>
+#include <QSettings>
 #include <QSlider>
 #include <QTabBar>
 #include <QToolButton>
@@ -28,12 +29,12 @@
 class FindDialog : public QDialog
 {
 public:
-	enum class Action : unsigned { Next, Previous, Replace, ReplaceAll, Count };
+	enum class Action : unsigned { Next, Previous, Replace, ReplaceAll, Count, ReplaceAllOpen, FindAllCurrent, FindAllOpen };
 	enum class Mode : unsigned { Normal, Extended, Regex };
 	enum Flag : unsigned { WholeWord = 1, MatchCase = 2, Wrap = 4, DotNewline = 8, InSelection = 16, Backwards = 32 };
 	using Handler = std::function<QString(Action, Mode, unsigned, const QString &, const QString &)>;
 
-	FindDialog(QWidget *owner, Handler handler, std::function<void()> focusEditor, std::function<bool()> hasSelection);
+	FindDialog(QWidget *owner, Handler handler, std::function<void()> focusEditor, std::function<bool()> hasSelection, QSettings *prefs = nullptr);
 	void showTab(bool replace, const QString &selectedText = {});
 	void repeat(bool backwards);
 
@@ -61,6 +62,7 @@ private:
 	QPushButton *_findAllCurrent;
 	QPushButton *_findAllOpen;
 	QPushButton *_replaceAllOpen;
+	QCheckBox *_confirmAll;
 	QCheckBox *_inSelection = nullptr;
 	QCheckBox *_backwards;
 	QCheckBox *_wholeWord;
@@ -86,7 +88,7 @@ private:
 };
 
 inline FindDialog::FindDialog(QWidget *owner, Handler handler, std::function<void()> focusEditor,
-	std::function<bool()> hasSelection) : QDialog(owner), _handler(std::move(handler)),
+	std::function<bool()> hasSelection, QSettings *prefs) : QDialog(owner), _handler(std::move(handler)),
 	_focusEditor(std::move(focusEditor)), _hasSelection(std::move(hasSelection))
 {
 	setWindowFlag(Qt::WindowContextHelpButtonHint, false);
@@ -158,8 +160,15 @@ inline FindDialog::FindDialog(QWidget *owner, Handler handler, std::function<voi
 	_findAllCurrent = makeButton(tr("Найти все в\n&Текущем Документе"));
 	_findAllOpen = makeButton(tr("Найти все во Всех\n&Открытых Документах"));
 	_replaceAllOpen = makeButton(tr("Заменить все во Всех\nОткрытых &Документах"));
-	for (auto *button : { _findAllCurrent, _findAllOpen, _replaceAllOpen })
-		button->setEnabled(false);
+	_confirmAll = new QCheckBox(this);
+	_confirmAll->setToolTip(tr("Подтвердите действие «Заменить всё во всех открытых документах»"));
+	_confirmAll->setAccessibleName(_confirmAll->toolTip());
+	_confirmAll->setChecked(!prefs || prefs->value("Search/ConfirmReplaceAllOpen", true).toBool());
+	if (prefs)
+		connect(_confirmAll, &QCheckBox::toggled, this, [prefs](bool checked) {
+			prefs->setValue("Search/ConfirmReplaceAllOpen", checked);
+		});
+	_body->addWidget(_confirmAll, 3, 5);
 	_body->addWidget(_count, 1, 4);
 	_body->addWidget(_replace, 1, 4);
 	_body->addWidget(_findAllCurrent, 2, 4);
@@ -232,6 +241,9 @@ inline FindDialog::FindDialog(QWidget *owner, Handler handler, std::function<voi
 	connect(_count, &QPushButton::clicked, this, [this] { run(Action::Count); });
 	connect(_replace, &QPushButton::clicked, this, [this] { run(Action::Replace); });
 	connect(_replaceAll, &QPushButton::clicked, this, [this] { run(Action::ReplaceAll); });
+	connect(_findAllCurrent, &QPushButton::clicked, this, [this] { run(Action::FindAllCurrent); });
+	connect(_findAllOpen, &QPushButton::clicked, this, [this] { run(Action::FindAllOpen); });
+	connect(_replaceAllOpen, &QPushButton::clicked, this, [this] { run(Action::ReplaceAllOpen); });
 	connect(close, &QPushButton::clicked, this, &FindDialog::reject);
 	connect(_regex, &QRadioButton::toggled, this, &FindDialog::updateMode);
 	connect(_transparency, &QGroupBox::toggled, this, &FindDialog::updateOpacity);
@@ -276,7 +288,7 @@ inline void FindDialog::setTab(int index)
 	const bool replacing = index == 1;
 	setWindowTitle(_tabs->tabText(index));
 	for (auto *widget : std::initializer_list<QWidget *>{ _replacementLabel, _replacement, _swap,
-		_replace, _replaceAll, _replaceAllOpen })
+		_replace, _replaceAll, _replaceAllOpen, _confirmAll })
 		widget->setVisible(replacing);
 	for (auto *widget : { _count, _findAllCurrent, _findAllOpen })
 		widget->setVisible(!replacing);
@@ -406,9 +418,14 @@ inline void FindDialog::run(Action action)
 		showTab(_tabs->currentIndex() == 1);
 		return;
 	}
+	if (action == Action::ReplaceAllOpen && _confirmAll->isChecked()
+		&& QMessageBox::question(this, tr("Вы уверены?"),
+			tr("Вы точно хотите заменить все совпадения во всех открытых документах?"),
+			QMessageBox::Ok | QMessageBox::Cancel, QMessageBox::Cancel) != QMessageBox::Ok)
+		return;
 	const auto replacement = _replacement->currentText();
 	remember(_find);
-	if (action == Action::Replace || action == Action::ReplaceAll)
+	if (action == Action::Replace || action == Action::ReplaceAll || action == Action::ReplaceAllOpen)
 		remember(_replacement);
 	Mode mode = Mode::Normal;
 	if (_regex->isChecked())
@@ -426,7 +443,7 @@ inline void FindDialog::run(Action action)
 		flags |= DotNewline;
 	if (_backwards->isChecked())
 		flags |= Backwards;
-	if ((action == Action::Count || action == Action::ReplaceAll) && _inSelection->isChecked())
+	if ((action == Action::Count || action == Action::ReplaceAll || action == Action::FindAllCurrent) && _inSelection->isChecked())
 	{
 		// A modeless dialog can outlive the selection or document it previously showed.
 		if (!_hasSelection())

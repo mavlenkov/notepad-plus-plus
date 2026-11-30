@@ -37,10 +37,13 @@ mkdir -p -- "$work/tmp"
     menu_data="$work/menu-data.inc"
     generate_table "$preview/menu-data.py" "$menu_data"
     generate_table "$preview/language-data.py" "$work/language-data.inc"
+    generate_table "$preview/view-data.py" "$work/view-data.inc"
     scih="$repo/scintilla/include/Scintilla.h"
     boosth="$repo/scintilla/include/BoostRegexSearch.h"
     lexh="$repo/lexilla/include/SciLexer.h"
     if [[ ! -s "$bridge" || "$preview/window.cpp" -nt "$bridge" || "$preview/document-tabs.h" -nt "$bridge" || "$preview/find-dialog.h" -nt "$bridge" ||
+        "$preview/search-results.h" -nt "$bridge" || "$preview/view-options.h" -nt "$bridge" || "$work/view-data.inc" -nt "$bridge" ||
+        "$preview/bookmarks.h" -nt "$bridge" || "$repo/PowerEditor/src/rgba_icons.h" -nt "$bridge" ||
         "$preview/navigation.h" -nt "$bridge" || "$preview/editor-toolbar.h" -nt "$bridge" || "$work/toolbar-data.inc" -nt "$bridge" || "$preview/edit-commands.h" -nt "$bridge" ||
         "$preview/languages.h" -nt "$bridge" || "$work/language-data.inc" -nt "$bridge" ||
         "$preview/upstream-menu.h" -nt "$bridge" || "$menu_data" -nt "$bridge" || "$repo/PowerEditor/src/menuCmdID.h" -nt "$bridge" ||
@@ -55,7 +58,7 @@ mkdir -p -- "$work/tmp"
     fi
 
     binary="$work/npp-linux-preview"
-    if [[ ! -x "$binary" || "$preview/main.rs" -nt "$binary" || "$preview/encoding.rs" -nt "$binary" || "$preview/search.rs" -nt "$binary" || "$preview/пример.rs" -nt "$binary" ||
+    if [[ ! -x "$binary" || "$preview/main.rs" -nt "$binary" || "$preview/search_results.rs" -nt "$binary" || "$preview/encoding.rs" -nt "$binary" || "$preview/search.rs" -nt "$binary" || "$preview/пример.rs" -nt "$binary" ||
         "$scih" -nt "$binary" || "$boosth" -nt "$binary" || "$bridge" -nt "$binary" ]]; then
         sed -nE 's/^#define ((SCI_|SCFIND_|SC_CP_|SC_EOL_)[A-Z0-9_]+)[[:blank:]]+(0x[[:xdigit:]]+|[0-9]+)[[:space:]]*$/pub const \1: u32 = \3;/p' \
             "$scih" "$boosth" > "$work/messages.rs"

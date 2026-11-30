@@ -13,6 +13,7 @@ mod messages {
 use messages::*;
 mod encoding;
 mod search;
+mod search_results;
 use encoding::Encoding;
 
 type View = *mut c_void;
@@ -34,6 +35,7 @@ unsafe extern "C" {
         load: Load,
         save: Save,
         search: Search,
+        matches: search_results::FindMatches,
     ) -> i32;
     fn send_message(view: View, id: u32, value: usize, data: isize) -> isize;
     fn install_document(view: View, bytes: *const u8, length: usize) -> bool;
@@ -202,6 +204,7 @@ fn main() {
             load_document,
             save_document,
             search::execute,
+            search_results::enumerate,
         )
     });
 }

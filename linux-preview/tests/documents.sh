@@ -2,6 +2,7 @@
 set -euo pipefail
 preview=$(cd -- "$(dirname -- "$0")/.." && pwd)
 repo=$(dirname -- "$preview")
+probe=${1:-documents}
 "$preview/run.sh" --build-only
 case_dir=$(mktemp -d -- "$preview/work/documents.XXXXXX")
 trap 'rm -rf -- "$case_dir"' EXIT
@@ -10,8 +11,8 @@ export QT_QPA_PLATFORM=offscreen QT_QPA_PLATFORMTHEME=generic
 unset DISPLAY WAYLAND_DISPLAY SESSION_MANAGER DBUS_SESSION_BUS_ADDRESS NPP_PREVIEW_SNAPSHOT
 c++ -std=c++17 -fPIC -shared -Wall -Wextra -DSCINTILLA_QT=1 \
     -I"$repo/scintilla/qt/ScintillaEditBase" -I"$repo/scintilla/include" -I"$repo/scintilla/src" \
-    -I"$repo/PowerEditor/src" "$preview/tests/documents.cpp" "@$preview/work/qt-widgets.flags" -o "$case_dir/test.so"
+    -I"$repo/PowerEditor/src" "$preview/tests/$probe.cpp" "@$preview/work/qt-widgets.flags" -o "$case_dir/test.so"
 cd -- "$case_dir"
 printf '\xFF\xFE\x2F\x04\x3C\xD8\x0D\xDF\x0D\x00\x0A\x00' > unicode.txt
 touch second.txt
-LD_PRELOAD="$case_dir/test.so" timeout 20s "$preview/work/npp-linux-preview" second.txt unicode.txt
+timeout 30s env LD_PRELOAD="$case_dir/test.so" "$preview/work/npp-linux-preview" second.txt unicode.txt
