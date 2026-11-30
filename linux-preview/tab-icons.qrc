@@ -5,7 +5,21 @@
     <qresource prefix="/tabs">
         <file alias="saved.ico">../PowerEditor/src/icons/standard/tabbar/saved.ico</file>
         <file alias="unsaved.ico">../PowerEditor/src/icons/standard/tabbar/unsaved.ico</file>
+        <file alias="readonly.ico">../PowerEditor/src/icons/standard/tabbar/readonly.ico</file>
         <file alias="dark-saved.ico">../PowerEditor/src/icons/dark/tabbar/empty.ico</file>
         <file alias="dark-unsaved.ico">../PowerEditor/src/icons/dark/tabbar/unsaved.ico</file>
+        <file alias="dark-readonly.ico">../PowerEditor/src/icons/dark/tabbar/readonly.ico</file>
+        <file alias="pin.ico">../PowerEditor/src/icons/standard/tabbar/pinTabButton.ico</file>
+        <file alias="pinned.ico">../PowerEditor/src/icons/standard/tabbar/pinTabButton_pinned.ico</file>
+        <file alias="close.ico">../PowerEditor/src/icons/standard/tabbar/closeTabButton.ico</file>
+        <file alias="close-on-tab.ico">../PowerEditor/src/icons/standard/tabbar/closeTabButton_hoverOnTab.ico</file>
+        <file alias="close-hover.ico">../PowerEditor/src/icons/standard/tabbar/closeTabButton_hoverIn.ico</file>
+        <file alias="close-pressed.ico">../PowerEditor/src/icons/standard/tabbar/closeTabButton_push.ico</file>
+        <file alias="dark-pin.ico">../PowerEditor/src/icons/dark/tabbar/pinTabButton.ico</file>
+        <file alias="dark-pinned.ico">../PowerEditor/src/icons/dark/tabbar/pinTabButton_pinned.ico</file>
+        <file alias="dark-close.ico">../PowerEditor/src/icons/dark/tabbar/closeTabButton.ico</file>
+        <file alias="dark-close-on-tab.ico">../PowerEditor/src/icons/dark/tabbar/closeTabButton_hoverOnTab.ico</file>
+        <file alias="dark-close-hover.ico">../PowerEditor/src/icons/dark/tabbar/closeTabButton_hoverIn.ico</file>
+        <file alias="dark-close-pressed.ico">../PowerEditor/src/icons/dark/tabbar/closeTabButton_push.ico</file>
     </qresource>
 </RCC>

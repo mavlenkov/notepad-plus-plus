@@ -117,7 +117,7 @@ def tab_context():
     source = (SRC / "NppNotification.cpp").read_text(encoding="utf-8")
     block = source.split("else // default tab context menu", 1)[1].split("_tabPopupMenu.create", 1)[0]
     ids = read_ids()
-    labels = {int(item.attrib["CMDID"]): item.attrib["name"] for item in
+    labels = {int(item.attrib["CMDID"]): item.attrib for item in
               ET.parse(SRC.parent / "installer/nativeLang/russian.xml").findall(".//Menu/TabBar/Item")}
     groups = {}
     rows = []
@@ -129,9 +129,11 @@ def tab_context():
         group = ""
         if folder:
             index = groups.setdefault(folder, len(groups))
-            group = labels[index]
-        label = labels.get(ids.get(command), default or "")
-        rows.append(f'{{{command}, {json.dumps(label, ensure_ascii=False)}, {json.dumps(group, ensure_ascii=False)}}},')
+            group = labels[index]["name"]
+        item = labels.get(ids.get(command), {})
+        values = (item.get("name", default or ""), group, item.get("alternativeName", ""))
+        strings = ", ".join(json.dumps(s, ensure_ascii=False) for s in values)
+        rows.append(f"{{{command}, {strings}}},")
     return "\n".join(rows) + "\n"
 
 

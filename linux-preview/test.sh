@@ -14,6 +14,7 @@ python3 "$preview/tests/startup.py"
 "$preview/tests/documents.sh" manual-session
 python3 "$preview/tests/sessions.py"
 python3 "$preview/tests/session-fallback.py"
-for suite in edit-commands bookmarks recent-files toolbar test-languages view-options search-results editor-status folding session-file session-store; do
+python3 "$preview/tests/pinned-tabs.py"
+for suite in edit-commands bookmarks recent-files toolbar test-languages view-options search-results editor-status folding session-file session-store tab-preferences; do
     bash "$preview/tests/$suite.sh"
 done

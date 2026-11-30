@@ -2,17 +2,17 @@
 
 #include <QContextMenuEvent>
 #include <QTabBar>
-#include <QTabWidget>
 
+#include "document-tabs.h"
 #include "upstream-menu.h"
 
 class TabContext final : public QMenu
 {
 public:
-	TabContext(QTabWidget &tabs, UpstreamMenu &menus) : QMenu(&tabs), _tabs(tabs)
+	TabContext(DocumentTabs &tabs, UpstreamMenu &menus) : QMenu(&tabs), _tabs(tabs)
 	{
 		setObjectName("tabContext");
-		struct Entry { int command; const char *label, *group; };
+		struct Entry { int command; const char *label, *group, *alternative; };
 		static constexpr Entry entries[]{
 #include "tab-context.inc"
 		};
@@ -33,6 +33,20 @@ public:
 				continue;
 			}
 			auto *item = parent->addAction(QString::fromUtf8(entry.label));
+			if (entry.command == IDM_PINTAB)
+			{
+				item->setData(entry.command);
+				connect(this, &QMenu::aboutToShow, item, [this, item, entry] {
+					const bool enabled = _tabs.pinEnabled();
+					item->setEnabled(enabled);
+					item->setText(QString::fromUtf8(enabled && _tabs.isPinned(_tabs.currentWidget()) ? entry.alternative : entry.label));
+				});
+				connect(item, &QAction::triggered, &_tabs, [this] {
+					auto *page = _tabs.currentWidget();
+					_tabs.setPinned(page, !_tabs.isPinned(page));
+				});
+				continue;
+			}
 			auto *source = menus.command(entry.command);
 			item->setEnabled(source && source->isEnabled());
 			if (source)
@@ -41,6 +55,8 @@ public:
 					item->setEnabled(source->isEnabled());
 					item->setCheckable(source->isCheckable());
 					item->setChecked(source->isChecked());
+					item->setIcon(source->icon());
+					item->setIconVisibleInMenu(source->isIconVisibleInMenu());
 				};
 				sync();
 				connect(source, &QAction::changed, item, sync);
@@ -69,5 +85,5 @@ protected:
 	}
 
 private:
-	QTabWidget &_tabs;
+	DocumentTabs &_tabs;
 };

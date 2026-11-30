@@ -53,7 +53,9 @@
 #include "search-results.h"
 #include "session-store.h"
 #include "session-view.h"
+#include "tab-colours.h"
 #include "tab-context.h"
+#include "tab-preferences.h"
 #include "view-options.h"
 #include "upstream-menu.h"
 #include "ScintillaEditBase.h"
@@ -214,6 +216,18 @@ public:
 
 	bool isDirty() const { return send(SCI_GETMODIFY) || _info.encoding != _savedEncoding; }
 
+	QIcon statusIcon(bool dirty) const
+	{
+		static const QIcon saved(":/tabs/saved.ico"), unsaved(":/tabs/unsaved.ico"), readOnly(":/tabs/readonly.ico");
+		static const QIcon darkSaved(":/tabs/dark-saved.ico"), darkUnsaved(":/tabs/dark-unsaved.ico"), darkReadOnly(":/tabs/dark-readonly.ico");
+		const bool dark = palette().color(QPalette::Base).lightness() < 128;
+		if (send(SCI_GETREADONLY))
+			return dark ? darkReadOnly : readOnly;
+		if (dirty)
+			return dark ? darkUnsaved : unsaved;
+		return dark ? darkSaved : saved;
+	}
+
 	int detectLanguage(const QString &path) const
 	{
 		const auto size = send(SCI_GETLENGTH);
@@ -253,6 +267,7 @@ public:
 
 protected:
 	void closeEvent(QCloseEvent *event) override;
+	void changeEvent(QEvent *event) override;
 
 private:
 	Load _load;
@@ -266,10 +281,10 @@ private:
 	UpstreamMenu _menus;
 	RecentFiles *_recentFiles;
 	DocumentTabs *_tabs;
+	std::unique_ptr<TabPreferences> _tabPreferences;
+	int _preferencePage = 2;
 	NppNavigation *_navigation = nullptr;
 	EditorStatus *_editorStatus;
-	QIcon _savedIcon;
-	QIcon _unsavedIcon;
 	QAction *_saveAction;
 	QAction *_saveAllAction;
 	QSettings _preferences{QSettings::IniFormat, QSettings::UserScope, "notepad-plus-plus", "linux-preview"};
@@ -296,6 +311,7 @@ private:
 	void addSearchMenu();
 	QString findAll(const QByteArray &needle, unsigned mode, unsigned flags, bool allDocuments);
 	void addTabMenu();
+	void setTabColour(DocumentPage *page, int colour);
 	void addDocumentList(QMenu *menu, bool numbered);
 	void addLanguageActions();
 	void addPreferencesMenu();
@@ -374,7 +390,7 @@ void PreviewWindow::updateCaption(DocumentPage *page, bool dirty)
 		label += '*';
 	const int index = _tabs->indexOf(page);
 	_tabs->setTabText(index, label);
-	_tabs->setTabIcon(index, dirty ? _unsavedIcon : _savedIcon);
+	_tabs->setTabIcon(index, page->statusIcon(dirty));
 	if (page == currentDocument())
 		setWindowModified(dirty);
 }
@@ -410,6 +426,8 @@ NppSession::File PreviewWindow::sessionFileInfo(DocumentPage *page) const
 	NppSession::File file;
 	file.filename = page->_source == Source::File ? page->_path : page->name();
 	file.lang = _menus.command(page->_language)->text().section('\t', 0, 0);
+	file.tabPinned = _tabs->isPinned(page);
+	file.tabColourId = TabColours::colourId(*_tabs->tabBar(), _tabs->indexOf(page));
 	SessionView::capture(*page, file);
 	return file;
 }
@@ -426,6 +444,8 @@ void PreviewWindow::applySessionFile(DocumentPage *page, const NppSession::File 
 		}
 	}
 	SessionView::restore(*page, file);
+	updateCaption(page, page->isDirty());
+	setTabColour(page, file.tabColourId);
 	if (page == currentDocument())
 		updateActiveInfo(page);
 }
@@ -564,6 +584,7 @@ bool PreviewWindow::startSession(bool bypass, bool demo)
 				}
 				auto *page = currentDocument();
 				applySessionFile(page, entry);
+				_tabs->setPinned(page, entry.tabPinned);
 				if (i == state.activeIndex)
 					active = page;
 			}
@@ -614,6 +635,7 @@ void PreviewWindow::loadSessionFile(const QString &path)
 		return;
 	}
 	DocumentPage *active = nullptr;
+	QHash<DocumentPage *, bool> importedPins;
 	QStringList missing;
 	const auto &activeView = session.activeView == 1 ? session.subView : session.mainView;
 	for (const auto *view : {&session.mainView, &session.subView})
@@ -632,11 +654,25 @@ void PreviewWindow::loadSessionFile(const QString &path)
 			if (!page)
 				continue;
 			applySessionFile(page, item);
+			importedPins.insert(page, item.tabPinned);
 			if (!item.lang.isEmpty())
 				page->_manualLanguage = true;
 			if (view == &activeView && i == view->activeIndex)
 				active = page;
 		}
+	}
+	// An imported file can already be open. Keep each group's relative order as its members change.
+	for (int i = _tabs->pinnedCount() - 1; i >= 0; --i)
+	{
+		auto *page = documentAt(i);
+		if (!importedPins.value(page, true))
+			_tabs->setPinned(page, false);
+	}
+	for (int i = _tabs->pinnedCount(); i < _tabs->count(); ++i)
+	{
+		auto *page = documentAt(i);
+		if (importedPins.value(page))
+			_tabs->setPinned(page, true);
 	}
 	if (active)
 		_tabs->setCurrentWidget(active);
@@ -688,7 +724,7 @@ bool PreviewWindow::addDocument(Source source, const QString &path, DocumentPage
 	page->send(SCI_SETZOOM, _zoom);
 	_viewOptions->attach(*page);
 	auto *editor = page.get();
-	const int index = _tabs->addTab(editor, _savedIcon, editor->name().replace('&', "&&"));
+	const int index = _tabs->addTab(editor, editor->statusIcon(editor->isDirty()), editor->name().replace('&', "&&"));
 	page.release(); // The tab widget now owns the editor.
 	_tabs->setTabToolTip(index, path.isEmpty() ? editor->name() : path);
 	connect(editor, &ScintillaEditBase::modified, this, [this, editor](Scintilla::ModificationFlags flags) {
@@ -822,11 +858,12 @@ void PreviewWindow::addPreferencesMenu()
 		dialog.setWindowTitle(tr("Настройки"));
 		auto *layout = new QGridLayout(&dialog);
 		auto *categories = new QListWidget(&dialog);
-		categories->addItems({tr("Резервное Копирование"), tr("Разное")});
+		categories->addItems({tr("Панель Вкладок"), tr("Резервное Копирование"), tr("Разное")});
 		categories->setMaximumWidth(190);
 		layout->addWidget(categories, 0, 0);
 		auto *pages = new QStackedWidget(&dialog);
 		layout->addWidget(pages, 0, 1);
+		pages->addWidget(_tabPreferences->page(pages));
 		auto *backup = new QGroupBox(tr("Снимок Сессии и Периодическое Резервное Копирование"), pages);
 		auto *options = new QVBoxLayout(backup);
 		auto *remember = new QCheckBox(tr("Запоминать текущую сессию для следующего запуска"), backup);
@@ -885,11 +922,12 @@ void PreviewWindow::addPreferencesMenu()
 		miscLayout->addStretch();
 		pages->addWidget(misc);
 		connect(categories, &QListWidget::currentRowChanged, pages, &QStackedWidget::setCurrentIndex);
-		categories->setCurrentRow(1);
+		categories->setCurrentRow(_preferencePage);
 		auto *close = new QPushButton(tr("За&крыть"), &dialog);
 		connect(close, &QPushButton::clicked, &dialog, &QDialog::accept);
 		layout->addWidget(close, 1, 1, Qt::AlignRight);
 		dialog.exec();
+		_preferencePage = categories->currentRow();
 	});
 }
 
@@ -1076,6 +1114,7 @@ void PreviewWindow::closeGroup(int command)
 	{
 		auto *page = documentAt(i);
 		if ((command == IDM_FILE_CLOSEALL_BUT_CURRENT && i == active)
+			|| (command == IDM_FILE_CLOSEALL_BUT_PINNED && _tabs->isPinned(page))
 			|| (command == IDM_FILE_CLOSEALL_TOLEFT && i >= active)
 			|| (command == IDM_FILE_CLOSEALL_TORIGHT && i <= active)
 			|| (command == IDM_FILE_CLOSEALL_UNCHANGED && page->isDirty()))
@@ -1083,7 +1122,8 @@ void PreviewWindow::closeGroup(int command)
 		targets.append(page);
 		dirty += page->isDirty();
 	}
-	if (command == IDM_FILE_CLOSEALL_TOLEFT || command == IDM_FILE_CLOSEALL_TORIGHT || command == IDM_FILE_CLOSEALL_UNCHANGED)
+	if (command == IDM_FILE_CLOSEALL_TOLEFT || command == IDM_FILE_CLOSEALL_TORIGHT || command == IDM_FILE_CLOSEALL_UNCHANGED
+		|| command == IDM_FILE_CLOSEALL_BUT_PINNED)
 		std::reverse(targets.begin(), targets.end());
 	CloseChoice remaining = CloseChoice::Ask;
 	QList<DocumentPage *> ready;
@@ -1114,6 +1154,16 @@ void PreviewWindow::closeGroup(int command)
 			removePage(page);
 	}
 	periodicSnapshot();
+}
+
+void PreviewWindow::changeEvent(QEvent *event)
+{
+	QMainWindow::changeEvent(event);
+	if (event->type() == QEvent::PaletteChange)
+		QTimer::singleShot(0, this, [this] {
+			for (int i = 0; i < _tabs->count(); ++i)
+				_tabs->setTabIcon(i, documentAt(i)->statusIcon(documentAt(i)->isDirty()));
+		});
 }
 
 void PreviewWindow::closeEvent(QCloseEvent *event)
@@ -1188,12 +1238,17 @@ void PreviewWindow::addEditMenu()
 	onCommand(IDM_EDIT_TOGGLEREADONLY, [this](bool enabled) {
 		auto *page = currentDocument();
 		page->send(SCI_SETREADONLY, enabled);
+		updateCaption(page, page->isDirty());
 		updateActiveInfo(page);
 	})->setCheckable(true);
 	for (int id : {IDM_EDIT_SETREADONLYFORALLDOCS, IDM_EDIT_CLEARREADONLYFORALLDOCS})
 		onCommand(id, [this, id] {
 			for (int i = 0; i < _tabs->count(); ++i)
-				documentAt(i)->send(SCI_SETREADONLY, id == IDM_EDIT_SETREADONLYFORALLDOCS);
+			{
+				auto *page = documentAt(i);
+				page->send(SCI_SETREADONLY, id == IDM_EDIT_SETREADONLYFORALLDOCS);
+				updateCaption(page, page->isDirty());
+			}
 			updateActiveInfo(currentDocument());
 		});
 	for (int id : NppEdit::commandIds)
@@ -1411,8 +1466,22 @@ void PreviewWindow::addSearchMenu()
 	onCommand(IDM_SEARCH_REPLACE, [show] { show(true); });
 }
 
+void PreviewWindow::setTabColour(DocumentPage *page, int colour)
+{
+	auto *bar = _tabs->tabBar();
+	const int index = _tabs->indexOf(page);
+	if (index >= 0 && TabColours::colourId(*bar, index) != colour)
+	{
+		bar->setTabData(index, colour);
+		bar->update(bar->tabRect(index));
+		queueSnapshot();
+	}
+}
+
 void PreviewWindow::addTabMenu()
 {
+	for (int id = IDM_VIEW_TAB_COLOUR_NONE; id <= IDM_VIEW_TAB_COLOUR_5; ++id)
+		onCommand(id, [this, id] { setTabColour(currentDocument(), id - IDM_VIEW_TAB_COLOUR_1); });
 	for (int index = 0; index < 9; ++index)
 	{
 		onCommand(IDM_VIEW_TAB1 + index, [this, index] { _tabs->setCurrentIndex(qMin(index, _tabs->count() - 1)); });
@@ -1426,7 +1495,7 @@ void PreviewWindow::addTabMenu()
 	};
 	onCommand(IDM_VIEW_TAB_NEXT, [step] { step(1); });
 	onCommand(IDM_VIEW_TAB_PREV, [step] { step(-1); });
-	auto move = [this](int to) { _tabs->tabBar()->moveTab(_tabs->currentIndex(), to); };
+	auto move = [this](int to) { _tabs->moveCurrentWithinGroup(to); };
 	onCommand(IDM_VIEW_GOTO_START, [move] { move(0); });
 	onCommand(IDM_VIEW_GOTO_END, [this, move] { move(_tabs->count() - 1); });
 	onCommand(IDM_VIEW_TAB_MOVEFORWARD, [this, move] { move(_tabs->currentIndex() + 1); });
@@ -1525,16 +1594,14 @@ PreviewWindow::PreviewWindow(Load load, Restore restore, Save save, Search searc
 	onCommand(IDM_FILE_CLOSE, [this] { closeTab(_tabs->currentIndex()); });
 	onCommand(IDM_FILE_RELOAD, &PreviewWindow::reloadFile);
 	for (int id : {IDM_FILE_CLOSEALL, IDM_FILE_CLOSEALL_BUT_CURRENT, IDM_FILE_CLOSEALL_TOLEFT,
-		IDM_FILE_CLOSEALL_TORIGHT, IDM_FILE_CLOSEALL_UNCHANGED})
+		IDM_FILE_CLOSEALL_TORIGHT, IDM_FILE_CLOSEALL_UNCHANGED, IDM_FILE_CLOSEALL_BUT_PINNED})
 		onCommand(id, [this, id] { closeGroup(id); });
 	onCommand(IDM_FILE_EXIT, &QWidget::close);
 	_tabs = new DocumentTabs(this);
-	const bool dark = palette().color(QPalette::Base).lightness() < 128;
-	_savedIcon = QIcon(dark ? ":/tabs/dark-saved.ico" : ":/tabs/saved.ico");
-	_unsavedIcon = QIcon(dark ? ":/tabs/dark-unsaved.ico" : ":/tabs/unsaved.ico");
 	_tabs->setDocumentMode(true);
-	_tabs->setTabsClosable(true);
-	_tabs->setMovable(true);
+	_tabs->pinnedChanged = [this](QWidget *, bool) { queueSnapshot(); };
+	_tabPreferences = std::make_unique<TabPreferences>(_preferences, *_tabs);
+	new TabColours(*_tabs->tabBar(), _menus);
 	setCentralWidget(_tabs);
 	addEditMenu();
 	addViewMenu();

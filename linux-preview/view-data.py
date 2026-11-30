@@ -38,6 +38,23 @@ def colours(path):
                       scintilla_colour("Indent guideline style", "bgColor")))
 
 
+def tab_colours():
+    src = Path(__file__).resolve().parent.parent / "PowerEditor/src"
+    dark_source = (src / "NppDarkMode.cpp").read_text().split("constexpr Colors darkColors{", 1)[1].split("};", 1)[0]
+    dark_defaults = {name: rgb for rgb, name in re.findall(r"HEXRGB\(0x([0-9A-F]+)\),?\s*// (\w+)", dark_source)}
+    rows = []
+    for dark, path in enumerate((src / "stylers.model.xml", src.parent / "installer/themes/DarkModeDefault.xml")):
+        styles = {row.attrib["name"]: row.attrib for row in ET.parse(path).findall(".//GlobalStyles/WidgetStyle")}
+        prefix = "Tab color dark mode" if dark else "Tab color"
+        fills = ", ".join("0x" + styles[f"{prefix} {i}"]["bgColor"] for i in range(1, 6))
+        stripe = styles["Active tab focused indicator"]["fgColor"]
+        inactive = styles["Inactive tabs"]
+        background = dark_defaults["background"] if dark else inactive["bgColor"]
+        text = dark_defaults["darkerTextColor"] if dark else inactive["fgColor"]
+        rows.append(f"{{{{{fills}}}, 0x{stripe}, 0x{background}, 0x{text}}},")
+    return "\n".join(rows) + "\n"
+
+
 def generate():
     src = Path(__file__).resolve().parent.parent / "PowerEditor/src"
     source = (src / "ScintillaComponent/ScintillaEditView.cpp").read_text(encoding="utf-8-sig")
@@ -56,8 +73,10 @@ def generate():
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path, nargs="?")
-    output = parser.parse_args().output
-    data = generate()
+    parser.add_argument("--tab-colours", action="store_true", help="Export tab colours for the Qt tab bar")
+    args = parser.parse_args()
+    output = args.output
+    data = tab_colours() if args.tab_colours else generate()
     if output is None:
         sys.stdout.write(data)
     elif not output.exists() or output.read_text(encoding="utf-8") != data:

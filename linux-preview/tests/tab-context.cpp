@@ -39,9 +39,13 @@ void verify()
 	openMenu(0);
 	auto *readOnly = named(menu, "\"Только Чтение\" Текущего Документа");
 	assert(readOnly && readOnly->isEnabled() && !readOnly->isChecked());
+	const auto savedIcon = tabs->tabIcon(0).pixmap(16).toImage();
 	readOnly->trigger();
 	menu->hide();
 	assert(static_cast<ScintillaEditBase *>(tabs->currentWidget())->send(SCI_GETREADONLY));
+	const bool dark = tabs->palette().color(QPalette::Base).lightness() < 128;
+	const auto lockIcon = QIcon(dark ? ":/tabs/dark-readonly.ico" : ":/tabs/readonly.ico").pixmap(16).toImage();
+	assert(!lockIcon.isNull() && tabs->tabIcon(0).pixmap(16).toImage() == lockIcon && lockIcon != savedIcon);
 	openMenu(0);
 	assert(readOnly->isChecked());
 	auto *copy = named(menu, "Копировать в Буфер")->menu();

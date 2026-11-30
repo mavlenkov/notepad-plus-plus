@@ -16,6 +16,7 @@ mkdir -p -- "$work/tmp"
     fi
 
     bridge="$work/libpreview-window.so"
+    started="$work/tmp/compile-started"
     tab_icons="$work/tab-icons.cpp"
     qt_libexec=$(pkg-config --variable=libexecdir Qt6Core)
     python3 "$preview/toolbar-data.py" "$work/toolbar-data.inc" "$work/toolbar-icons.qrc"
@@ -40,10 +41,12 @@ mkdir -p -- "$work/tmp"
     generate_table "$preview/menu-data.py" "$work/tab-context.inc" --tab-context
     generate_table "$preview/language-data.py" "$work/language-data.inc"
     generate_table "$preview/view-data.py" "$work/view-data.inc"
+    generate_table "$preview/view-data.py" "$work/tab-colours.inc" --tab-colours
     scih="$repo/scintilla/include/Scintilla.h"
     boosth="$repo/scintilla/include/BoostRegexSearch.h"
     lexh="$repo/lexilla/include/SciLexer.h"
     if [[ ! -s "$bridge" || "$preview/window.cpp" -nt "$bridge" || "$preview/document-tabs.h" -nt "$bridge" || "$preview/find-dialog.h" -nt "$bridge" ||
+        "$preview/tab-preferences.h" -nt "$bridge" || "$preview/tab-colours.h" -nt "$bridge" || "$work/tab-colours.inc" -nt "$bridge" ||
         "$preview/session-store.h" -nt "$bridge" || "$preview/session-file.h" -nt "$bridge" || "$preview/session-view.h" -nt "$bridge" ||
         "$preview/search-results.h" -nt "$bridge" || "$preview/view-options.h" -nt "$bridge" || "$work/view-data.inc" -nt "$bridge" ||
         "$preview/bookmarks.h" -nt "$bridge" || "$preview/editor-status.h" -nt "$bridge" || "$preview/folding.h" -nt "$bridge" || "$preview/recent-files.h" -nt "$bridge" || "$repo/PowerEditor/src/rgba_icons.h" -nt "$bridge" ||
@@ -51,23 +54,28 @@ mkdir -p -- "$work/tmp"
         "$preview/languages.h" -nt "$bridge" || "$work/language-data.inc" -nt "$bridge" ||
         "$preview/upstream-menu.h" -nt "$bridge" || "$preview/tab-context.h" -nt "$bridge" || "$work/tab-context.inc" -nt "$bridge" || "$menu_data" -nt "$bridge" || "$repo/PowerEditor/src/menuCmdID.h" -nt "$bridge" ||
         "$tab_icons" -nt "$bridge" || "$scih" -nt "$bridge" || "$lexh" -nt "$bridge" || "$0" -nt "$bridge" ]]; then
+        # An edit during compilation must still be newer than the published output.
+        touch -- "$started"
         pkg-config --cflags --libs Qt6Widgets > "$work/qt-widgets.flags"
         c++ -std=c++17 -O1 -fPIC -shared -Wl,-z,defs -DSCINTILLA_QT=1 \
             -I"$repo/scintilla/qt/ScintillaEditBase" -I"$repo/scintilla/include" \
             -I"$repo/scintilla/src" -I"$repo/lexilla/include" -I"$work" "$preview/window.cpp" "$tab_icons" \
             -L"$engines" -lScintillaEditBase -llexilla "@$work/qt-widgets.flags" \
             "-Wl,--enable-new-dtags,-rpath,\$ORIGIN/engines" -o "$bridge.new"
+        touch -r "$started" -- "$bridge.new"
         mv -- "$bridge.new" "$bridge"
     fi
 
     binary="$work/npp-linux-preview"
     if [[ ! -x "$binary" || "$preview/main.rs" -nt "$binary" || "$preview/summary.rs" -nt "$binary" || "$preview/search_results.rs" -nt "$binary" || "$preview/encoding.rs" -nt "$binary" || "$preview/search.rs" -nt "$binary" || "$preview/пример.rs" -nt "$binary" ||
         "$scih" -nt "$binary" || "$boosth" -nt "$binary" || "$bridge" -nt "$binary" ]]; then
+        touch -- "$started"
         sed -nE 's/^#define ((SCI_|SCFIND_|SC_CP_|SC_EOL_)[A-Z0-9_]+)[[:blank:]]+(0x[[:xdigit:]]+|[0-9]+)[[:space:]]*$/pub const \1: u32 = \3;/p' \
             "$scih" "$boosth" > "$work/messages.rs"
         PREVIEW_BUILD_DIR="$work" rustc --edition=2024 "$preview/main.rs" \
             -L "native=$work" -L "native=$engines" -l dylib=preview-window \
             -C "link-arg=-Wl,--enable-new-dtags,-rpath,\$ORIGIN:\$ORIGIN/engines" -o "$binary.new"
+        touch -r "$started" -- "$binary.new"
         mv -- "$binary.new" "$binary"
     fi
 ) 9>"$work/preview-build.lock"
