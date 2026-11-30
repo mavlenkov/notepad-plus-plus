@@ -24,17 +24,23 @@ mkdir -p -- "$work/tmp"
     else
         mv -- "$tab_icons.new" "$tab_icons"
     fi
+    generate_table() {
+        local generator=$1 table=$2
+        python3 "$generator" > "$table.new"
+        if cmp -s -- "$table.new" "$table"; then
+            rm -- "$table.new"
+        else
+            mv -- "$table.new" "$table"
+        fi
+    }
     menu_data="$work/menu-data.inc"
-    python3 "$preview/menu-data.py" "$menu_data.new"
-    if cmp -s -- "$menu_data.new" "$menu_data"; then
-        rm -- "$menu_data.new"
-    else
-        mv -- "$menu_data.new" "$menu_data"
-    fi
+    generate_table "$preview/menu-data.py" "$menu_data"
+    generate_table "$preview/language-data.py" "$work/language-data.inc"
     scih="$repo/scintilla/include/Scintilla.h"
     boosth="$repo/scintilla/include/BoostRegexSearch.h"
     lexh="$repo/lexilla/include/SciLexer.h"
     if [[ ! -s "$bridge" || "$preview/window.cpp" -nt "$bridge" || "$preview/document-tabs.h" -nt "$bridge" || "$preview/find-dialog.h" -nt "$bridge" ||
+        "$preview/languages.h" -nt "$bridge" || "$work/language-data.inc" -nt "$bridge" ||
         "$preview/upstream-menu.h" -nt "$bridge" || "$menu_data" -nt "$bridge" || "$repo/PowerEditor/src/menuCmdID.h" -nt "$bridge" ||
         "$tab_icons" -nt "$bridge" || "$scih" -nt "$bridge" || "$lexh" -nt "$bridge" || "$0" -nt "$bridge" ]]; then
         pkg-config --cflags --libs Qt6Widgets > "$work/qt-widgets.flags"

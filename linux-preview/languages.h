@@ -1,0 +1,202 @@
+#pragma once
+
+#include <array>
+#include <cstdint>
+#include <numeric>
+
+#include <QByteArray>
+#include <QFileInfo>
+#include <QHash>
+#include <QList>
+#include <QPalette>
+#include <QString>
+
+#include "ScintillaEditBase.h"
+#include "ILexer.h"
+#include "Lexilla.h"
+#include "SciLexer.h"
+#include "../PowerEditor/src/menuCmdID.h"
+
+namespace Languages
+{
+namespace Detail
+{
+template <typename T> struct Rows
+{
+	const T *first;
+	const T *last;
+	const T *begin() const { return first; }
+	const T *end() const { return last; }
+};
+
+struct Range
+{
+	int start;
+	int count;
+	template <typename T> Rows<T> in(const T *table) const { return {table + start, table + start + count}; }
+};
+
+struct Style { int id, foreground, background, fontStyle; };
+struct WordList { int slot; const char *words; };
+struct Substyle { int base, first, count; };
+struct Property { const char *name, *value; };
+struct Detection { const char *pattern; int command; };
+
+struct Definition
+{
+	int command;
+	const char *label, *lexer, *extensions, *wordChars;
+	Range lightStyles, darkStyles, keywords, substyles, settings, eol;
+};
+
+#include "language-data.inc"
+
+inline const Definition *definition(int command)
+{
+	for (const auto &language : definitions)
+		if (language.command == command)
+			return &language;
+	return nullptr;
+}
+
+inline const QHash<QString, int> &extensions()
+{
+	static const auto index = [] {
+		QHash<QString, int> result;
+		for (const auto &language : definitions)
+		{
+			for (const auto &extension : QString::fromLatin1(language.extensions).split(' ', Qt::SkipEmptyParts))
+				result.insert(extension.toLower(), language.command);
+		}
+		return result;
+	}();
+	return index;
+}
+
+inline void setStyle(ScintillaEditBase &editor, int id, int fg, int bg, int font)
+{
+	if (fg >= 0)
+		editor.send(SCI_STYLESETFORE, id, fg);
+	if (bg >= 0)
+		editor.send(SCI_STYLESETBACK, id, bg);
+	editor.send(SCI_STYLESETBOLD, id, font & 1);
+	editor.send(SCI_STYLESETITALIC, id, (font & 2) != 0);
+	editor.send(SCI_STYLESETUNDERLINE, id, (font & 4) != 0);
+}
+}
+
+inline const QList<int> &commands()
+{
+	static const auto list = [] {
+		QList<int> result;
+		for (const auto &language : Detail::definitions)
+			result.append(language.command);
+		return result;
+	}();
+	return list;
+}
+
+inline QString label(int command)
+{
+	const auto *language = Detail::definition(command);
+	return language ? QString::fromUtf8(language->label) : QString();
+}
+
+inline int detect(const QString &path, const QByteArray &firstLine = {})
+{
+	const QString name = QFileInfo(path).fileName().toLower();
+	const auto dot = name.lastIndexOf('.');
+	if (dot >= 0)
+	{
+		const auto command = Detail::extensions().value(name.mid(dot + 1), IDM_LANG_TEXT);
+		if (command != IDM_LANG_TEXT)
+			return command;
+	}
+	for (const auto &rule : Detail::fileNames)
+		if (name == QLatin1String(rule.pattern))
+			return rule.command;
+
+	if (firstLine.size() <= 3)
+		return IDM_LANG_TEXT;
+	qsizetype start = firstLine.startsWith("\xEF\xBB\xBF") ? 3 : 0;
+	while (start < firstLine.size() && QByteArray(" \t\r\n").contains(firstLine[start]))
+		++start;
+	QByteArray line = firstLine.mid(start, 40);
+	const auto cr = line.indexOf('\r');
+	if (cr >= 0)
+		line.truncate(cr);
+	const auto lf = line.indexOf('\n');
+	if (lf >= 0)
+		line.truncate(lf);
+	if (line.startsWith("#!"))
+	{
+		for (const auto &rule : Detail::interpreters)
+			if (line.contains(rule.pattern))
+				return rule.command;
+	}
+	else
+	{
+		for (const auto &rule : Detail::prefixes)
+			if (line.startsWith(rule.pattern))
+				return rule.command;
+	}
+	return IDM_LANG_TEXT;
+}
+
+inline bool apply(ScintillaEditBase &editor, int command)
+{
+	using namespace Detail;
+	const auto *lang = definition(command);
+	if (!lang)
+		return false;
+	auto *lexer = CreateLexer(lang->lexer);
+	if (!lexer)
+		return false;
+	editor.send(SCI_SETILEXER, 0, reinterpret_cast<intptr_t>(lexer));
+
+	editor.send(SCI_SETCHARSDEFAULT);
+	if (*lang->wordChars)
+		editor.sends(SCI_SETWORDCHARS, 0, lang->wordChars);
+	for (const auto &item : lang->settings.in(properties))
+		editor.sends(SCI_SETPROPERTY, reinterpret_cast<uintptr_t>(item.name), item.value);
+
+	std::array<int, STYLE_MAX + 1> styleIds;
+	std::iota(styleIds.begin(), styleIds.end(), 0);
+	for (const auto &group : lang->substyles.in(groups))
+	{
+		const auto actual = editor.send(SCI_ALLOCATESUBSTYLES, group.base, group.count);
+		if (actual >= 0)
+			for (int i = 0; i < group.count; ++i)
+				styleIds[group.first + i] = static_cast<int>(actual) + i;
+	}
+	for (const auto &list : lang->keywords.in(wordLists))
+	{
+		if (list.slot >= 128)
+			editor.sends(SCI_SETIDENTIFIERS, styleIds[list.slot], list.words);
+		else
+			editor.sends(SCI_SETKEYWORDS, list.slot, list.words);
+	}
+
+	const bool dark = editor.palette().color(QPalette::Base).lightness() < 128;
+	const auto &base = baseColours[dark];
+	editor.send(SCI_STYLESETFORE, STYLE_DEFAULT, base[0]);
+	editor.send(SCI_STYLESETBACK, STYLE_DEFAULT, base[1]);
+	// Preserve the view's predefined styles (line numbers, brace matching and call tips).
+	for (int id = 0; id <= STYLE_MAX; ++id)
+	{
+		if (id < STYLE_DEFAULT || id > STYLE_LASTPREDEFINED)
+		{
+			setStyle(editor, id, base[0], base[1], 0);
+			editor.send(SCI_STYLESETEOLFILLED, id, false);
+		}
+	}
+	for (const auto &style : (dark ? lang->darkStyles : lang->lightStyles).in(styles))
+		setStyle(editor, styleIds[style.id], style.foreground, style.background, style.fontStyle);
+	for (const int id : lang->eol.in(filled))
+		editor.send(SCI_STYLESETEOLFILLED, id, true);
+
+	editor.send(SCI_CLEARDOCUMENTSTYLE);
+	editor.send(SCI_COLOURISE, 0, -1);
+	return true;
+}
+}

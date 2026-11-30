@@ -32,6 +32,7 @@
 
 #include "document-tabs.h"
 #include "find-dialog.h"
+#include "languages.h"
 #include "upstream-menu.h"
 #include "ScintillaEditBase.h"
 #include "SciLexer.h"
@@ -49,21 +50,9 @@ struct DocumentInfo
 	Encoding encoding;
 };
 
-using Load = const char *(*)(void *, const char *, bool, DocumentInfo *);
+using Load = const char *(*)(void *, const char *, DocumentInfo *);
 using Save = const char *(*)(void *, void *, DocumentInfo *, bool);
 using Search = const char *(*)(void *, unsigned, unsigned, unsigned, const char *, const char *, intptr_t *);
-
-bool usesRustLexer(const QString &path)
-{
-	return QFileInfo(path).suffix().compare("rs", Qt::CaseInsensitive) == 0;
-}
-
-void attachLexer(ScintillaEditBase &editor, Scintilla::ILexer5 *lexer, bool rust)
-{
-	editor.send(SCI_SETILEXER, 0, reinterpret_cast<intptr_t>(lexer));
-	if (rust)
-		editor.sends(SCI_SETKEYWORDS, 0, "as async await break const continue crate dyn else enum extern false fn for if impl in let loop match mod move mut pub ref return self static struct super trait true type unsafe use where while");
-}
 
 int sciColor(QColor color)
 {
@@ -94,16 +83,6 @@ void styleEditor(ScintillaEditBase &editor)
 	editor.send(SCI_SETTABWIDTH, 4);
 	editor.send(SCI_SETUSETABS, 0);
 
-	auto color = [&](int style, const char *lightColor, const char *darkColor) {
-		editor.send(SCI_STYLESETFORE, style, sciColor(QColor(dark ? darkColor : lightColor)));
-	};
-	color(SCE_RUST_WORD, "#71359c", "#d4adff");
-	editor.send(SCI_STYLESETBOLD, SCE_RUST_WORD, 1);
-	color(SCE_RUST_STRING, "#17643e", "#a4dfaf");
-	color(SCE_RUST_MACRO, "#145da0", "#8dcaff");
-	color(SCE_RUST_NUMBER, "#8c480c", "#ffc185");
-	for (int style : {SCE_RUST_COMMENTLINE, SCE_RUST_COMMENTBLOCK, SCE_RUST_COMMENTLINEDOC, SCE_RUST_COMMENTBLOCKDOC})
-		color(style, "#526a76", "#a1b9c5");
 }
 }
 
@@ -112,7 +91,7 @@ extern "C" intptr_t send_message(void *view, unsigned int id, uintptr_t value, i
 	return static_cast<ScintillaEditBase *>(view)->send(id, value, data);
 }
 
-extern "C" bool install_document(void *view, const char *bytes, size_t length, bool rust)
+extern "C" bool install_document(void *view, const char *bytes, size_t length)
 {
 	auto *editor = static_cast<ScintillaEditBase *>(view);
 	const int options = length > std::numeric_limits<int>::max() ? SC_DOCUMENTOPTION_TEXT_LARGE : SC_DOCUMENTOPTION_DEFAULT;
@@ -124,17 +103,10 @@ extern "C" bool install_document(void *view, const char *bytes, size_t length, b
 		loader->Release();
 		return false;
 	}
-	auto *lexer = CreateLexer(rust ? "rust" : "null");
-	if (!lexer)
-	{
-		loader->Release();
-		return false;
-	}
 	// ConvertToDocument transfers the loader's reference. The view takes its own.
 	const auto document = reinterpret_cast<intptr_t>(loader->ConvertToDocument());
 	editor->send(SCI_SETDOCPOINTER, 0, document);
 	editor->send(SCI_RELEASEDOCUMENT, 0, document);
-	attachLexer(*editor, lexer, rust);
 	return true;
 }
 
@@ -167,7 +139,8 @@ public:
 	QString _path;
 	DocumentInfo _info{};
 	Encoding _savedEncoding = Encoding::Utf8;
-	bool _rust = false;
+	int _language = 0;
+	bool _manualLanguage = false;
 
 	QString name() const
 	{
@@ -199,19 +172,23 @@ public:
 
 	bool isDirty() const { return send(SCI_GETMODIFY) || _info.encoding != _savedEncoding; }
 
-	void setRustLexer(bool rust)
+	int detectLanguage(const QString &path) const
 	{
-		if (rust == _rust)
-			return;
-		if (auto *lexer = CreateLexer(rust ? "rust" : "null"))
-		{
-			attachLexer(*this, lexer, rust);
-			// The null lexer leaves previous style bytes intact. Restyle on every language change.
-			send(SCI_CLEARDOCUMENTSTYLE);
-			send(SCI_COLOURISE, 0, -1);
-			_rust = rust;
-		}
+		const auto size = qMin<intptr_t>(send(SCI_GETLINEENDPOSITION, 0), 256);
+		const auto ptr = reinterpret_cast<const char *>(send(SCI_GETRANGEPOINTER, 0, size));
+		return Languages::detect(path, QByteArray(ptr, size));
 	}
+
+	bool setLanguage(int id, bool force = false)
+	{
+		if (id == _language && !force)
+			return true;
+		if (!Languages::apply(*this, id))
+			return false;
+		_language = id;
+		return true;
+	}
+
 };
 
 QString fileKey(const QString &path)
@@ -334,9 +311,9 @@ void PreviewWindow::updateActiveInfo(DocumentPage *page)
 	title.replace("[*]", "[*][*]"); // Escape literal Qt modification markers in file names.
 	setWindowTitle("[*]" + title + " — Notepad++ для Linux");
 	setWindowModified(page->isDirty());
-	_menus.command(IDM_LANG_RUST)->setChecked(page->_rust);
-	_menus.command(IDM_LANG_TEXT)->setChecked(!page->_rust);
-	_format->setText(tr("%1  ·  %2  ·  %3").arg(page->_rust ? "Rust" : "Текст",
+	for (int id : Languages::commands())
+		_menus.command(id)->setChecked(id == page->_language);
+	_format->setText(tr("%1  ·  %2  ·  %3").arg(page->_language == IDM_LANG_TEXT ? tr("Текст") : Languages::label(page->_language),
 		encodingNames[static_cast<unsigned>(page->_info.encoding)], QString::fromUtf8(page->_info.endings)));
 	updatePosition(page);
 	updateSaveActions();
@@ -355,19 +332,20 @@ bool PreviewWindow::addDocument(Source source, const QString &path, DocumentPage
 	auto page = std::make_unique<DocumentPage>(_tabs);
 	page->_source = source;
 	page->_path = path;
-	page->_rust = source == Source::Example || usesRustLexer(path);
 	if (source == Source::Untitled)
 		page->_number = freeNumber(replaced);
 	styleEditor(*page);
 
 	const auto filename = source == Source::File ? QFile::encodeName(path) : QByteArray("");
 	const auto *input = source == Source::Example ? nullptr : filename.constData();
-	if (const char *error = _load(page.get(), input, page->_rust, &page->_info))
+	if (const char *error = _load(page.get(), input, &page->_info))
 	{
 		showFileError(tr("Не удалось открыть файл"), QString::fromUtf8(error), path);
 		return false;
 	}
 
+	if (!page->setLanguage(source == Source::Example ? IDM_LANG_RUST : page->detectLanguage(path)))
+		page->setLanguage(IDM_LANG_TEXT);
 	page->_savedEncoding = page->_info.encoding;
 	auto *editor = page.get();
 	const int index = _tabs->addTab(editor, _savedIcon, editor->name().replace('&', "&&"));
@@ -429,12 +407,13 @@ void PreviewWindow::reloadFile()
 	const auto caret = page->send(SCI_GETCURRENTPOS);
 	const auto line = page->send(SCI_GETFIRSTVISIBLELINE);
 	const auto path = QFile::encodeName(page->_path);
-	if (const char *error = _load(page, path.constData(), page->_rust, &page->_info))
+	if (const char *error = _load(page, path.constData(), &page->_info))
 	{
 		showFileError(tr("Не удалось открыть файл"), QString::fromUtf8(error), page->_path);
 		return;
 	}
 	page->_savedEncoding = page->_info.encoding;
+	page->setLanguage(page->_manualLanguage ? page->_language : page->detectLanguage(page->_path), true);
 	const auto length = page->send(SCI_GETLENGTH);
 	page->send(SCI_SETSEL, qMin(anchor, length), qMin(caret, length));
 	page->send(SCI_SETFIRSTVISIBLELINE, line);
@@ -563,17 +542,15 @@ bool PreviewWindow::writeFile(DocumentPage *page, const QString &path, bool copy
 		return true;
 	}
 	page->_savedEncoding = page->_info.encoding;
-	const bool detectLanguage = page->_source != Source::File
-		|| QFileInfo(page->_path).suffix().compare(QFileInfo(path).suffix(), Qt::CaseInsensitive) != 0;
-	const bool rust = detectLanguage ? usesRustLexer(path) : page->_rust;
+	const bool detectLanguage = !page->_manualLanguage && (page->_source != Source::File || page->_path != path);
 	page->_source = Source::File;
 	page->_path = path;
-	page->setRustLexer(rust);
+	const bool styled = !detectLanguage || page->setLanguage(page->detectLanguage(path));
 	_tabs->setTabToolTip(_tabs->indexOf(page), path);
 	updateCaption(page, false);
 	if (page == currentDocument())
 		updateActiveInfo(page);
-	statusBar()->showMessage(page->_rust == rust ? tr("Файл сохранён") : tr("Файл сохранён. Не удалось переключить подсветку."));
+	statusBar()->showMessage(styled ? tr("Файл сохранён") : tr("Файл сохранён. Не удалось переключить подсветку."));
 	return true;
 }
 
@@ -834,11 +811,12 @@ void PreviewWindow::addDocumentList(QMenu *menu, bool numbered)
 
 void PreviewWindow::addLanguageActions()
 {
-	for (int id : {IDM_LANG_RUST, IDM_LANG_TEXT})
+	for (int id : Languages::commands())
 	{
-		auto *action = onCommand(id, [this, rust = id == IDM_LANG_RUST] {
+		auto *action = onCommand(id, [this, id] {
 			auto *page = currentDocument();
-			page->setRustLexer(rust);
+			if (page->setLanguage(id))
+				page->_manualLanguage = true;
 			updateActiveInfo(page);
 		});
 		action->setCheckable(true);

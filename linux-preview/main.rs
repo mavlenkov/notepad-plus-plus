@@ -18,7 +18,7 @@ use encoding::Encoding;
 type View = *mut c_void;
 type Search =
     extern "C" fn(View, u32, u32, u32, *const c_char, *const c_char, *mut isize) -> *const c_char;
-type Load = extern "C" fn(View, *const c_char, bool, *mut DocumentInfo) -> *const c_char;
+type Load = extern "C" fn(View, *const c_char, *mut DocumentInfo) -> *const c_char;
 type Save = extern "C" fn(View, *mut c_void, *mut DocumentInfo, bool) -> *const c_char;
 
 #[repr(C)]
@@ -36,7 +36,7 @@ unsafe extern "C" {
         search: Search,
     ) -> i32;
     fn send_message(view: View, id: u32, value: usize, data: isize) -> isize;
-    fn install_document(view: View, bytes: *const u8, length: usize, rust: bool) -> bool;
+    fn install_document(view: View, bytes: *const u8, length: usize) -> bool;
     fn commit_bytes(
         file: *mut c_void,
         bytes: *const u8,
@@ -92,7 +92,6 @@ fn read_file(path: &Path) -> Result<Vec<u8>, &'static CStr> {
 extern "C" fn load_document(
     view: View,
     path: *const c_char,
-    rust: bool,
     info: *mut DocumentInfo,
 ) -> *const c_char {
     let source = if path.is_null() {
@@ -117,7 +116,7 @@ extern "C" fn load_document(
     };
     let text = text.as_bytes();
     let (eol, endings) = line_endings(text, SC_EOL_LF);
-    if !unsafe { install_document(view, text.as_ptr(), text.len(), rust) } {
+    if !unsafe { install_document(view, text.as_ptr(), text.len()) } {
         return c"Не удалось создать документ в редакторе.".as_ptr();
     }
 
