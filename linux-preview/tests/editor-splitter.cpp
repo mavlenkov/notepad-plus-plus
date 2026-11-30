@@ -126,6 +126,19 @@ int main(int argc, char **argv)
 		require(split->sizes()[0] <= 2 && main->isVisible(), "first handle arrow minimizes the first pane");
 		QTest::mouseDClick(handle, Qt::LeftButton, {}, handle->rect().center());
 		require(equalHalves(*split), "double click restores equal sizes");
+		// A style overlay can forward individual mouse releases without
+		// delivering Qt's double-click and context-menu events to the handle.
+		QTest::mouseClick(handle, Qt::LeftButton, {}, QPoint(handle->width() / 2, 2));
+		QTest::mouseClick(handle, Qt::LeftButton, {}, handle->rect().center());
+		QTest::mouseClick(handle, Qt::LeftButton, {}, handle->rect().center());
+		require(equalHalves(*split), "two forwarded clicks reset the divider");
+		QTest::mouseClick(handle, Qt::RightButton, {}, handle->rect().center());
+		require(QTest::qWaitFor([] { return QApplication::activePopupWidget(); }), "a forwarded right release opens the menu");
+		auto *popup = QApplication::activePopupWidget();
+		QContextMenuEvent duplicate(QContextMenuEvent::Mouse, handle->rect().center(), handle->mapToGlobal(handle->rect().center()));
+		QApplication::sendEvent(handle, &duplicate);
+		require(QApplication::activePopupWidget() == popup, "one rotation menu for duplicate native events");
+		popup->close();
 		rotate(*split, true);
 		require(split->orientation() == Qt::Vertical && split->widget(0) == main, "right rotation from side-by-side puts primary on top");
 		settings.sync();
