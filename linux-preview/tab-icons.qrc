@@ -1,0 +1,11 @@
+<RCC>
+    <qresource prefix="/app">
+        <file alias="npp.ico">../PowerEditor/src/icons/npp.ico</file>
+    </qresource>
+    <qresource prefix="/tabs">
+        <file alias="saved.ico">../PowerEditor/src/icons/standard/tabbar/saved.ico</file>
+        <file alias="unsaved.ico">../PowerEditor/src/icons/standard/tabbar/unsaved.ico</file>
+        <file alias="dark-saved.ico">../PowerEditor/src/icons/dark/tabbar/empty.ico</file>
+        <file alias="dark-unsaved.ico">../PowerEditor/src/icons/dark/tabbar/unsaved.ico</file>
+    </qresource>
+</RCC>

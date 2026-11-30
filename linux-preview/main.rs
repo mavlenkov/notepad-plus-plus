@@ -1,0 +1,194 @@
+use std::ffi::{CStr, OsStr, c_char, c_void};
+use std::fs;
+use std::io::ErrorKind;
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
+use std::ptr;
+use std::slice;
+
+#[allow(dead_code)]
+mod messages {
+    include!(concat!(env!("PREVIEW_BUILD_DIR"), "/messages.rs"));
+}
+use messages::*;
+mod search;
+
+type View = *mut c_void;
+type Search =
+    extern "C" fn(View, u32, u32, u32, *const c_char, *const c_char, *mut isize) -> *const c_char;
+type Load = extern "C" fn(View, *const c_char, bool, *mut DocumentInfo) -> *const c_char;
+type Save = extern "C" fn(View, *mut c_void, *mut DocumentInfo) -> *const c_char;
+
+#[repr(C)]
+struct DocumentInfo {
+    endings: *const c_char,
+    utf8_bom: bool,
+}
+
+unsafe extern "C" {
+    fn open_window(load: Load, save: Save, search: Search) -> i32;
+    fn send_message(view: View, id: u32, value: usize, data: isize) -> isize;
+    fn install_document(view: View, bytes: *const u8, length: usize, rust: bool) -> bool;
+    fn commit_utf8(file: *mut c_void, bytes: *const u8, length: usize, bom: bool) -> bool;
+}
+
+fn line_endings(text: &[u8], default_mode: u32) -> (u32, &'static CStr) {
+    let mut bytes = text.iter().copied().peekable();
+    let mut first = None;
+    while let Some(byte) = bytes.next() {
+        let mode = match byte {
+            b'\r' if bytes.next_if_eq(&b'\n').is_some() => SC_EOL_CRLF,
+            b'\r' => SC_EOL_CR,
+            b'\n' => SC_EOL_LF,
+            _ => continue,
+        };
+        let first_mode = *first.get_or_insert(mode);
+        if first_mode != mode {
+            return (first_mode, c"Смешанные");
+        }
+    }
+    match first {
+        Some(SC_EOL_CRLF) => (SC_EOL_CRLF, c"CRLF"),
+        Some(SC_EOL_CR) => (SC_EOL_CR, c"CR"),
+        Some(_) => (SC_EOL_LF, c"LF"),
+        None => match default_mode {
+            SC_EOL_CRLF => (SC_EOL_CRLF, c"CRLF при вводе"),
+            SC_EOL_CR => (SC_EOL_CR, c"CR при вводе"),
+            _ => (SC_EOL_LF, c"LF при вводе"),
+        },
+    }
+}
+
+fn read_error(error: std::io::Error) -> &'static CStr {
+    match error.kind() {
+        ErrorKind::NotFound => c"Файл не найден.",
+        ErrorKind::PermissionDenied => c"Нет доступа к чтению файла.",
+        _ => c"Не удалось прочитать файл.",
+    }
+}
+
+fn read_file(path: &Path) -> Result<Vec<u8>, &'static CStr> {
+    if !fs::metadata(path).map_err(read_error)?.is_file() {
+        return Err(c"Выбери обычный текстовый файл.");
+    }
+    fs::read(path).map_err(read_error)
+}
+
+// A null path opens the embedded sample. An empty path starts a blank tab.
+extern "C" fn load_document(
+    view: View,
+    path: *const c_char,
+    rust: bool,
+    info: *mut DocumentInfo,
+) -> *const c_char {
+    let source = if path.is_null() {
+        None
+    } else {
+        Some(unsafe { CStr::from_ptr(path) }.to_bytes())
+    };
+    let data = match source {
+        None => include_str!("пример.rs")
+            .replace("\r\n", "\n")
+            .replace('\n', "\r\n")
+            .into_bytes(),
+        Some(b"") => Vec::new(),
+        Some(bytes) => match read_file(Path::new(OsStr::from_bytes(bytes))) {
+            Ok(bytes) => bytes,
+            Err(reason) => return reason.as_ptr(),
+        },
+    };
+    let (text, utf8_bom) = match data.strip_prefix(b"\xef\xbb\xbf") {
+        Some(text) => (text, true),
+        None => (data.as_slice(), false),
+    };
+    if std::str::from_utf8(text).is_err() {
+        return c"Для открытия нужен текст в кодировке UTF-8.".as_ptr();
+    }
+    let (eol, endings) = line_endings(text, SC_EOL_LF);
+    if !unsafe { install_document(view, text.as_ptr(), text.len(), rust) } {
+        return c"Не удалось создать документ в редакторе.".as_ptr();
+    }
+
+    let send = |id, value, data| unsafe { send_message(view, id, value, data) };
+    send(SCI_SETCODEPAGE, SC_CP_UTF8 as usize, 0);
+    send(SCI_SETEOLMODE, eol as usize, 0);
+    send(SCI_SETUNDOCOLLECTION, 1, 0);
+    send(SCI_SETSAVEPOINT, 0, 0);
+    send(SCI_GOTOPOS, 0, 0);
+    unsafe {
+        *info = DocumentInfo {
+            endings: endings.as_ptr(),
+            utf8_bom,
+        }
+    };
+    ptr::null()
+}
+
+extern "C" fn save_document(
+    view: View,
+    file: *mut c_void,
+    info: *mut DocumentInfo,
+) -> *const c_char {
+    let send = |id, value, data| unsafe { send_message(view, id, value, data) };
+    let Ok(length) = usize::try_from(send(SCI_GETLENGTH, 0, 0)) else {
+        return c"Не удалось получить размер документа.".as_ptr();
+    };
+    let default_mode = send(SCI_GETEOLMODE, 0, 0) as u32;
+    // Scintilla owns this buffer. Read it synchronously before sending another message.
+    let text = if length == 0 {
+        &[][..]
+    } else {
+        let data = send(SCI_GETCHARACTERPOINTER, 0, 0) as *const u8;
+        if data.is_null() {
+            return c"Не удалось прочитать текст из редактора.".as_ptr();
+        }
+        unsafe { slice::from_raw_parts(data, length) }
+    };
+    if std::str::from_utf8(text).is_err() {
+        return c"Текст содержит некорректные байты UTF-8.".as_ptr();
+    }
+    let (eol, endings) = line_endings(text, default_mode);
+    let info = unsafe { &mut *info };
+    if !unsafe { commit_utf8(file, text.as_ptr(), text.len(), info.utf8_bom) } {
+        return c"Не удалось записать документ.".as_ptr();
+    }
+    info.endings = endings.as_ptr();
+    send(SCI_SETEOLMODE, eol as usize, 0);
+    send(SCI_SETSAVEPOINT, 0, 0);
+    ptr::null()
+}
+
+fn main() {
+    std::process::exit(unsafe { open_window(load_document, save_document, search::execute) });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reports_the_file_endings_and_uses_the_first_for_new_lines() {
+        assert_eq!(line_endings(b"a\rb\r", SC_EOL_LF), (SC_EOL_CR, c"CR"));
+        assert_eq!(line_endings(b"a\nb\n", SC_EOL_LF), (SC_EOL_LF, c"LF"));
+        assert_eq!(
+            line_endings(b"a\r\nb\r\n", SC_EOL_LF),
+            (SC_EOL_CRLF, c"CRLF")
+        );
+        assert_eq!(
+            line_endings(b"a\r\nb\nc", SC_EOL_LF),
+            (SC_EOL_CRLF, c"Смешанные")
+        );
+        assert_eq!(
+            line_endings(b"a\nb\rc", SC_EOL_LF),
+            (SC_EOL_LF, c"Смешанные")
+        );
+        assert_eq!(
+            line_endings(b"one line", SC_EOL_LF),
+            (SC_EOL_LF, c"LF при вводе")
+        );
+        assert_eq!(
+            line_endings(b"", SC_EOL_CRLF),
+            (SC_EOL_CRLF, c"CRLF при вводе")
+        );
+    }
+}

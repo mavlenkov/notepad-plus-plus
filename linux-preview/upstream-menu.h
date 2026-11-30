@@ -1,0 +1,114 @@
+#pragma once
+
+#include <QAction>
+#include <QHash>
+#include <QKeySequence>
+#include <QMenu>
+#include <QMenuBar>
+
+#include "../PowerEditor/src/menuCmdID.h"
+
+class UpstreamMenu : public QObject
+{
+public:
+	explicit UpstreamMenu(QMenuBar *bar);
+	QAction *command(int id) const { return _commands.value(id); }
+	QAction *activate(int id);
+	QMenu *windowMenu() const { return _windowMenu; }
+	QMenu *documentListMenu() const { return _documentListMenu; }
+
+private:
+	QHash<int, QAction *> _commands;
+	QHash<int, QList<QKeySequence>> _bindings;
+	QMenu *_windowMenu = nullptr;
+	QMenu *_documentListMenu = nullptr;
+};
+
+inline UpstreamMenu::UpstreamMenu(QMenuBar *bar) : QObject(bar)
+{
+	enum class Kind { Menu, Window, DropList, Command, QuickCommand, Separator };
+	struct Entry
+	{
+		int depth;
+		Kind kind;
+		int id;
+		const char *label;
+		const char *keyLabel;
+		const char *keys;
+	};
+	static constexpr Entry entries[]{
+#include "menu-data.inc"
+	};
+
+	bar->setNativeMenuBar(false);
+	auto *right = new QMenuBar(bar);
+	right->setNativeMenuBar(false);
+	bar->setCornerWidget(right, Qt::TopRightCorner);
+	QList<QMenu *> parents;
+	for (const auto &entry : entries)
+	{
+		parents.resize(entry.depth);
+		const auto label = QString::fromUtf8(entry.label);
+		auto *parent = parents.isEmpty() ? nullptr : parents.last();
+		switch (entry.kind)
+		{
+			case Kind::Menu:
+			case Kind::Window:
+			case Kind::DropList:
+			{
+				auto *menubar = entry.kind == Kind::DropList ? right : bar;
+				auto *menu = parent ? parent->addMenu(label) : menubar->addMenu(label);
+				menu->setSeparatorsCollapsible(false);
+				parents.append(menu);
+				if (entry.kind == Kind::Window)
+					_windowMenu = menu;
+				if (entry.kind == Kind::DropList)
+					_documentListMenu = menu;
+				break;
+			}
+			case Kind::Separator:
+				parent->addSeparator();
+				break;
+			case Kind::Command:
+			{
+				auto *action = parent->addAction(label);
+				action->setEnabled(false);
+				action->setData(entry.id);
+				_commands.insert(entry.id, action);
+				if (*entry.keys)
+				{
+					// Show unavailable bindings in the menu without reserving them in the editor.
+					action->setText(label + '\t' + QString::fromUtf8(entry.keyLabel));
+					_bindings.insert(entry.id, QKeySequence::listFromString(
+						QString::fromLatin1(entry.keys), QKeySequence::PortableText));
+				}
+				break;
+			}
+			case Kind::QuickCommand:
+			{
+				auto *source = command(entry.id);
+				auto *quick = right->addAction(label);
+				quick->setEnabled(source->isEnabled());
+				connect(source, &QAction::changed, quick, [quick, source] { quick->setEnabled(source->isEnabled()); });
+				connect(quick, &QAction::triggered, source, &QAction::trigger);
+				break;
+			}
+		}
+	}
+}
+
+inline QAction *UpstreamMenu::activate(int id)
+{
+	auto *action = command(id);
+	if (action)
+	{
+		action->setShortcuts(_bindings.value(id));
+		// Qt displays its primary binding automatically. Preserve the upstream
+		// legend when it spells the key differently or lists multiple bindings.
+		const auto label = action->text();
+		if (label.section('\t', 1) == action->shortcut().toString(QKeySequence::NativeText))
+			action->setText(label.section('\t', 0, 0));
+		action->setEnabled(true);
+	}
+	return action;
+}

@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+preview=$(cd -- "$(dirname -- "$0")" && pwd)
+repo=$(dirname -- "$preview")
+work="$preview/work"
+engines="$work/engines"
+mkdir -p -- "$work/tmp"
+
+(
+    # KDE uses the desktop session's temporary directory for local IPC sockets.
+    export TMPDIR="$work/tmp"
+    flock 9
+    if [[ ! -s "$engines/libScintillaEditBase.so.5" || ! -s "$engines/liblexilla.so" ]]; then
+        "$preview/build-engines.sh"
+    fi
+
+    bridge="$work/libpreview-window.so"
+    tab_icons="$work/tab-icons.cpp"
+    qt_libexec=$(pkg-config --variable=libexecdir Qt6Core)
+    "$qt_libexec/rcc" --name preview_tabs "$preview/tab-icons.qrc" -o "$tab_icons.new"
+    if cmp -s -- "$tab_icons.new" "$tab_icons"; then
+        rm -- "$tab_icons.new"
+    else
+        mv -- "$tab_icons.new" "$tab_icons"
+    fi
+    menu_data="$work/menu-data.inc"
+    python3 "$preview/menu-data.py" "$menu_data.new"
+    if cmp -s -- "$menu_data.new" "$menu_data"; then
+        rm -- "$menu_data.new"
+    else
+        mv -- "$menu_data.new" "$menu_data"
+    fi
+    scih="$repo/scintilla/include/Scintilla.h"
+    boosth="$repo/scintilla/include/BoostRegexSearch.h"
+    lexh="$repo/lexilla/include/SciLexer.h"
+    if [[ ! -s "$bridge" || "$preview/window.cpp" -nt "$bridge" || "$preview/document-tabs.h" -nt "$bridge" || "$preview/find-dialog.h" -nt "$bridge" ||
+        "$preview/upstream-menu.h" -nt "$bridge" || "$menu_data" -nt "$bridge" || "$repo/PowerEditor/src/menuCmdID.h" -nt "$bridge" ||
+        "$tab_icons" -nt "$bridge" || "$scih" -nt "$bridge" || "$lexh" -nt "$bridge" || "$0" -nt "$bridge" ]]; then
+        pkg-config --cflags --libs Qt6Widgets > "$work/qt-widgets.flags"
+        c++ -std=c++17 -O1 -fPIC -shared -Wl,-z,defs -DSCINTILLA_QT=1 \
+            -I"$repo/scintilla/qt/ScintillaEditBase" -I"$repo/scintilla/include" \
+            -I"$repo/scintilla/src" -I"$repo/lexilla/include" -I"$work" "$preview/window.cpp" "$tab_icons" \
+            -L"$engines" -lScintillaEditBase -llexilla "@$work/qt-widgets.flags" \
+            "-Wl,--enable-new-dtags,-rpath,\$ORIGIN/engines" -o "$bridge.new"
+        mv -- "$bridge.new" "$bridge"
+    fi
+
+    binary="$work/npp-linux-preview"
+    if [[ ! -x "$binary" || "$preview/main.rs" -nt "$binary" || "$preview/search.rs" -nt "$binary" || "$preview/пример.rs" -nt "$binary" ||
+        "$scih" -nt "$binary" || "$boosth" -nt "$binary" || "$bridge" -nt "$binary" ]]; then
+        sed -nE 's/^#define ((SCI_|SCFIND_|SC_CP_|SC_EOL_)[A-Z0-9_]+)[[:blank:]]+(0x[[:xdigit:]]+|[0-9]+)[[:space:]]*$/pub const \1: u32 = \3;/p' \
+            "$scih" "$boosth" > "$work/messages.rs"
+        PREVIEW_BUILD_DIR="$work" rustc --edition=2024 "$preview/main.rs" \
+            -L "native=$work" -L "native=$engines" -l dylib=preview-window \
+            -C "link-arg=-Wl,--enable-new-dtags,-rpath,\$ORIGIN:\$ORIGIN/engines" -o "$binary.new"
+        mv -- "$binary.new" "$binary"
+    fi
+) 9>"$work/preview-build.lock"
+
+exec "$work/npp-linux-preview"

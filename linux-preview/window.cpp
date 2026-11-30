@@ -1,0 +1,792 @@
+#include <limits>
+#include <memory>
+#include <utility>
+
+#include <QAction>
+#include <QApplication>
+#include <QCheckBox>
+#include <QCloseEvent>
+#include <QDialog>
+#include <QDir>
+#include <QFile>
+#include <QFileDialog>
+#include <QFileInfo>
+#include <QFontDatabase>
+#include <QGridLayout>
+#include <QIcon>
+#include <QListWidget>
+#include <QLabel>
+#include <QMainWindow>
+#include <QMenuBar>
+#include <QMessageBox>
+#include <QPointer>
+#include <QPushButton>
+#include <QSaveFile>
+#include <QScreen>
+#include <QSet>
+#include <QSettings>
+#include <QStatusBar>
+#include <QTimer>
+
+#include "document-tabs.h"
+#include "find-dialog.h"
+#include "upstream-menu.h"
+#include "ScintillaEditBase.h"
+#include "SciLexer.h"
+#include "ILexer.h"
+#include "ILoader.h"
+#include "Lexilla.h"
+
+namespace {
+struct DocumentInfo
+{
+	const char *endings;
+	bool utf8Bom;
+};
+
+using Load = const char *(*)(void *, const char *, bool, DocumentInfo *);
+using Save = const char *(*)(void *, void *, DocumentInfo *);
+using Search = const char *(*)(void *, unsigned, unsigned, unsigned, const char *, const char *, intptr_t *);
+
+bool usesRustLexer(const QString &path)
+{
+	return QFileInfo(path).suffix().compare("rs", Qt::CaseInsensitive) == 0;
+}
+
+void attachLexer(ScintillaEditBase &editor, Scintilla::ILexer5 *lexer, bool rust)
+{
+	editor.send(SCI_SETILEXER, 0, reinterpret_cast<intptr_t>(lexer));
+	if (rust)
+		editor.sends(SCI_SETKEYWORDS, 0, "as async await break const continue crate dyn else enum extern false fn for if impl in let loop match mod move mut pub ref return self static struct super trait true type unsafe use where while");
+}
+
+int sciColor(QColor color)
+{
+	return color.red() | (color.green() << 8) | (color.blue() << 16);
+}
+
+void styleEditor(ScintillaEditBase &editor)
+{
+	const auto palette = editor.palette();
+	const auto base = palette.color(QPalette::Base);
+	const auto text = palette.color(QPalette::Text);
+	const bool dark = base.lightness() < 128;
+	const auto font = QFontDatabase::systemFont(QFontDatabase::FixedFont).family().toUtf8();
+	editor.sends(SCI_STYLESETFONT, STYLE_DEFAULT, font.constData());
+	editor.send(SCI_STYLESETSIZE, STYLE_DEFAULT, 13);
+	editor.send(SCI_STYLESETFORE, STYLE_DEFAULT, sciColor(text));
+	editor.send(SCI_STYLESETBACK, STYLE_DEFAULT, sciColor(base));
+	editor.send(SCI_STYLECLEARALL);
+	editor.send(SCI_SETCARETFORE, sciColor(text));
+	editor.send(SCI_SETSELFORE, 1, sciColor(palette.color(QPalette::HighlightedText)));
+	editor.send(SCI_SETSELBACK, 1, sciColor(palette.color(QPalette::Highlight)));
+	editor.send(SCI_SETMARGINTYPEN, 0, SC_MARGIN_NUMBER);
+	editor.send(SCI_SETMARGINWIDTHN, 0, editor.sends(SCI_TEXTWIDTH, STYLE_LINENUMBER, " 999 "));
+	editor.send(SCI_SETMARGINWIDTHN, 1, 0);
+	editor.send(SCI_SETMARGINLEFT, 0, 8);
+	editor.send(SCI_STYLESETFORE, STYLE_LINENUMBER, sciColor(palette.color(QPalette::PlaceholderText)));
+	editor.send(SCI_STYLESETBACK, STYLE_LINENUMBER, sciColor(palette.color(QPalette::AlternateBase)));
+	editor.send(SCI_SETTABWIDTH, 4);
+	editor.send(SCI_SETUSETABS, 0);
+
+	auto color = [&](int style, const char *lightColor, const char *darkColor) {
+		editor.send(SCI_STYLESETFORE, style, sciColor(QColor(dark ? darkColor : lightColor)));
+	};
+	color(SCE_RUST_WORD, "#71359c", "#d4adff");
+	editor.send(SCI_STYLESETBOLD, SCE_RUST_WORD, 1);
+	color(SCE_RUST_STRING, "#17643e", "#a4dfaf");
+	color(SCE_RUST_MACRO, "#145da0", "#8dcaff");
+	color(SCE_RUST_NUMBER, "#8c480c", "#ffc185");
+	for (int style : {SCE_RUST_COMMENTLINE, SCE_RUST_COMMENTBLOCK, SCE_RUST_COMMENTLINEDOC, SCE_RUST_COMMENTBLOCKDOC})
+		color(style, "#526a76", "#a1b9c5");
+}
+}
+
+extern "C" intptr_t send_message(void *view, unsigned int id, uintptr_t value, intptr_t data)
+{
+	return static_cast<ScintillaEditBase *>(view)->send(id, value, data);
+}
+
+extern "C" bool install_document(void *view, const char *bytes, size_t length, bool rust)
+{
+	auto *editor = static_cast<ScintillaEditBase *>(view);
+	const int options = length > std::numeric_limits<int>::max() ? SC_DOCUMENTOPTION_TEXT_LARGE : SC_DOCUMENTOPTION_DEFAULT;
+	auto *loader = reinterpret_cast<Scintilla::ILoader *>(editor->send(SCI_CREATELOADER, length, options));
+	if (!loader)
+		return false;
+	if (length && loader->AddData(bytes, length) != SC_STATUS_OK)
+	{
+		loader->Release();
+		return false;
+	}
+	auto *lexer = CreateLexer(rust ? "rust" : "null");
+	if (!lexer)
+	{
+		loader->Release();
+		return false;
+	}
+	// ConvertToDocument transfers the loader's reference. The view takes its own.
+	const auto document = reinterpret_cast<intptr_t>(loader->ConvertToDocument());
+	editor->send(SCI_SETDOCPOINTER, 0, document);
+	editor->send(SCI_RELEASEDOCUMENT, 0, document);
+	attachLexer(*editor, lexer, rust);
+	return true;
+}
+
+extern "C" bool commit_utf8(void *destination, const char *bytes, size_t length, bool bom)
+{
+	auto &file = *static_cast<QSaveFile *>(destination);
+	file.setDirectWriteFallback(false);
+	if (!file.open(QIODevice::WriteOnly))
+		return false;
+	if (bom && file.write("\xEF\xBB\xBF", 3) != 3)
+		return false;
+	const auto size = static_cast<qint64>(length);
+	if (size && file.write(bytes, size) != size)
+		return false;
+	return file.commit();
+}
+
+namespace {
+enum class Source { Example, Untitled, File };
+constexpr auto saveAllConfirmation = "SaveAllConfirm";
+
+class DocumentPage final : public ScintillaEditBase
+{
+public:
+	using ScintillaEditBase::ScintillaEditBase;
+
+	Source _source = Source::Untitled;
+	int _number = 0;
+	QString _path;
+	DocumentInfo _info{};
+	bool _rust = false;
+
+	QString name() const
+	{
+		switch (_source)
+		{
+			case Source::File:
+				return QFileInfo(_path).fileName();
+			case Source::Example:
+				return tr("пример.rs");
+			case Source::Untitled:
+				return tr("новый %1").arg(_number);
+		}
+		return {};
+	}
+
+	QString suggestedPath() const
+	{
+		if (_source == Source::File)
+			return _path;
+		if (_source == Source::Example)
+			return tr("пример-копия.rs");
+		return name() + ".txt";
+	}
+
+	bool isUnchangedEmptyDraft() const
+	{
+		return _source == Source::Untitled && !isDirty() && send(SCI_GETLENGTH) == 0;
+	}
+
+	bool isDirty() const { return send(SCI_GETMODIFY) != 0; }
+
+	void setRustLexer(bool rust)
+	{
+		if (rust == _rust)
+			return;
+		if (auto *lexer = CreateLexer(rust ? "rust" : "null"))
+		{
+			attachLexer(*this, lexer, rust);
+			// The null lexer leaves previous style bytes intact. Restyle on every language change.
+			send(SCI_CLEARDOCUMENTSTYLE);
+			send(SCI_COLOURISE, 0, -1);
+			_rust = rust;
+		}
+	}
+};
+
+QString fileKey(const QString &path)
+{
+	const QFileInfo file(path);
+	const auto canonical = file.canonicalFilePath();
+	return canonical.isEmpty() ? QDir::cleanPath(file.absoluteFilePath()) : canonical;
+}
+
+class PreviewWindow final : public QMainWindow
+{
+public:
+	PreviewWindow(Load load, Save save, Search search);
+	bool addDocument(Source source, const QString &path = {}, DocumentPage *replaced = nullptr);
+
+protected:
+	void closeEvent(QCloseEvent *event) override;
+
+private:
+	Load _load;
+	Save _save;
+	Search _search;
+	UpstreamMenu _menus;
+	DocumentTabs *_tabs;
+	QLabel *_position;
+	QLabel *_format;
+	QIcon _savedIcon;
+	QIcon _unsavedIcon;
+	QAction *_saveAction;
+	QAction *_saveAllAction;
+	QSettings _preferences{QSettings::IniFormat, QSettings::UserScope, "notepad-plus-plus", "linux-preview"};
+
+	DocumentPage *documentAt(int index) const { return static_cast<DocumentPage *>(_tabs->widget(index)); }
+	DocumentPage *currentDocument() const { return documentAt(_tabs->currentIndex()); }
+	int freeNumber(const DocumentPage *replaced) const;
+	DocumentPage *findFile(const QString &path, const DocumentPage *except = nullptr) const;
+	void updatePosition(const DocumentPage *page);
+	void updateCaption(DocumentPage *page, bool dirty);
+	void updateActiveInfo(DocumentPage *page);
+	void showFileError(const QString &title, const QString &reason, const QString &path);
+	void openFiles();
+	void updateSaveActions();
+	void addEditMenu();
+	void addSearchMenu();
+	void addTabMenu();
+	void addDocumentList(QMenu *menu, bool numbered);
+	void addLanguageActions();
+	void addPreferencesMenu();
+	template <class Handler> QAction *onCommand(int id, Handler handler)
+	{
+		auto *item = _menus.activate(id);
+		connect(item, &QAction::triggered, this, std::move(handler));
+		return item;
+	}
+	bool confirmSaveAll();
+	bool saveDocument(DocumentPage *page);
+	void saveAll();
+	bool saveAs(DocumentPage *page);
+	bool writeFile(DocumentPage *page, const QString &path);
+	bool mayClose(DocumentPage *page);
+	void closeTab(int index);
+	void removePage(DocumentPage *page);
+};
+
+int PreviewWindow::freeNumber(const DocumentPage *replaced) const
+{
+	QSet<int> used;
+	for (int i = 0; i < _tabs->count(); ++i)
+	{
+		const auto *page = documentAt(i);
+		if (page != replaced && page->_source == Source::Untitled)
+			used.insert(page->_number);
+	}
+	int number = 1;
+	while (used.contains(number))
+		++number;
+	return number;
+}
+
+DocumentPage *PreviewWindow::findFile(const QString &path, const DocumentPage *except) const
+{
+	const auto key = fileKey(path);
+	for (int i = 0; i < _tabs->count(); ++i)
+	{
+		auto *page = documentAt(i);
+		if (page != except && page->_source == Source::File && fileKey(page->_path) == key)
+			return page;
+	}
+	return nullptr;
+}
+
+void PreviewWindow::updatePosition(const DocumentPage *page)
+{
+	const auto cursor = page->send(SCI_GETCURRENTPOS);
+	_position->setText(tr("Строка %1  ·  Столбец %2  ").arg(page->send(SCI_LINEFROMPOSITION, cursor) + 1)
+		.arg(page->send(SCI_GETCOLUMN, cursor) + 1));
+}
+
+void PreviewWindow::updateCaption(DocumentPage *page, bool dirty)
+{
+	auto label = page->name();
+	label.replace('&', "&&"); // QTabBar treats a single ampersand as a mnemonic.
+	if (dirty)
+		label += '*';
+	const int index = _tabs->indexOf(page);
+	_tabs->setTabText(index, label);
+	_tabs->setTabIcon(index, dirty ? _unsavedIcon : _savedIcon);
+	if (page == currentDocument())
+		setWindowModified(dirty);
+}
+
+void PreviewWindow::updateActiveInfo(DocumentPage *page)
+{
+	setWindowFilePath(page->_path);
+	auto title = page->_source == Source::File ? QDir::toNativeSeparators(page->_path) : page->name();
+	title.replace("[*]", "[*][*]"); // Escape literal Qt modification markers in file names.
+	setWindowTitle("[*]" + title + " — Notepad++ для Linux");
+	setWindowModified(page->isDirty());
+	_menus.command(IDM_LANG_RUST)->setChecked(page->_rust);
+	_menus.command(IDM_LANG_TEXT)->setChecked(!page->_rust);
+	_format->setText(tr("%1  ·  %2  ·  %3").arg(page->_rust ? "Rust" : "Текст",
+		page->_info.utf8Bom ? "UTF-8 BOM" : "UTF-8", QString::fromUtf8(page->_info.endings)));
+	updatePosition(page);
+	updateSaveActions();
+}
+
+void PreviewWindow::showFileError(const QString &title, const QString &reason, const QString &path)
+{
+	QMessageBox dialog(QMessageBox::Warning, title, reason, QMessageBox::Ok, this);
+	dialog.setTextFormat(Qt::PlainText);
+	dialog.setInformativeText(path);
+	dialog.exec();
+}
+
+bool PreviewWindow::addDocument(Source source, const QString &path, DocumentPage *replaced)
+{
+	auto page = std::make_unique<DocumentPage>(_tabs);
+	page->_source = source;
+	page->_path = path;
+	page->_rust = source == Source::Example || usesRustLexer(path);
+	if (source == Source::Untitled)
+		page->_number = freeNumber(replaced);
+	styleEditor(*page);
+
+	const auto filename = source == Source::File ? QFile::encodeName(path) : QByteArray("");
+	const auto *input = source == Source::Example ? nullptr : filename.constData();
+	if (const char *error = _load(page.get(), input, page->_rust, &page->_info))
+	{
+		showFileError(tr("Не удалось открыть файл"), QString::fromUtf8(error), path);
+		return false;
+	}
+
+	auto *editor = page.get();
+	const int index = _tabs->addTab(editor, _savedIcon, editor->name().replace('&', "&&"));
+	page.release(); // The tab widget now owns the editor.
+	_tabs->setTabToolTip(index, path.isEmpty() ? editor->name() : path);
+	connect(editor, &ScintillaEditBase::savePointChanged, this, [this, editor](bool dirty) {
+		updateCaption(editor, dirty);
+		updateSaveActions();
+	});
+	connect(editor, &ScintillaEditBase::updateUi, this, [this, editor] {
+		if (editor == currentDocument())
+			updatePosition(editor);
+	});
+	_tabs->setCurrentWidget(editor);
+	if (replaced)
+		removePage(replaced);
+	statusBar()->showMessage(source == Source::File ? tr("Копия файла в памяти") : tr("Черновик в памяти"));
+	editor->setFocus();
+	return true;
+}
+
+void PreviewWindow::openFiles()
+{
+	const QString currentPath = currentDocument()->_path;
+	const auto paths = QFileDialog::getOpenFileNames(this, tr("Открыть файл UTF-8"),
+		currentPath.isEmpty() ? QString() : QFileInfo(currentPath).absolutePath());
+	for (const auto &path : paths)
+	{
+		if (auto *existing = findFile(path))
+		{
+			_tabs->setCurrentWidget(existing);
+			existing->setFocus();
+		}
+		else
+		{
+			auto *current = currentDocument();
+			auto *replaced = _tabs->count() == 1 && current->isUnchangedEmptyDraft() ? current : nullptr;
+			addDocument(Source::File, path, replaced);
+		}
+	}
+}
+
+void PreviewWindow::updateSaveActions()
+{
+	const auto *current = currentDocument();
+	bool dirty = current && current->isDirty();
+	_saveAction->setEnabled(dirty);
+	for (int i = 0; !dirty && i < _tabs->count(); ++i)
+		dirty = documentAt(i)->isDirty();
+	_saveAllAction->setEnabled(dirty);
+}
+
+void PreviewWindow::addPreferencesMenu()
+{
+	onCommand(IDM_SETTING_PREFERENCE, [this] {
+		QDialog dialog(this);
+		dialog.setWindowTitle(tr("Настройки"));
+		auto *layout = new QGridLayout(&dialog);
+		auto *categories = new QListWidget(&dialog);
+		categories->addItem(tr("Разное"));
+		categories->setCurrentRow(0);
+		categories->setMaximumWidth(130);
+		layout->addWidget(categories, 0, 0);
+		auto *confirm = new QCheckBox(tr("Запрашивать подтверждение для команды 'Сохранить Все'"), &dialog);
+		confirm->setChecked(_preferences.value(saveAllConfirmation, true).toBool());
+		connect(confirm, &QCheckBox::toggled, &dialog, [this](bool checked) {
+			_preferences.setValue(saveAllConfirmation, checked);
+		});
+		layout->addWidget(confirm, 0, 1, Qt::AlignTop | Qt::AlignLeft);
+		auto *close = new QPushButton(tr("За&крыть"), &dialog);
+		connect(close, &QPushButton::clicked, &dialog, &QDialog::accept);
+		layout->addWidget(close, 1, 1, Qt::AlignRight);
+		dialog.exec();
+	});
+}
+
+bool PreviewWindow::confirmSaveAll()
+{
+	if (!_preferences.value(saveAllConfirmation, true).toBool())
+		return true;
+
+	QMessageBox dialog(QMessageBox::Question, tr("Подтверждение - Сохранить Все"),
+		tr("Вы уверены, что хотите сохранить все изменённые файлы?"), QMessageBox::NoButton, this);
+	dialog.setInformativeText(tr("Выберите \"Всегда Да\" если вы больше не хотите видеть это окно.\n"
+		"Вы можете повторно активировать это окно позже в Настройках."));
+	auto *yes = dialog.addButton(tr("&Да"), QMessageBox::YesRole);
+	auto *always = dialog.addButton(tr("&Всегда Да"), QMessageBox::YesRole);
+	auto *no = dialog.addButton(tr("&Нет"), QMessageBox::NoRole);
+	dialog.setDefaultButton(yes);
+	dialog.setEscapeButton(no);
+	dialog.exec();
+	if (dialog.clickedButton() == always)
+		_preferences.setValue(saveAllConfirmation, false);
+	return dialog.clickedButton() == yes || dialog.clickedButton() == always;
+}
+
+bool PreviewWindow::saveDocument(DocumentPage *page)
+{
+	if (!page->isDirty())
+		return false;
+	return page->_source == Source::File ? writeFile(page, page->_path) : saveAs(page);
+}
+
+void PreviewWindow::saveAll()
+{
+	QList<DocumentPage *> dirty;
+	for (int i = 0; i < _tabs->count(); ++i)
+	{
+		auto *page = documentAt(i);
+		if (page->isDirty())
+			dirty.append(page);
+	}
+	if (dirty.isEmpty())
+		return;
+	if (dirty.size() == 1 && dirty.first() == currentDocument())
+	{
+		saveDocument(dirty.first());
+		return;
+	}
+	if (!confirmSaveAll())
+		return;
+	int saved = 0;
+	for (auto *page : dirty)
+	{
+		if (saveDocument(page))
+			++saved;
+	}
+	statusBar()->showMessage(tr("Сохранено %1 из %2").arg(saved).arg(dirty.size()));
+}
+
+bool PreviewWindow::saveAs(DocumentPage *page)
+{
+	const QString path = QFileDialog::getSaveFileName(this, tr("Сохранить как"), page->suggestedPath());
+	return !path.isEmpty() && writeFile(page, path);
+}
+
+bool PreviewWindow::writeFile(DocumentPage *page, const QString &path)
+{
+	if (auto *existing = findFile(path, page))
+	{
+		showFileError(tr("Не удалось сохранить файл"), tr("Этот файл уже открыт в другой вкладке."), path);
+		_tabs->setCurrentWidget(existing);
+		existing->setFocus();
+		return false;
+	}
+
+	QSaveFile destination(path);
+	if (const char *error = _save(page, &destination, &page->_info))
+	{
+		const auto reason = destination.error() == QFileDevice::NoError
+			? QString::fromUtf8(error) : destination.errorString();
+		showFileError(tr("Не удалось сохранить файл"), reason, path);
+		return false;
+	}
+
+	const bool detectLanguage = page->_source != Source::File
+		|| QFileInfo(page->_path).suffix().compare(QFileInfo(path).suffix(), Qt::CaseInsensitive) != 0;
+	const bool rust = detectLanguage ? usesRustLexer(path) : page->_rust;
+	page->_source = Source::File;
+	page->_path = path;
+	page->setRustLexer(rust);
+	_tabs->setTabToolTip(_tabs->indexOf(page), path);
+	updateCaption(page, false);
+	if (page == currentDocument())
+		updateActiveInfo(page);
+	statusBar()->showMessage(page->_rust == rust ? tr("Файл сохранён") : tr("Файл сохранён. Не удалось переключить подсветку."));
+	return true;
+}
+
+bool PreviewWindow::mayClose(DocumentPage *page)
+{
+	if (!page->isDirty())
+		return true;
+
+	_tabs->setCurrentWidget(page);
+	QMessageBox dialog(QMessageBox::Question, tr("Сохранить изменения?"),
+		tr("Сохранить изменения в документе «%1»?").arg(page->name()), QMessageBox::NoButton, this);
+	dialog.setTextFormat(Qt::PlainText);
+	dialog.setInformativeText(page->_path);
+	auto *save = dialog.addButton(tr("Сохранить"), QMessageBox::AcceptRole);
+	auto *discard = dialog.addButton(tr("Отбросить правки"), QMessageBox::DestructiveRole);
+	auto *keep = dialog.addButton(tr("Продолжить редактирование"), QMessageBox::RejectRole);
+	dialog.setDefaultButton(keep);
+	dialog.setEscapeButton(keep);
+	dialog.exec();
+	if (dialog.clickedButton() == save)
+		return saveDocument(page);
+	return dialog.clickedButton() == discard;
+}
+
+void PreviewWindow::removePage(DocumentPage *page)
+{
+	_tabs->removeDocument(page);
+	updateSaveActions();
+	page->deleteLater();
+}
+
+void PreviewWindow::closeTab(int index)
+{
+	auto *page = documentAt(index);
+	if (!page || (_tabs->count() == 1 && page->isUnchangedEmptyDraft()) || !mayClose(page))
+		return;
+	if (_tabs->count() == 1)
+		addDocument(Source::Untitled, {}, page);
+	else
+		removePage(page);
+}
+
+void PreviewWindow::closeEvent(QCloseEvent *event)
+{
+	// Keep every page alive until all decisions are made. A later Cancel restores the session.
+	for (int i = 0; i < _tabs->count(); ++i)
+	{
+		if (!mayClose(documentAt(i)))
+		{
+			event->ignore();
+			return;
+		}
+	}
+	event->accept();
+}
+
+void PreviewWindow::addEditMenu()
+{
+	auto action = [this](int id, unsigned command) {
+		return onCommand(id, [this, command] {
+			auto *editor = currentDocument();
+			if ((command == SCI_CUT || command == SCI_COPY) && editor->send(SCI_GETSELECTIONEMPTY))
+			{
+				editor->send(SCI_COPYALLOWLINE);
+				if (command == SCI_CUT)
+					editor->send(SCI_LINEDELETE);
+			}
+			else
+				editor->send(command);
+		});
+	};
+	auto *undo = action(IDM_EDIT_UNDO, SCI_UNDO);
+	auto *redo = action(IDM_EDIT_REDO, SCI_REDO);
+	action(IDM_EDIT_CUT, SCI_CUT);
+	action(IDM_EDIT_COPY, SCI_COPY);
+	auto *paste = action(IDM_EDIT_PASTE, SCI_PASTE);
+	action(IDM_EDIT_DELETE, SCI_CLEAR);
+	action(IDM_EDIT_SELECTALL, SCI_SELECTALL);
+	auto *menu = qobject_cast<QMenu *>(undo->parent());
+	connect(menu, &QMenu::aboutToShow, this, [this, undo, redo, paste] {
+		auto *editor = currentDocument();
+		undo->setEnabled(editor->send(SCI_CANUNDO));
+		redo->setEnabled(editor->send(SCI_CANREDO));
+		paste->setEnabled(editor->send(SCI_CANPASTE));
+	});
+	connect(menu, &QMenu::aboutToHide, this, [undo, redo, paste] {
+		for (auto *item : {undo, redo, paste})
+			item->setEnabled(true);
+	});
+}
+
+QString textForFind(ScintillaEditBase &editor)
+{
+	auto start = editor.send(SCI_GETSELECTIONSTART);
+	auto end = editor.send(SCI_GETSELECTIONEND);
+	if (start == end)
+	{
+		start = editor.send(SCI_WORDSTARTPOSITION, start, true);
+		end = editor.send(SCI_WORDENDPOSITION, end, true);
+		if (start != end)
+			editor.send(SCI_SETSEL, start, end);
+	}
+	// Notepad++ defaults to a maximum of 1024 selected characters in "Find what".
+	constexpr intptr_t maxCharacters = 1024;
+	if (end == start || end - start > 4 * maxCharacters || editor.send(SCI_COUNTCHARACTERS, start, end) > maxCharacters)
+		return {};
+	const auto *text = reinterpret_cast<const char *>(editor.send(SCI_GETRANGEPOINTER, start, end - start));
+	return text ? QString::fromUtf8(text, end - start) : QString();
+}
+
+void PreviewWindow::addSearchMenu()
+{
+	auto run = [this](FindDialog::Action action, FindDialog::Mode mode, unsigned flags,
+		const QString &pattern, const QString &replacement) {
+		const auto needle = pattern.toUtf8();
+		const auto insert = replacement.toUtf8();
+		intptr_t count = 0;
+		auto message = QString::fromUtf8(_search(currentDocument(), static_cast<unsigned>(action),
+			static_cast<unsigned>(mode), flags, needle.constData(), insert.constData(), &count));
+		message.replace("$INT_REPLACE$", QString::number(count)).replace("$STR_REPLACE$", pattern);
+		statusBar()->showMessage(message);
+		return message;
+	};
+	auto *dialog = new FindDialog(this, run, [this] {
+		activateWindow();
+		if (auto *editor = currentDocument())
+			editor->setFocus();
+	}, [this] {
+		const auto *editor = currentDocument();
+		return editor && !editor->send(SCI_GETSELECTIONEMPTY);
+	});
+	auto show = [this, dialog](bool replace) { dialog->showTab(replace, textForFind(*currentDocument())); };
+	onCommand(IDM_SEARCH_FIND, [show] { show(false); });
+	onCommand(IDM_SEARCH_FINDNEXT, [dialog] { dialog->repeat(false); });
+	onCommand(IDM_SEARCH_FINDPREV, [dialog] { dialog->repeat(true); });
+	onCommand(IDM_SEARCH_REPLACE, [show] { show(true); });
+}
+
+void PreviewWindow::addTabMenu()
+{
+	for (int index = 0; index < 9; ++index)
+	{
+		onCommand(IDM_VIEW_TAB1 + index, [this, index] { _tabs->setCurrentIndex(qMin(index, _tabs->count() - 1)); });
+	}
+	onCommand(IDM_VIEW_TAB_START, [this] { _tabs->setCurrentIndex(0); });
+	onCommand(IDM_VIEW_TAB_END, [this] { _tabs->setCurrentIndex(_tabs->count() - 1); });
+	auto step = [this](int delta) {
+		const int count = _tabs->count();
+		if (count)
+			_tabs->setCurrentIndex((_tabs->currentIndex() + count + delta) % count);
+	};
+	onCommand(IDM_VIEW_TAB_NEXT, [step] { step(1); });
+	onCommand(IDM_VIEW_TAB_PREV, [step] { step(-1); });
+	auto move = [this](int to) { _tabs->tabBar()->moveTab(_tabs->currentIndex(), to); };
+	onCommand(IDM_VIEW_GOTO_START, [move] { move(0); });
+	onCommand(IDM_VIEW_GOTO_END, [this, move] { move(_tabs->count() - 1); });
+	onCommand(IDM_VIEW_TAB_MOVEFORWARD, [this, move] { move(_tabs->currentIndex() + 1); });
+	onCommand(IDM_VIEW_TAB_MOVEBACKWARD, [this, move] { move(_tabs->currentIndex() - 1); });
+	addDocumentList(_menus.windowMenu(), true);
+	addDocumentList(_menus.documentListMenu(), false);
+}
+
+void PreviewWindow::addDocumentList(QMenu *menu, bool numbered)
+{
+	connect(menu, &QMenu::aboutToShow, this, [this, menu, numbered, entries = QList<QAction *>{}]() mutable {
+		qDeleteAll(entries);
+		entries.clear();
+		const int count = numbered ? qMin(_tabs->count(), IDM_WINDOW_MRU_LIMIT - IDM_WINDOW_MRU_FIRST + 1) : _tabs->count();
+		for (int i = 0; i < count; ++i)
+		{
+			QPointer<DocumentPage> page = documentAt(i);
+			QString prefix = "&";
+			if (numbered)
+			{
+				prefix = QString::number(i + 1);
+				prefix.insert(prefix.size() - 1, '&');
+				prefix += ": ";
+			}
+			auto name = page->name();
+			if (name.size() > 60)
+				name = name.left(29) + "..." + name.right(28);
+			auto *action = menu->addAction(prefix + name.replace('&', "&&") + (page->isDirty() ? "*" : ""));
+			action->setCheckable(true);
+			action->setChecked(i == _tabs->currentIndex());
+			connect(action, &QAction::triggered, this, [this, page] {
+				if (page && _tabs->indexOf(page) >= 0)
+					_tabs->setCurrentWidget(page);
+			});
+			entries.append(action);
+		}
+	});
+}
+
+void PreviewWindow::addLanguageActions()
+{
+	for (int id : {IDM_LANG_RUST, IDM_LANG_TEXT})
+	{
+		auto *action = onCommand(id, [this, rust = id == IDM_LANG_RUST] {
+			auto *page = currentDocument();
+			page->setRustLexer(rust);
+			updateActiveInfo(page);
+		});
+		action->setCheckable(true);
+	}
+}
+
+PreviewWindow::PreviewWindow(Load load, Save save, Search search) :
+	_load(load), _save(save), _search(search), _menus(menuBar())
+{
+	onCommand(IDM_FILE_NEW, [this] { addDocument(Source::Untitled); });
+	onCommand(IDM_FILE_OPEN, &PreviewWindow::openFiles);
+	_saveAction = onCommand(IDM_FILE_SAVE, [this] { saveDocument(currentDocument()); });
+	onCommand(IDM_FILE_SAVEAS, [this] { saveAs(currentDocument()); });
+	_saveAllAction = onCommand(IDM_FILE_SAVEALL, &PreviewWindow::saveAll);
+	onCommand(IDM_FILE_CLOSE, [this] { closeTab(_tabs->currentIndex()); });
+	onCommand(IDM_FILE_EXIT, &QWidget::close);
+	_tabs = new DocumentTabs(this);
+	const bool dark = palette().color(QPalette::Base).lightness() < 128;
+	_savedIcon = QIcon(dark ? ":/tabs/dark-saved.ico" : ":/tabs/saved.ico");
+	_unsavedIcon = QIcon(dark ? ":/tabs/dark-unsaved.ico" : ":/tabs/unsaved.ico");
+	_tabs->setDocumentMode(true);
+	_tabs->setTabsClosable(true);
+	_tabs->setMovable(true);
+	setCentralWidget(_tabs);
+	addEditMenu();
+	addSearchMenu();
+	addTabMenu();
+	addLanguageActions();
+	addPreferencesMenu();
+
+	_position = new QLabel(statusBar());
+	statusBar()->addPermanentWidget(_position);
+	_format = new QLabel(statusBar());
+	statusBar()->addPermanentWidget(_format);
+	connect(_tabs, &QTabWidget::currentChanged, this, [this](int index) {
+		if (auto *editor = documentAt(index))
+		{
+			statusBar()->clearMessage();
+			updateActiveInfo(editor);
+			editor->setFocus();
+		}
+	});
+	connect(_tabs, &QTabWidget::tabCloseRequested, this, &PreviewWindow::closeTab);
+	connect(_tabs, &QTabWidget::tabBarDoubleClicked, this, [this](int index) {
+		if (index < 0)
+			addDocument(Source::Untitled);
+	});
+
+	resize(qMin(screen()->availableGeometry().width(), qMax(810, menuBar()->sizeHint().width() + 12)), 550);
+}
+}
+
+extern "C" int open_window(Load load, Save save, Search search)
+{
+	int argc = 1;
+	char name[] = "npp-linux-preview";
+	char *argv[] = {name, nullptr};
+	QApplication app(argc, argv);
+	app.setWindowIcon(QIcon(":/app/npp.ico"));
+	PreviewWindow window(load, save, search);
+	if (!window.addDocument(Source::Example))
+		return 1;
+	window.show();
+	const auto snapshot = qEnvironmentVariable("NPP_PREVIEW_SNAPSHOT");
+	if (!snapshot.isEmpty())
+		QTimer::singleShot(350, &window, [&window, snapshot] { window.grab().save(snapshot); });
+	return app.exec();
+}
