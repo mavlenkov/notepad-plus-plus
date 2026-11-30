@@ -139,5 +139,14 @@ int main(int argc, char **argv)
 	clear->trigger();
 	QSettings onDisk(config, QSettings::IniFormat);
 	require(rows().isEmpty() && onDisk.value("History/Files").toStringList().isEmpty(), "clear survives restart");
+	QLockFile competing(config + ".history.lock");
+	require(competing.tryLock(), "hold history transaction");
+	history.closed(files[1]);
+	QMetaObject::invokeMethod(menu, "aboutToShow");
+	require(rows().size() == 1 && rows()[0]->toolTip() == files[1], "contended change remains usable");
+	competing.unlock();
+	QMetaObject::invokeMethod(menu, "aboutToShow");
+	onDisk.sync();
+	require(onDisk.value("History/Files").toStringList() == QStringList{files[1]}, "pending history is persisted after contention");
 	std::puts("PASS recent file menu, 10-item limit, shortcuts, newest/oldest order, alias and long paths, persistence and concurrent editors");
 }

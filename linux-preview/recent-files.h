@@ -4,6 +4,7 @@
 #include <functional>
 #include <utility>
 
+#include <QCoreApplication>
 #include <QDir>
 #include <QEvent>
 #include <QFileInfo>
@@ -37,6 +38,10 @@ public:
 		});
 		connect(_clear, &QAction::triggered, this, [this] { change(Change::Clear, {}); });
 		connect(_menu, &QMenu::aboutToShow, this, &RecentFiles::refresh);
+		connect(QCoreApplication::instance(), &QCoreApplication::aboutToQuit, this, [this] {
+			if (!_pending.isEmpty())
+				refresh();
+		});
 		_menu->parentWidget()->window()->installEventFilter(this);
 		refresh();
 	}
@@ -55,6 +60,7 @@ public:
 
 private:
 	enum class Change { Add, Remove, Clear };
+	struct Edit { Change operation; QString path; };
 	static constexpr auto historyKey = "History/Files";
 	QSettings &_settings;
 	std::function<void(const QStringList &)> _open;
@@ -63,6 +69,7 @@ private:
 	QAction *_beforeCommands, *_afterCommands;
 	QList<QAction *> _rows;
 	QStringList _paths;
+	QList<Edit> _pending;
 
 	bool eventFilter(QObject *object, QEvent *event) override
 	{
@@ -83,39 +90,57 @@ private:
 
 	void refresh()
 	{
-		_settings.sync();
-		render(stored());
+		if (_pending.isEmpty())
+		{
+			_settings.sync();
+			render(stored());
+			return;
+		}
+		// Multiple editor processes share a settings file. Protect the complete read/modify/write.
+		const QFileInfo config(_settings.fileName());
+		QLockFile lock(config.absoluteFilePath() + ".history.lock");
+		const bool locked = QDir().mkpath(config.absolutePath()) && lock.tryLock(250);
+		if (locked)
+			_settings.sync();
+		auto paths = stored();
+		for (const auto &edit : _pending)
+			apply(paths, edit);
+		if (locked)
+		{
+			if (paths != _settings.value(historyKey).toStringList())
+			{
+				_settings.setValue(historyKey, paths);
+				_settings.sync();
+			}
+			if (_settings.status() == QSettings::NoError)
+				_pending.clear();
+		}
+		// Pending changes remain usable locally and are merged when the lock becomes available.
+		render(paths);
 	}
 
 	void change(Change operation, const QString &path)
 	{
-		// Multiple editor processes share a settings file. Protect the complete read/modify/write.
-		const QFileInfo config(_settings.fileName());
-		QLockFile lock(config.absoluteFilePath() + ".history.lock");
-		const bool locked = QDir().mkpath(config.absolutePath()) && lock.tryLock(1000);
-		if (locked)
-			_settings.sync();
-		auto paths = locked ? stored() : _paths;
-		if (operation == Change::Clear)
+		_pending.append({operation, path});
+		refresh();
+	}
+
+	void apply(QStringList &paths, const Edit &edit) const
+	{
+		if (edit.operation == Change::Clear)
 			paths.clear();
 		else
 		{
-			const auto canonical = QFileInfo(path).canonicalFilePath();
+			const auto canonical = QFileInfo(edit.path).canonicalFilePath();
 			paths.removeIf([&](const QString &entry) {
-				return entry == path || (!canonical.isEmpty() && QFileInfo(entry).canonicalFilePath() == canonical);
+				return entry == edit.path || (!canonical.isEmpty() && QFileInfo(entry).canonicalFilePath() == canonical);
 			});
-			if (operation == Change::Add && limit() > 0)
+			if (edit.operation == Change::Add && limit() > 0)
 			{
-				paths.prepend(path);
+				paths.prepend(edit.path);
 				paths = paths.mid(0, limit());
 			}
 		}
-		if (locked && paths != _settings.value(historyKey).toStringList())
-		{
-			_settings.setValue(historyKey, paths);
-			_settings.sync();
-		}
-		render(paths);
 	}
 
 	static QString label(int row, QString path)
