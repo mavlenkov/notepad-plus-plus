@@ -16,3 +16,6 @@ cd -- "$case_dir"
 printf '\xFF\xFE\x2F\x04\x3C\xD8\x0D\xDF\x0D\x00\x0A\x00' > unicode.txt
 touch second.txt
 timeout 30s env LD_PRELOAD="$case_dir/test.so" "$preview/work/npp-linux-preview" second.txt unicode.txt
+if [[ $probe == file-history ]]; then
+    timeout 30s env PREVIEW_TEST_RESTART=1 LD_PRELOAD="$case_dir/test.so" "$preview/work/npp-linux-preview"
+fi

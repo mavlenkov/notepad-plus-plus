@@ -9,6 +9,7 @@ PREVIEW_BUILD_DIR="$work" rustc --edition=2024 --test "$preview/main.rs" -o "$wo
 python3 "$preview/tests/startup.py"
 "$preview/tests/documents.sh"
 "$preview/tests/documents.sh" find-in-tabs
-for suite in edit-commands bookmarks toolbar test-languages view-options search-results; do
+"$preview/tests/documents.sh" file-history
+for suite in edit-commands bookmarks recent-files toolbar test-languages view-options search-results; do
     bash "$preview/tests/$suite.sh"
 done

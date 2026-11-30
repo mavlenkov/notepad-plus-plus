@@ -1,0 +1,160 @@
+#pragma once
+
+#include <algorithm>
+#include <functional>
+#include <utility>
+
+#include <QDir>
+#include <QEvent>
+#include <QFileInfo>
+#include <QLockFile>
+#include <QSettings>
+
+#include "upstream-menu.h"
+
+class RecentFiles final : public QObject
+{
+public:
+	RecentFiles(UpstreamMenu &menus, QSettings &settings, std::function<void(const QStringList &)> open) :
+		QObject(&menus), _settings(settings), _open(std::move(open)),
+		_restore(menus.activate(IDM_FILE_RESTORELASTCLOSEDFILE)),
+		_openAll(menus.activate(IDM_OPEN_ALL_RECENT_FILE)), _clear(menus.activate(IDM_CLEAN_RECENT_FILE_LIST)),
+		_menu(qobject_cast<QMenu *>(_restore->parent()))
+	{
+		_beforeCommands = _menu->insertSeparator(_restore);
+		_afterCommands = _menu->insertSeparator(menus.command(IDM_FILE_EXIT));
+		connect(_restore, &QAction::triggered, this, [this] {
+			refresh();
+			if (!_paths.isEmpty())
+				_open({_paths.first()});
+		});
+		connect(_openAll, &QAction::triggered, this, [this] {
+			refresh();
+			// Opening a path removes it. Iterate a snapshot from oldest to newest.
+			auto paths = _paths;
+			std::reverse(paths.begin(), paths.end());
+			_open(paths);
+		});
+		connect(_clear, &QAction::triggered, this, [this] { change(Change::Clear, {}); });
+		connect(_menu, &QMenu::aboutToShow, this, &RecentFiles::refresh);
+		_menu->parentWidget()->window()->installEventFilter(this);
+		refresh();
+	}
+
+	void closed(const QString &path)
+	{
+		if (!path.isEmpty() && QFileInfo(path).isFile())
+			change(Change::Add, QDir::cleanPath(QFileInfo(path).absoluteFilePath()));
+	}
+
+	void opened(const QString &path)
+	{
+		if (!path.isEmpty())
+			change(Change::Remove, QDir::cleanPath(QFileInfo(path).absoluteFilePath()));
+	}
+
+private:
+	enum class Change { Add, Remove, Clear };
+	static constexpr auto historyKey = "History/Files";
+	QSettings &_settings;
+	std::function<void(const QStringList &)> _open;
+	QAction *_restore, *_openAll, *_clear;
+	QMenu *_menu;
+	QAction *_beforeCommands, *_afterCommands;
+	QList<QAction *> _rows;
+	QStringList _paths;
+
+	bool eventFilter(QObject *object, QEvent *event) override
+	{
+		if (event->type() == QEvent::WindowActivate)
+			refresh();
+		return QObject::eventFilter(object, event);
+	}
+
+	int limit() const { return std::clamp(_settings.value("History/nbMaxFile", 10).toInt(), 0, 30); }
+
+	QStringList stored() const
+	{
+		auto paths = _settings.value(historyKey).toStringList();
+		paths.removeAll(QString());
+		paths.removeDuplicates();
+		return paths.mid(0, limit());
+	}
+
+	void refresh()
+	{
+		_settings.sync();
+		render(stored());
+	}
+
+	void change(Change operation, const QString &path)
+	{
+		// Multiple editor processes share a settings file. Protect the complete read/modify/write.
+		const QFileInfo config(_settings.fileName());
+		QLockFile lock(config.absoluteFilePath() + ".history.lock");
+		const bool locked = QDir().mkpath(config.absolutePath()) && lock.tryLock(1000);
+		if (locked)
+			_settings.sync();
+		auto paths = locked ? stored() : _paths;
+		if (operation == Change::Clear)
+			paths.clear();
+		else
+		{
+			const auto canonical = QFileInfo(path).canonicalFilePath();
+			paths.removeIf([&](const QString &entry) {
+				return entry == path || (!canonical.isEmpty() && QFileInfo(entry).canonicalFilePath() == canonical);
+			});
+			if (operation == Change::Add && limit() > 0)
+			{
+				paths.prepend(path);
+				paths = paths.mid(0, limit());
+			}
+		}
+		if (locked && paths != _settings.value(historyKey).toStringList())
+		{
+			_settings.setValue(historyKey, paths);
+			_settings.sync();
+		}
+		render(paths);
+	}
+
+	static QString label(int row, QString path)
+	{
+		auto number = QString::number(row + 1);
+		number.insert(number.size() - 1, '&');
+		// BuildMenuFileName keeps the two ends of names at least 260 UTF-16 units long.
+		if (path.size() >= 260)
+			path = path.left(127) + "..." + path.right(130);
+		path.replace('&', "&&").replace('\t', "\\t").replace('\r', "\\r").replace('\n', "\\n");
+		return number + ": " + path;
+	}
+
+	void render(const QStringList &paths)
+	{
+		_paths = paths;
+		while (_rows.size() < paths.size())
+		{
+			const int row = static_cast<int>(_rows.size());
+			auto *item = new QAction(_menu);
+			item->setData(IDM_FILEMENU_LASTONE + 1 + row);
+			_menu->insertAction(_beforeCommands, item);
+			_rows.append(item);
+			connect(item, &QAction::triggered, this, [this, row] {
+				if (row < _paths.size())
+					_open({_paths.at(row)});
+			});
+		}
+		for (int row = 0; row < _rows.size(); ++row)
+		{
+			auto *item = _rows.at(row);
+			if (row < paths.size())
+			{
+				item->setText(label(row, paths.at(row)));
+				item->setToolTip(paths.at(row));
+			}
+			item->setVisible(row < paths.size());
+		}
+		for (auto *action : {_beforeCommands, _restore, _openAll, _clear, _afterCommands})
+			action->setVisible(!paths.isEmpty());
+	}
+};

@@ -115,7 +115,7 @@ int main(int argc, char **argv)
 		for (int y = second.y() - lh / 2; y < second.y() + lh / 2; ++y)
 			for (int x = left; x < left + 16; ++x)
 			{
-				const auto colour = image.pixelColor(x, y);
+				const auto colour = image.pixelColor(qRound(x * image.devicePixelRatio()), qRound(y * image.devicePixelRatio()));
 				ink |= colour.blue() > colour.red() + 65 && colour.blue() > colour.green() + 45;
 			}
 		require(ink, "Original blue RGBA bookmark icon was not rendered in the margin");

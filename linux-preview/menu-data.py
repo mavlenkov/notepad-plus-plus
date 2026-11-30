@@ -136,6 +136,12 @@ def generate():
     del menu[language_index if compact else language_index + 1]
     hide_right = re.search(r"\b_hideMenuRightShortcuts\s*=\s*(true|false)\b", defaults)[1] == "true"
 
+    # LastRecentFileList inserts these commands at runtime before Exit.
+    file_items = menu[positions["file"][0]].children
+    exit_index = next(i for i, item in enumerate(file_items) if item.command == "IDM_FILE_EXIT")
+    recent = ("IDM_FILE_RESTORELASTCLOSEDFILE", "IDM_OPEN_ALL_RECENT_FILE", "IDM_CLEAN_RECENT_FILE_LIST")
+    file_items[exit_index:exit_index] = [Entry("RecentCommand", command=command) for command in recent]
+
     def entries(items, parent=()):
         for index, item in enumerate(items):
             path = parent + (index,)
@@ -151,7 +157,7 @@ def generate():
                 if hide_right:
                     continue
                 kind = "DropList" if item.kind == "Menu" else "QuickCommand"
-            elif item.kind == "Command":
+            elif item.kind in ("Command", "RecentCommand"):
                 label = commands.get(ids[item.command], label)
                 hint = display.get(item.command, "")
                 bindings = "; ".join(keys[item.command])

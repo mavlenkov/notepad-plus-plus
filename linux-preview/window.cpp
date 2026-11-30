@@ -38,6 +38,7 @@
 #include "find-dialog.h"
 #include "languages.h"
 #include "navigation.h"
+#include "recent-files.h"
 #include "search-results.h"
 #include "view-options.h"
 #include "upstream-menu.h"
@@ -224,6 +225,7 @@ private:
 	SearchResults *_results;
 	ViewOptions *_viewOptions;
 	UpstreamMenu _menus;
+	RecentFiles *_recentFiles;
 	DocumentTabs *_tabs;
 	NppNavigation *_navigation = nullptr;
 	QLabel *_position;
@@ -422,6 +424,7 @@ void PreviewWindow::openPaths(const QStringList &paths)
 	for (const auto &argument : paths)
 	{
 		const auto path = QFileInfo(argument).absoluteFilePath();
+		_recentFiles->opened(path);
 		if (auto *existing = findFile(path))
 		{
 			_tabs->setCurrentWidget(existing);
@@ -588,6 +591,11 @@ bool PreviewWindow::writeFile(DocumentPage *page, const QString &path, bool copy
 	}
 	page->_savedEncoding = page->_info.encoding;
 	const bool detectLanguage = !page->_manualLanguage && (page->_source != Source::File || page->_path != path);
+	if (page->_source != Source::File || page->_path != path)
+	{
+		_recentFiles->closed(page->_path);
+		_recentFiles->opened(path);
+	}
 	page->_source = Source::File;
 	page->_path = path;
 	const bool styled = !detectLanguage || page->setLanguage(page->detectLanguage(path));
@@ -636,6 +644,7 @@ bool PreviewWindow::mayClose(DocumentPage *page, CloseChoice *remaining)
 
 void PreviewWindow::removePage(DocumentPage *page)
 {
+	_recentFiles->closed(page->_path);
 	_tabs->removeDocument(page);
 	updateSaveActions();
 	page->deleteLater();
@@ -682,6 +691,8 @@ void PreviewWindow::closeGroup(int command)
 		}
 		ready.append(page);
 	}
+	if (command == IDM_FILE_CLOSEALL)
+		std::reverse(ready.begin(), ready.end());
 	// Create the replacement before removing the final page so the editor always has a tab.
 	if (ready.size() == _tabs->count() && !ready.isEmpty())
 	{
@@ -714,6 +725,8 @@ void PreviewWindow::closeEvent(QCloseEvent *event)
 			return;
 		}
 	}
+	for (int i = _tabs->count() - 1; i >= 0; --i)
+		_recentFiles->closed(documentAt(i)->_path);
 	event->accept();
 }
 
@@ -1052,6 +1065,7 @@ PreviewWindow::PreviewWindow(Load load, Save save, Search search, FindMatches ma
 	for (int id : NppBookmarks::commandIds)
 		onCommand(id, [this, id] { NppBookmarks::execute(*currentDocument(), id); });
 	addTabMenu();
+	_recentFiles = new RecentFiles(_menus, _preferences, [this](const QStringList &paths) { openPaths(paths); });
 	addLanguageActions();
 	_navigation = new NppNavigation(this, _menus, [this] { return currentDocument(); });
 	addPreferencesMenu();

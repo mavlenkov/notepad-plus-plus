@@ -26,7 +26,7 @@ private:
 
 inline UpstreamMenu::UpstreamMenu(QMenuBar *bar) : QObject(bar)
 {
-	enum class Kind { Menu, Window, DropList, Command, QuickCommand, Separator };
+	enum class Kind { Menu, Window, DropList, Command, RecentCommand, QuickCommand, Separator };
 	struct Entry
 	{
 		int depth;
@@ -70,9 +70,12 @@ inline UpstreamMenu::UpstreamMenu(QMenuBar *bar) : QObject(bar)
 				parent->addSeparator();
 				break;
 			case Kind::Command:
+			case Kind::RecentCommand:
 			{
 				auto *action = parent->addAction(label);
 				action->setEnabled(false);
+				if (entry.kind == Kind::RecentCommand)
+					action->setVisible(false);
 				action->setData(entry.id);
 				_commands.insert(entry.id, action);
 				if (*entry.keys)
