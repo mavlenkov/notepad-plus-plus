@@ -18,7 +18,8 @@ mkdir -p -- "$work/tmp"
     bridge="$work/libpreview-window.so"
     tab_icons="$work/tab-icons.cpp"
     qt_libexec=$(pkg-config --variable=libexecdir Qt6Core)
-    "$qt_libexec/rcc" --name preview_tabs "$preview/tab-icons.qrc" -o "$tab_icons.new"
+    python3 "$preview/toolbar-data.py" "$work/toolbar-data.inc" "$work/toolbar-icons.qrc"
+    "$qt_libexec/rcc" --name preview_tabs "$preview/tab-icons.qrc" "$work/toolbar-icons.qrc" -o "$tab_icons.new"
     if cmp -s -- "$tab_icons.new" "$tab_icons"; then
         rm -- "$tab_icons.new"
     else
@@ -40,6 +41,7 @@ mkdir -p -- "$work/tmp"
     boosth="$repo/scintilla/include/BoostRegexSearch.h"
     lexh="$repo/lexilla/include/SciLexer.h"
     if [[ ! -s "$bridge" || "$preview/window.cpp" -nt "$bridge" || "$preview/document-tabs.h" -nt "$bridge" || "$preview/find-dialog.h" -nt "$bridge" ||
+        "$preview/navigation.h" -nt "$bridge" || "$preview/editor-toolbar.h" -nt "$bridge" || "$work/toolbar-data.inc" -nt "$bridge" || "$preview/edit-commands.h" -nt "$bridge" ||
         "$preview/languages.h" -nt "$bridge" || "$work/language-data.inc" -nt "$bridge" ||
         "$preview/upstream-menu.h" -nt "$bridge" || "$menu_data" -nt "$bridge" || "$repo/PowerEditor/src/menuCmdID.h" -nt "$bridge" ||
         "$tab_icons" -nt "$bridge" || "$scih" -nt "$bridge" || "$lexh" -nt "$bridge" || "$0" -nt "$bridge" ]]; then

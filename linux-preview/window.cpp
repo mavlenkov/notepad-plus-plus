@@ -29,10 +29,14 @@
 #include <QSettings>
 #include <QStatusBar>
 #include <QTimer>
+#include <QUrl>
 
 #include "document-tabs.h"
+#include "edit-commands.h"
+#include "editor-toolbar.h"
 #include "find-dialog.h"
 #include "languages.h"
+#include "navigation.h"
 #include "upstream-menu.h"
 #include "ScintillaEditBase.h"
 #include "SciLexer.h"
@@ -174,9 +178,9 @@ public:
 
 	int detectLanguage(const QString &path) const
 	{
-		const auto size = qMin<intptr_t>(send(SCI_GETLINEENDPOSITION, 0), 256);
+		const auto size = send(SCI_GETLENGTH);
 		const auto ptr = reinterpret_cast<const char *>(send(SCI_GETRANGEPOINTER, 0, size));
-		return Languages::detect(path, QByteArray(ptr, size));
+		return Languages::detect(path, QByteArray::fromRawData(ptr, size));
 	}
 
 	bool setLanguage(int id, bool force = false)
@@ -214,6 +218,7 @@ private:
 	Search _search;
 	UpstreamMenu _menus;
 	DocumentTabs *_tabs;
+	NppNavigation *_navigation = nullptr;
 	QLabel *_position;
 	QLabel *_format;
 	QIcon _savedIcon;
@@ -253,6 +258,8 @@ private:
 	void closeGroup(int command);
 	void reloadFile();
 	void updateEditActions();
+	void addViewMenu();
+	int _zoom = 0;
 	void closeTab(int index);
 	void removePage(DocumentPage *page);
 };
@@ -286,6 +293,8 @@ DocumentPage *PreviewWindow::findFile(const QString &path, const DocumentPage *e
 
 void PreviewWindow::updatePosition(const DocumentPage *page)
 {
+	if (_navigation)
+		_navigation->refresh();
 	const auto cursor = page->send(SCI_GETCURRENTPOS);
 	_position->setText(tr("Строка %1  ·  Столбец %2  ").arg(page->send(SCI_LINEFROMPOSITION, cursor) + 1)
 		.arg(page->send(SCI_GETCOLUMN, cursor) + 1));
@@ -315,8 +324,10 @@ void PreviewWindow::updateActiveInfo(DocumentPage *page)
 		_menus.command(id)->setChecked(id == page->_language);
 	_format->setText(tr("%1  ·  %2  ·  %3").arg(page->_language == IDM_LANG_TEXT ? tr("Текст") : Languages::label(page->_language),
 		encodingNames[static_cast<unsigned>(page->_info.encoding)], QString::fromUtf8(page->_info.endings)));
+	_menus.command(IDM_VIEW_WRAP)->setChecked(page->send(SCI_GETWRAPMODE) != SC_WRAP_NONE);
 	updatePosition(page);
 	updateSaveActions();
+	updateEditActions();
 }
 
 void PreviewWindow::showFileError(const QString &title, const QString &reason, const QString &path)
@@ -347,6 +358,7 @@ bool PreviewWindow::addDocument(Source source, const QString &path, DocumentPage
 	if (!page->setLanguage(source == Source::Example ? IDM_LANG_RUST : page->detectLanguage(path)))
 		page->setLanguage(IDM_LANG_TEXT);
 	page->_savedEncoding = page->_info.encoding;
+	page->send(SCI_SETZOOM, _zoom);
 	auto *editor = page.get();
 	const int index = _tabs->addTab(editor, _savedIcon, editor->name().replace('&', "&&"));
 	page.release(); // The tab widget now owns the editor.
@@ -357,7 +369,25 @@ bool PreviewWindow::addDocument(Source source, const QString &path, DocumentPage
 	});
 	connect(editor, &ScintillaEditBase::updateUi, this, [this, editor] {
 		if (editor == currentDocument())
+		{
 			updatePosition(editor);
+			updateEditActions();
+		}
+	});
+	connect(editor, &ScintillaEditBase::zoom, this, [this, editor](int zoom) {
+		if (editor == currentDocument() && _zoom != zoom)
+		{
+			_zoom = zoom;
+			_preferences.setValue("View/Zoom", zoom);
+			for (int i = 0; i < _tabs->count(); ++i)
+				if (auto *other = documentAt(i); other != editor)
+					other->send(SCI_SETZOOM, zoom);
+		}
+	});
+	connect(editor, &ScintillaEditBase::uriDropped, this, [this](const QString &uri) {
+		const QUrl url(uri);
+		if (url.isLocalFile())
+			openPaths({url.toLocalFile()});
 	});
 	_tabs->setCurrentWidget(editor);
 	if (replaced)
@@ -687,24 +717,52 @@ void PreviewWindow::addEditMenu()
 				editor->send(command);
 		});
 	};
-	auto *undo = action(IDM_EDIT_UNDO, SCI_UNDO);
-	auto *redo = action(IDM_EDIT_REDO, SCI_REDO);
+	action(IDM_EDIT_UNDO, SCI_UNDO);
+	action(IDM_EDIT_REDO, SCI_REDO);
 	action(IDM_EDIT_CUT, SCI_CUT);
 	action(IDM_EDIT_COPY, SCI_COPY);
-	auto *paste = action(IDM_EDIT_PASTE, SCI_PASTE);
+	action(IDM_EDIT_PASTE, SCI_PASTE);
 	action(IDM_EDIT_DELETE, SCI_CLEAR);
 	action(IDM_EDIT_SELECTALL, SCI_SELECTALL);
-	auto *menu = qobject_cast<QMenu *>(undo->parent());
-	connect(menu, &QMenu::aboutToShow, this, [this, undo, redo, paste] {
-		auto *editor = currentDocument();
-		undo->setEnabled(editor->send(SCI_CANUNDO));
-		redo->setEnabled(editor->send(SCI_CANREDO));
-		paste->setEnabled(editor->send(SCI_CANPASTE));
-	});
-	connect(menu, &QMenu::aboutToHide, this, [undo, redo, paste] {
-		for (auto *item : {undo, redo, paste})
-			item->setEnabled(true);
-	});
+	for (int id : NppEdit::commandIds)
+		onCommand(id, [this, id] { NppEdit::execute(*currentDocument(), id); });
+	for (int id : {IDM_EDIT_FULLPATHTOCLIP, IDM_EDIT_FILENAMETOCLIP, IDM_EDIT_CURRENTDIRTOCLIP})
+		onCommand(id, [this, id] {
+			const auto *page = currentDocument();
+			QString name = page->name();
+			if (id == IDM_EDIT_FULLPATHTOCLIP && !page->_path.isEmpty())
+				name = page->_path;
+			else if (id == IDM_EDIT_CURRENTDIRTOCLIP)
+				name = QFileInfo(page->_path).absolutePath();
+			QApplication::clipboard()->setText(name);
+		});
+	connect(QApplication::clipboard(), &QClipboard::dataChanged, this, &PreviewWindow::updateEditActions);
+	connect(qobject_cast<QMenu *>(_menus.command(IDM_EDIT_UNDO)->parent()), &QMenu::aboutToShow, this, &PreviewWindow::updateEditActions);
+}
+
+void PreviewWindow::updateEditActions()
+{
+	auto *page = currentDocument();
+	if (!page)
+		return;
+	_menus.command(IDM_EDIT_UNDO)->setEnabled(page->send(SCI_CANUNDO));
+	_menus.command(IDM_EDIT_REDO)->setEnabled(page->send(SCI_CANREDO));
+	_menus.command(IDM_EDIT_PASTE)->setEnabled(page->send(SCI_CANPASTE));
+	_menus.command(IDM_EDIT_CURRENTDIRTOCLIP)->setEnabled(!page->_path.isEmpty());
+}
+
+void PreviewWindow::addViewMenu()
+{
+	_zoom = _preferences.value("View/Zoom", 0).toInt();
+	onCommand(IDM_VIEW_ZOOMIN, [this] { currentDocument()->send(SCI_ZOOMIN); });
+	onCommand(IDM_VIEW_ZOOMOUT, [this] { currentDocument()->send(SCI_ZOOMOUT); });
+	onCommand(IDM_VIEW_ZOOMRESTORE, [this] { currentDocument()->send(SCI_SETZOOM, 0); });
+	onCommand(IDM_VIEW_WRAP, [this](bool checked) {
+		auto *page = currentDocument();
+		const auto firstLine = page->send(SCI_DOCLINEFROMVISIBLE, page->send(SCI_GETFIRSTVISIBLELINE));
+		page->send(SCI_SETWRAPMODE, checked ? SC_WRAP_WORD : SC_WRAP_NONE);
+		page->send(SCI_SETFIRSTVISIBLELINE, page->send(SCI_VISIBLEFROMDOCLINE, firstLine));
+	})->setCheckable(true);
 }
 
 QString textForFind(ScintillaEditBase &editor)
@@ -847,6 +905,17 @@ PreviewWindow::PreviewWindow(Load load, Save save, Search search) :
 			updateActiveInfo(page);
 		});
 	}
+	for (auto [id, mode] : {std::pair{IDM_FORMAT_TODOS, SC_EOL_CRLF}, std::pair{IDM_FORMAT_TOUNIX, SC_EOL_LF},
+		std::pair{IDM_FORMAT_TOMAC, SC_EOL_CR}})
+	{
+		onCommand(id, [this, mode] {
+			auto *page = currentDocument();
+			page->send(SCI_SETEOLMODE, mode);
+			page->send(SCI_CONVERTEOLS, mode);
+			page->_info.endings = mode == SC_EOL_CRLF ? "CRLF" : mode == SC_EOL_CR ? "CR" : "LF";
+			updateActiveInfo(page);
+		});
+	}
 	_saveAllAction = onCommand(IDM_FILE_SAVEALL, &PreviewWindow::saveAll);
 	onCommand(IDM_FILE_CLOSE, [this] { closeTab(_tabs->currentIndex()); });
 	onCommand(IDM_FILE_RELOAD, &PreviewWindow::reloadFile);
@@ -863,10 +932,13 @@ PreviewWindow::PreviewWindow(Load load, Save save, Search search) :
 	_tabs->setMovable(true);
 	setCentralWidget(_tabs);
 	addEditMenu();
+	addViewMenu();
 	addSearchMenu();
 	addTabMenu();
 	addLanguageActions();
+	_navigation = new NppNavigation(this, _menus, [this] { return currentDocument(); });
 	addPreferencesMenu();
+	addToolBar(Qt::TopToolBarArea, new EditorToolBar(_menus, this));
 
 	_position = new QLabel(statusBar());
 	statusBar()->addPermanentWidget(_position);
