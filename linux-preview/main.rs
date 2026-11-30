@@ -21,6 +21,8 @@ type View = *mut c_void;
 type Search =
     extern "C" fn(View, u32, u32, u32, *const c_char, *const c_char, *mut isize) -> *const c_char;
 type Load = extern "C" fn(View, *const c_char, *mut DocumentInfo) -> *const c_char;
+type Restore =
+    extern "C" fn(View, *const u8, usize, Encoding, u32, *mut DocumentInfo) -> *const c_char;
 type Save = extern "C" fn(View, *mut c_void, *mut DocumentInfo, bool) -> *const c_char;
 
 #[repr(C)]
@@ -34,6 +36,7 @@ unsafe extern "C" {
         argc: i32,
         argv: *mut *mut c_char,
         load: Load,
+        restore: Restore,
         save: Save,
         search: Search,
         matches: search_results::FindMatches,
@@ -118,8 +121,36 @@ extern "C" fn load_document(
         Ok(decoded) => decoded,
         Err(reason) => return reason.as_ptr(),
     };
-    let text = text.as_bytes();
-    let (eol, endings) = line_endings(text, SC_EOL_LF);
+    install_text(view, text.as_bytes(), encoding, SC_EOL_LF, info)
+}
+
+extern "C" fn restore_document(
+    view: View,
+    bytes: *const u8,
+    length: usize,
+    encoding: Encoding,
+    mode: u32,
+    info: *mut DocumentInfo,
+) -> *const c_char {
+    let text = if length == 0 {
+        &[]
+    } else {
+        unsafe { slice::from_raw_parts(bytes, length) }
+    };
+    if std::str::from_utf8(text).is_err() {
+        return c"Некорректный UTF-8 в резервной копии.".as_ptr();
+    }
+    install_text(view, text, encoding, mode, info)
+}
+
+fn install_text(
+    view: View,
+    text: &[u8],
+    encoding: Encoding,
+    default_mode: u32,
+    info: *mut DocumentInfo,
+) -> *const c_char {
+    let (eol, endings) = line_endings(text, default_mode);
     if !unsafe { install_document(view, text.as_ptr(), text.len()) } {
         return c"Не удалось создать документ в редакторе.".as_ptr();
     }
@@ -204,6 +235,7 @@ fn main() {
             args.len() as i32,
             argv.as_mut_ptr(),
             load_document,
+            restore_document,
             save_document,
             search::execute,
             search_results::enumerate,

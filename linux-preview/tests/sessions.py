@@ -1,0 +1,179 @@
+"""Exercise session recovery in the real editor on a private X11 display."""
+
+import os
+from pathlib import Path
+import resource
+import select
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from xml.etree import ElementTree
+
+
+preview = Path(__file__).resolve().parents[1]
+work = preview / "work"
+clean = "внешний.txt"
+edited = "правки.txt"
+original = b"alpha\r\nbeta\r\n"
+external = b"changed by a different process\r\n"
+draft = "draft 🌍\r\nещё строка\r\n".encode()
+
+
+class Profile:
+    def __init__(self, directory, base_env):
+        self.directory = directory
+        self.env = base_env.copy()
+        directory.mkdir()
+        for var in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME",
+                    "XDG_RUNTIME_DIR", "TMPDIR", "HOME"):
+            path = directory / var.lower()
+            path.mkdir(mode=0o700)
+            self.env[var] = str(path)
+        self.session = Path(self.env["XDG_CONFIG_HOME"]) / "notepad-plus-plus" / "session"
+        (directory / clean).write_bytes(b"external line one\nline two\n")
+        (directory / edited).write_bytes(original)
+
+    def run(self, stage, *paths):
+        env = dict(self.env, NPP_SESSION_TEST_STAGE=stage)
+        with subprocess.Popen([work / "npp-linux-preview", *paths], env=env, cwd=self.directory) as app:
+            try:
+                if stage == "edit-crash":
+                    deadline = time.monotonic() + 25
+                    while not self.last_edit_backed_up():
+                        if app.poll() is not None or time.monotonic() >= deadline:
+                            raise RuntimeError(f"{stage}: editor did not reach the snapshot checkpoint")
+                        time.sleep(.08)
+                    app.kill()
+                    if app.wait(timeout=5) != -signal.SIGKILL:
+                        raise RuntimeError(f"{stage}: expected only the test editor to exit via SIGKILL")
+                else:
+                    code = app.wait(timeout=20)
+                    if code:
+                        raise RuntimeError(f"{stage}: editor exited with code {code}")
+            finally:
+                if app.poll() is None:
+                    app.kill()
+                    app.wait()
+
+    def last_edit_backed_up(self):
+        try:
+            manifest = ElementTree.parse(self.session / "session.xml")
+            for entry in manifest.findall("./Session/mainView/File"):
+                name = entry.get("backupFilePath")
+                if entry.get("filename") == str(self.directory / edited) and name and Path(name).name == name:
+                    return (self.session / name).read_bytes().endswith("последняя правка".encode())
+        except FileNotFoundError:
+            pass  # First snapshot, or a newly published generation.
+        return False
+
+    def has_draft(self):
+        return any(draft in path.read_bytes() for path in self.session.rglob("*") if path.is_file())
+
+
+def exercise(root, env):
+    viewport = Profile(root / "viewport", env)
+    wide, wrapped = "wide.txt", "folds.rs"
+    (viewport.directory / wide).write_text(("abcdefghij" * 40 + "\n") * 1800)
+    (viewport.directory / wrapped).write_text("".join(
+        f'fn sample_{n}() {{\n    let text = "' + "wrap this line " * 38 + '";\n    println!("{text}");\n}\n'
+        for n in range(360)
+    ))
+    viewport.run("viewport-save", wide, wrapped)
+    viewport.run("viewport-active-wrapped")
+    viewport.run("viewport-quick-close")
+    viewport.run("viewport-active-plain")
+    viewport.run("viewport-user-scroll")
+    print("PASS large-file vertical and horizontal scroll, wrapped sublines, folds, quick close and edits before paint")
+    selections = Profile(root / "selections", env)
+    names = ["stream.txt", "rectangle.txt", "lines.txt", "thin.txt"]
+    for name in names:
+        (selections.directory / name).write_text("0123456789\n" * 6)
+    selections.run("selections-save", *names)
+    selections.run("selections-open")
+    print("PASS stream, rectangular, line and thin selection modes, anchor direction and plain arrow after restart")
+    if sys.argv[1:] == ["--viewport"]:
+        return
+
+    normal = Profile(root / "normal", env)
+    normal.run("edit-close", clean, edited)
+    assert (normal.directory / edited).read_bytes() == original
+    assert normal.has_draft(), "ordinary exit flushed the untitled backup"
+    normal.run("no-session", "-nosession")
+    normal.run("demo", "--demo")
+    # A clean tab must use the external version even if its path has previously been saved in a session.
+    (normal.directory / clean).write_bytes(external)
+    normal.run("cancel")
+    assert (normal.directory / edited).read_bytes() == original
+    normal.run("discard")
+    assert (normal.directory / edited).read_bytes() == original and not normal.has_draft()
+    normal.run("only-clean")
+    normal.run("empty")
+    print("PASS quick exit and restart, tab order, selections, external clean file, -nosession, demo, cancel and discard")
+
+    crash = Profile(root / "crash", env)
+    crash.run("edit-crash", clean, edited)
+    assert (crash.directory / edited).read_bytes() == original
+    crash.run("restored")
+    assert (crash.directory / edited).read_bytes() == original
+    (crash.directory / edited).write_bytes(external)
+    crash.run("conflict")
+    print("PASS SIGKILL after periodic snapshot, dirty file and untitled recovery, external overwrite confirmation")
+
+    for option, stage in (("Snapshot", "remember-paths"), ("RememberSession", "empty")):
+        profile = Profile(root / option, env)
+        if option == "RememberSession":
+            profile.run("edit-close", clean, edited)
+            assert profile.has_draft(), "previous session exists before turning off session memory"
+        settings = Path(profile.env["XDG_CONFIG_HOME"]) / "notepad-plus-plus" / "linux-preview.ini"
+        settings.parent.mkdir(exist_ok=True)
+        settings.write_text("[Backup]\n" + option + "=false\n", encoding="utf-8")
+        profile.run("ask-on-exit", clean, edited)
+        assert (profile.directory / edited).read_bytes() == original
+        if option == "RememberSession":
+            assert not profile.has_draft() and not (profile.session / "session.xml").exists()
+            settings.write_text("[Backup]\nRememberSession=true\n", encoding="utf-8")
+        profile.run(stage)
+    print("PASS disabled snapshots ask before exit, cancel keeps edits, remember-only restores paths, disabling session memory clears prior drafts")
+
+
+def main(exercise=exercise, probe_source=preview / "tests/sessions.cpp"):
+    work.mkdir(exist_ok=True)
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    with tempfile.TemporaryDirectory(prefix="sessions-", dir=work) as temp:
+        root = Path(temp)
+        env = dict(os.environ, TMPDIR=temp, QT_QPA_PLATFORM="xcb", QT_QPA_PLATFORMTHEME="generic",
+                   XDG_CURRENT_DESKTOP="generic", DBUS_SESSION_BUS_ADDRESS="unix:path=" + temp + "/unused")
+        for var in ("DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "SESSION_MANAGER", "NPP_PREVIEW_SNAPSHOT",
+                    "DBUS_STARTER_ADDRESS", "DBUS_STARTER_BUS_TYPE", "LD_PRELOAD"):
+            env.pop(var, None)
+        subprocess.run([preview / "run.sh", "--build-only"], env=env, check=True)
+        scintilla = preview.parent / "scintilla"
+        probe = root / "libsession-probe.so"
+        subprocess.run(["c++", "-std=c++17", "-fPIC", "-shared", "-Wall", "-Wextra", "-DSCINTILLA_QT=1",
+                        "-I" + str(scintilla / "qt/ScintillaEditBase"), "-I" + str(scintilla / "include"),
+                        "-I" + str(scintilla / "src"), "-I" + str(preview.parent / "PowerEditor/src"),
+                        probe_source, "@" + str(work / "qt-widgets.flags"),
+                        "-o", probe], env=env, check=True)
+        with (root / "xvfb.log").open("w+b") as log, subprocess.Popen(
+            ["Xvfb", "-displayfd", "1", "-screen", "0", "1280x800x24", "-nolisten", "tcp", "-noreset"],
+            stdout=subprocess.PIPE, stderr=log, env=env,
+        ) as display:
+            try:
+                number = display.stdout.readline().strip() if select.select([display.stdout], [], [], 10)[0] else b""
+                if not number.isdigit():
+                    log.seek(0)
+                    raise RuntimeError("private Xvfb did not start: " + log.read().decode(errors="replace"))
+                env["DISPLAY"] = ":" + number.decode()
+                # ld.so splits LD_PRELOAD on spaces. Search for the probe by name even in a checkout with spaces.
+                env["LD_PRELOAD"] = probe.name
+                env["LD_LIBRARY_PATH"] = str(root) + (":" + env["LD_LIBRARY_PATH"] if env.get("LD_LIBRARY_PATH") else "")
+                exercise(root, env)
+            finally:
+                display.terminate()
+                display.wait(timeout=8)
+
+
+if __name__ == "__main__":
+    main()

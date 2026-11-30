@@ -15,7 +15,9 @@ c++ -std=c++17 -fPIC -shared -Wall -Wextra -DSCINTILLA_QT=1 \
 cd -- "$case_dir"
 printf '\xFF\xFE\x2F\x04\x3C\xD8\x0D\xDF\x0D\x00\x0A\x00' > unicode.txt
 touch second.txt
-timeout 30s env LD_PRELOAD="$case_dir/test.so" "$preview/work/npp-linux-preview" second.txt unicode.txt
+# ld.so treats spaces in LD_PRELOAD as separators even when the shell quotes the path.
+probe_env=(env LD_LIBRARY_PATH="$case_dir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" LD_PRELOAD=test.so)
+timeout 30s "${probe_env[@]}" "$preview/work/npp-linux-preview" -nosession second.txt unicode.txt
 if [[ $probe == file-history ]]; then
-    timeout 30s env PREVIEW_TEST_RESTART=1 LD_PRELOAD="$case_dir/test.so" "$preview/work/npp-linux-preview"
+    timeout 30s "${probe_env[@]}" PREVIEW_TEST_RESTART=1 "$preview/work/npp-linux-preview" -nosession
 fi

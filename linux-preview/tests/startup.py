@@ -45,6 +45,13 @@ with tempfile.TemporaryDirectory(dir=work) as directory:
                 (root / name).write_text(name)
             verify(["--", "один файл.txt", "--demo", "./один файл.txt"],
                    [str(root / "один файл.txt"), str(root / "--demo"), str(root / "один файл.txt")])
-            print("PASS blank startup, demo, relative paths, Unicode, option-like filename and duplicate tabs")
+            (root / "проект.xml").write_text(
+                '<NotepadPlus><Session activeView="1"><mainView activeIndex="0">'
+                '<File filename="--demo"/></mainView><subView activeIndex="0">'
+                '<File filename="один файл.txt"/></subView></Session></NotepadPlus>', encoding="utf-8")
+            verify(["-nosession", "-openSession", "проект.xml"], [str(root / "один файл.txt"), str(root / "--demo")])
+            (root / "-openSession").write_text("literal filename")
+            verify(["-nosession", "--", "-openSession"], [str(root / "-openSession")])
+            print("PASS blank startup, demo, relative paths, Unicode, option-like filenames, duplicate tabs and -openSession")
         finally:
             server.terminate()

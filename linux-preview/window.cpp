@@ -2,6 +2,7 @@
 #include <limits>
 #include <memory>
 #include <utility>
+#include <sys/stat.h>
 
 #include <QAction>
 #include <QApplication>
@@ -16,7 +17,11 @@
 #include <QFileInfo>
 #include <QFontDatabase>
 #include <QGridLayout>
+#include <QGroupBox>
+#include <QHBoxLayout>
 #include <QIcon>
+#include <QLabel>
+#include <QLineEdit>
 #include <QListWidget>
 #include <QMainWindow>
 #include <QMenuBar>
@@ -27,9 +32,13 @@
 #include <QScreen>
 #include <QSet>
 #include <QSettings>
+#include <QSpinBox>
+#include <QStackedWidget>
 #include <QStatusBar>
 #include <QTimer>
 #include <QUrl>
+#include <QUuid>
+#include <QVBoxLayout>
 
 #include "bookmarks.h"
 #include "document-tabs.h"
@@ -42,6 +51,8 @@
 #include "navigation.h"
 #include "recent-files.h"
 #include "search-results.h"
+#include "session-store.h"
+#include "session-view.h"
 #include "tab-context.h"
 #include "view-options.h"
 #include "upstream-menu.h"
@@ -66,6 +77,7 @@ struct DocumentStats
 };
 using CollectStats = bool (*)(void *, DocumentStats *);
 using Load = const char *(*)(void *, const char *, DocumentInfo *);
+using Restore = const char *(*)(void *, const char *, size_t, Encoding, unsigned, DocumentInfo *);
 using Save = const char *(*)(void *, void *, DocumentInfo *, bool);
 using Search = const char *(*)(void *, unsigned, unsigned, unsigned, const char *, const char *, intptr_t *);
 
@@ -140,9 +152,21 @@ extern "C" bool commit_bytes(void *destination, const char *bytes, size_t length
 }
 
 namespace {
-enum class Source { Example, Untitled, File };
+using Source = SessionStore::Kind;
 enum class CloseChoice { Ask, Save, Discard };
 constexpr auto saveAllConfirmation = "SaveAllConfirm";
+constexpr auto rememberSession = "Backup/RememberSession";
+constexpr auto periodicBackup = "Backup/Snapshot";
+constexpr auto backupInterval = "Backup/IntervalSeconds";
+
+QString diskStamp(const QString &path)
+{
+	struct stat info{};
+	if (path.isEmpty() || ::stat(QFile::encodeName(path).constData(), &info) != 0)
+		return {};
+	return QStringLiteral("%1:%2:%3:%4:%5:%6:%7").arg(info.st_dev).arg(info.st_ino).arg(info.st_size)
+		.arg(info.st_mtim.tv_sec).arg(info.st_mtim.tv_nsec).arg(info.st_ctim.tv_sec).arg(info.st_ctim.tv_nsec);
+}
 
 class DocumentPage final : public ScintillaEditBase
 {
@@ -156,6 +180,9 @@ public:
 	Encoding _savedEncoding = Encoding::Utf8;
 	int _language = 0;
 	bool _manualLanguage = false;
+	QString _sessionId = QUuid::createUuid().toString(QUuid::WithoutBraces);
+	QString _diskStamp;
+	bool _needsBackup = true;
 
 	QString name() const
 	{
@@ -218,15 +245,18 @@ QString fileKey(const QString &path)
 class PreviewWindow final : public QMainWindow
 {
 public:
-	PreviewWindow(Load load, Save save, Search search, FindMatches matches, CollectStats stats);
-	bool addDocument(Source source, const QString &path = {}, DocumentPage *replaced = nullptr);
+	PreviewWindow(Load load, Restore restore, Save save, Search search, FindMatches matches, CollectStats stats);
+	bool addDocument(Source source, const QString &path = {}, DocumentPage *replaced = nullptr, const SessionStore::Entry *entry = nullptr);
 	void openPaths(const QStringList &paths);
+	bool startSession(bool bypass, bool demo);
+	void loadSessionFile(const QString &path);
 
 protected:
 	void closeEvent(QCloseEvent *event) override;
 
 private:
 	Load _load;
+	Restore _restore;
 	Save _save;
 	Search _search;
 	FindMatches _matches;
@@ -243,6 +273,14 @@ private:
 	QAction *_saveAction;
 	QAction *_saveAllAction;
 	QSettings _preferences{QSettings::IniFormat, QSettings::UserScope, "notepad-plus-plus", "linux-preview"};
+	std::unique_ptr<SessionStore> _session;
+	QTimer _backupTimer;
+	bool _restoring = false;
+	bool _restoreIncomplete = false;
+	bool _snapshotQueued = false;
+	bool _sessionChanged = true;
+	bool _retirePrevious = false;
+	QString _lastSessionError;
 
 	DocumentPage *documentAt(int index) const { return static_cast<DocumentPage *>(_tabs->widget(index)); }
 	DocumentPage *currentDocument() const { return documentAt(_tabs->currentIndex()); }
@@ -283,6 +321,15 @@ private:
 	int _zoom = 0;
 	void closeTab(int index);
 	void removePage(DocumentPage *page);
+	QString sessionDirectory() const { return QFileInfo(_preferences.fileName()).dir().filePath(QStringLiteral("session")); }
+	void confirmRecoveredSession(const QString &diagnostic);
+	void configureBackupTimer();
+	void queueSnapshot();
+	bool snapshot(bool includeChanges, QString &error);
+	void periodicSnapshot();
+	void saveSessionFile();
+	NppSession::File sessionFileInfo(DocumentPage *page) const;
+	void applySessionFile(DocumentPage *page, const NppSession::File &entry);
 };
 
 int PreviewWindow::freeNumber(const DocumentPage *replaced) const
@@ -334,6 +381,7 @@ void PreviewWindow::updateCaption(DocumentPage *page, bool dirty)
 
 void PreviewWindow::updateActiveInfo(DocumentPage *page)
 {
+	_sessionChanged = true;
 	setWindowFilePath(page->_path);
 	auto title = page->_source == Source::File ? QDir::toNativeSeparators(page->_path) : page->name();
 	title.replace("[*]", "[*][*]"); // Escape literal Qt modification markers in file names.
@@ -357,20 +405,266 @@ void PreviewWindow::showFileError(const QString &title, const QString &reason, c
 	dialog.exec();
 }
 
-bool PreviewWindow::addDocument(Source source, const QString &path, DocumentPage *replaced)
+NppSession::File PreviewWindow::sessionFileInfo(DocumentPage *page) const
+{
+	NppSession::File file;
+	file.filename = page->_source == Source::File ? page->_path : page->name();
+	file.lang = _menus.command(page->_language)->text().section('\t', 0, 0);
+	SessionView::capture(*page, file);
+	return file;
+}
+
+void PreviewWindow::applySessionFile(DocumentPage *page, const NppSession::File &file)
+{
+	for (int id : Languages::commands())
+	{
+		if (file.lang == _menus.command(id)->text().section('\t', 0, 0) || file.lang == Languages::label(id)
+			|| (id == IDM_LANG_TEXT && file.lang == QStringLiteral("Normal text")))
+		{
+			page->setLanguage(id);
+			break;
+		}
+	}
+	SessionView::restore(*page, file);
+	if (page == currentDocument())
+		updateActiveInfo(page);
+}
+
+void PreviewWindow::configureBackupTimer()
+{
+	if (_session && _session->writable() && !_restoreIncomplete && _preferences.value(rememberSession, true).toBool()
+		&& _preferences.value(periodicBackup, true).toBool())
+		_backupTimer.start(1000 * std::clamp(_preferences.value(backupInterval, 7).toInt(), 1, 86400));
+	else
+		_backupTimer.stop();
+}
+
+void PreviewWindow::queueSnapshot()
+{
+	_sessionChanged = true;
+	if (_restoring || !_backupTimer.isActive() || _snapshotQueued)
+		return;
+	_snapshotQueued = true;
+	QTimer::singleShot(0, this, [this] {
+		_snapshotQueued = false;
+		if (_backupTimer.isActive())
+			periodicSnapshot();
+	});
+}
+
+bool PreviewWindow::snapshot(bool includeChanges, QString &error)
+{
+	SessionStore::Snapshot state;
+	QList<DocumentPage *> captured;
+	for (int i = 0; i < _tabs->count(); ++i)
+	{
+		auto *page = documentAt(i);
+		if (page->isUnchangedEmptyDraft() || (!includeChanges && page->_source != Source::File))
+			continue;
+		if (i <= _tabs->currentIndex())
+			state.activeIndex = state.files.size();
+		SessionStore::Entry item;
+		static_cast<NppSession::File &>(item) = sessionFileInfo(page);
+		item.id = page->_sessionId;
+		item.kind = page->_source;
+		item.number = page->_number;
+		item.diskStamp = page->_diskStamp;
+		item.language = page->_language;
+		item.manualLanguage = page->_manualLanguage;
+		item.currentEncoding = static_cast<int>(page->_info.encoding);
+		item.savedEncoding = static_cast<int>(page->_savedEncoding);
+		item.eolMode = page->send(SCI_GETEOLMODE);
+		item.endings = QString::fromUtf8(page->_info.endings);
+		item.dirty = includeChanges && page->isDirty();
+		item.textDirty = item.dirty && page->send(SCI_GETMODIFY);
+		if (item.dirty && page->_needsBackup)
+		{
+			const auto length = page->send(SCI_GETLENGTH);
+			const auto *bytes = reinterpret_cast<const char *>(page->send(SCI_GETCHARACTERPOINTER));
+			if (!bytes && length)
+			{
+				error = tr("Не удалось прочитать текст вкладки «%1».").arg(page->name());
+				return false;
+			}
+			item.contents = QByteArray(bytes, length);
+		}
+		if (item.dirty)
+			captured.append(page);
+		state.files.append(std::move(item));
+	}
+	if (!_session->save(state, error, _retirePrevious))
+		return false;
+	_retirePrevious = false;
+	_sessionChanged = false;
+	for (int i = 0; i < _tabs->count(); ++i)
+		documentAt(i)->_needsBackup = true;
+	for (auto *page : captured)
+		page->_needsBackup = false;
+	return true;
+}
+
+void PreviewWindow::periodicSnapshot()
+{
+	if ((!_sessionChanged && !_retirePrevious) || _restoring || _restoreIncomplete || !_backupTimer.isActive()
+		|| !_session || !_session->writable())
+		return;
+	QString error;
+	if (!snapshot(true, error) && error != _lastSessionError)
+		statusBar()->showMessage(tr("Не удалось сохранить снимок сессии. %1").arg(error));
+	_lastSessionError = error;
+}
+
+void PreviewWindow::confirmRecoveredSession(const QString &diagnostic)
+{
+	QMessageBox dialog(QMessageBox::Warning, tr("Восстановление сессии"),
+		tr("Последний снимок сессии недоступен. Вкладки открыты из резервного снимка."), QMessageBox::NoButton, this);
+	dialog.setTextFormat(Qt::PlainText);
+	dialog.setInformativeText(tr("Чтобы продолжить автосохранение, используй восстановленную сессию. "
+		"Редактор предварительно скопирует файлы прежней сессии в отдельный каталог."));
+	dialog.setDetailedText(diagnostic);
+	auto *use = dialog.addButton(tr("Использовать восстановленную сессию"), QMessageBox::AcceptRole);
+	auto *openOnly = dialog.addButton(tr("Только открыть"), QMessageBox::RejectRole);
+	dialog.setDefaultButton(openOnly);
+	dialog.setEscapeButton(openOnly);
+	dialog.exec();
+	if (dialog.clickedButton() != use)
+		return;
+	QString archivePath, error;
+	if (_session->acceptRecovered(archivePath, error))
+		QTimer::singleShot(0, this, [this, archivePath] {
+			statusBar()->showMessage(tr("Сессия восстановлена. Архив прежних файлов: %1").arg(archivePath));
+		});
+	else
+		showFileError(tr("Не удалось возобновить автосохранение"), error, archivePath);
+}
+
+bool PreviewWindow::startSession(bool bypass, bool demo)
+{
+	if (!bypass)
+	{
+		_session = std::make_unique<SessionStore>(sessionDirectory());
+		SessionStore::Snapshot state;
+		QString message;
+		const auto status = _session->open(state, message);
+		_restoring = true;
+		const bool remember = _preferences.value(rememberSession, true).toBool();
+		if (remember && (status == SessionStore::Status::Loaded || status == SessionStore::Status::Recovered))
+		{
+			DocumentPage *active = nullptr;
+			for (int i = 0; i < state.files.size(); ++i)
+			{
+				const auto &entry = state.files.at(i);
+				const auto path = entry.kind == Source::File ? entry.filename : QString();
+				if (!entry.dirty && entry.kind == Source::File && !QFileInfo(path).isFile())
+					continue;
+				if (!addDocument(entry.kind, path, nullptr, &entry))
+				{
+					_restoreIncomplete = true;
+					continue;
+				}
+				auto *page = currentDocument();
+				applySessionFile(page, entry);
+				if (i == state.activeIndex)
+					active = page;
+			}
+			if (active)
+				_tabs->setCurrentWidget(active);
+		}
+		_restoring = false;
+		if (_restoreIncomplete)
+			showFileError(tr("Восстановление сессии"), tr("Часть вкладок не удалось открыть. Предыдущая сессия сохранена для повторной попытки."), {});
+		else if (remember && status == SessionStore::Status::Recovered)
+			confirmRecoveredSession(message);
+		else if (status == SessionStore::Status::Error)
+			showFileError(tr("Восстановление сессии"), message, {});
+		else if (status == SessionStore::Status::Busy)
+			statusBar()->showMessage(message);
+		configureBackupTimer();
+	}
+	return _tabs->count() || addDocument(demo ? Source::Example : Source::Untitled);
+}
+
+void PreviewWindow::saveSessionFile()
+{
+	const auto path = QFileDialog::getSaveFileName(this, tr("Сохранить сессию"), {}, tr("Все файлы (*)"));
+	if (path.isEmpty())
+		return;
+	NppSession::Document session;
+	for (int i = 0; i < _tabs->count(); ++i)
+	{
+		auto *page = documentAt(i);
+		if (page->_source != Source::File || !QFileInfo(page->_path).isFile())
+			continue;
+		if (i <= _tabs->currentIndex())
+			session.mainView.activeIndex = session.mainView.files.size();
+		session.mainView.files.append(sessionFileInfo(page));
+	}
+	const auto error = NppSession::write(path, session);
+	if (!error.isEmpty())
+		showFileError(tr("Не удалось сохранить сессию"), error, path);
+}
+
+void PreviewWindow::loadSessionFile(const QString &path)
+{
+	NppSession::Document session;
+	const auto error = NppSession::read(path, session);
+	if (!error.isEmpty())
+	{
+		showFileError(tr("Не удалось загрузить Сессию"), error, path);
+		return;
+	}
+	DocumentPage *active = nullptr;
+	QStringList missing;
+	const auto &activeView = session.activeView == 1 ? session.subView : session.mainView;
+	for (const auto *view : {&session.mainView, &session.subView})
+	{
+		for (int i = 0; i < view->files.size(); ++i)
+		{
+			const auto &item = view->files.at(i);
+			const auto filename = NppSession::localPath(item.filename, path);
+			if (filename.isEmpty() || (!findFile(filename) && !QFileInfo(filename).isFile()))
+			{
+				missing.append(item.filename);
+				continue;
+			}
+			openPaths({filename});
+			auto *page = findFile(filename);
+			if (!page)
+				continue;
+			applySessionFile(page, item);
+			if (!item.lang.isEmpty())
+				page->_manualLanguage = true;
+			if (view == &activeView && i == view->activeIndex)
+				active = page;
+		}
+	}
+	if (active)
+		_tabs->setCurrentWidget(active);
+	queueSnapshot();
+	if (!missing.isEmpty())
+		showFileError(tr("Файл недоступен"), tr("Не удалось открыть файлы из сессии."), missing.join('\n'));
+}
+
+bool PreviewWindow::addDocument(Source source, const QString &path, DocumentPage *replaced, const SessionStore::Entry *entry)
 {
 	auto page = std::make_unique<DocumentPage>(_tabs);
 	page->_source = source;
 	page->_path = path;
 	if (source == Source::Untitled)
-		page->_number = freeNumber(replaced);
+		page->_number = entry && entry->number > 0 ? entry->number : freeNumber(replaced);
 	styleEditor(*page);
 	NppBookmarks::install(*page, qobject_cast<QMenu *>(_menus.command(IDM_SEARCH_TOGGLE_BOOKMARK)->parent()));
 	NppFolding::install(*page);
 
 	const auto filename = source == Source::File ? QFile::encodeName(path) : QByteArray("");
 	const auto *input = source == Source::Example ? nullptr : filename.constData();
-	if (const char *error = _load(page.get(), input, &page->_info))
+	const bool recovered = entry && entry->dirty && entry->contents.has_value();
+	page->_diskStamp = recovered ? entry->diskStamp : diskStamp(path);
+	const char *error = recovered
+		? _restore(page.get(), entry->contents->constData(), entry->contents->size(), static_cast<Encoding>(entry->currentEncoding),
+			entry->eolMode, &page->_info)
+		: _load(page.get(), input, &page->_info);
+	if (error)
 	{
 		showFileError(tr("Не удалось открыть файл"), QString::fromUtf8(error), path);
 		return false;
@@ -378,18 +672,46 @@ bool PreviewWindow::addDocument(Source source, const QString &path, DocumentPage
 
 	if (!page->setLanguage(source == Source::Example ? IDM_LANG_RUST : page->detectLanguage(path)))
 		page->setLanguage(IDM_LANG_TEXT);
-	page->_savedEncoding = page->_info.encoding;
+	page->_savedEncoding = recovered ? static_cast<Encoding>(entry->savedEncoding) : page->_info.encoding;
+	if (entry)
+	{
+		page->_sessionId = entry->id;
+		if (recovered)
+		{
+			page->send(SCI_SETEOLMODE, entry->eolMode);
+			if (entry->textDirty)
+				page->send(SCI_SETUNDOSAVEPOINT, static_cast<uintptr_t>(-1));
+		}
+		if (entry->manualLanguage && page->setLanguage(entry->language))
+			page->_manualLanguage = true;
+	}
 	page->send(SCI_SETZOOM, _zoom);
 	_viewOptions->attach(*page);
 	auto *editor = page.get();
 	const int index = _tabs->addTab(editor, _savedIcon, editor->name().replace('&', "&&"));
 	page.release(); // The tab widget now owns the editor.
 	_tabs->setTabToolTip(index, path.isEmpty() ? editor->name() : path);
+	connect(editor, &ScintillaEditBase::modified, this, [this, editor](Scintilla::ModificationFlags flags) {
+		if (static_cast<int>(flags) & (SC_MOD_INSERTTEXT | SC_MOD_DELETETEXT))
+		{
+			editor->_needsBackup = true;
+			_sessionChanged = true;
+		}
+		else if (static_cast<int>(flags) & (SC_MOD_CHANGEMARKER | SC_MOD_CHANGEFOLD))
+			_sessionChanged = true;
+	});
 	connect(editor, &ScintillaEditBase::savePointChanged, this, [this, editor] {
 		updateCaption(editor, editor->isDirty());
 		updateSaveActions();
+		if (!editor->isDirty())
+		{
+			_retirePrevious = true;
+			queueSnapshot();
+		}
 	});
-	connect(editor, &ScintillaEditBase::updateUi, this, [this, editor] {
+	connect(editor, &ScintillaEditBase::updateUi, this, [this, editor](Scintilla::Update updated) {
+		if (static_cast<int>(updated))
+			_sessionChanged = true;
 		if (editor == currentDocument())
 		{
 			updatePosition(editor);
@@ -414,6 +736,7 @@ bool PreviewWindow::addDocument(Source source, const QString &path, DocumentPage
 	_tabs->setCurrentWidget(editor);
 	if (replaced)
 		removePage(replaced);
+	updateCaption(editor, editor->isDirty());
 	editor->setFocus();
 	return true;
 }
@@ -460,12 +783,14 @@ void PreviewWindow::reloadFile()
 	const auto caret = page->send(SCI_GETCURRENTPOS);
 	const auto line = page->send(SCI_GETFIRSTVISIBLELINE);
 	const auto path = QFile::encodeName(page->_path);
+	const auto stamp = diskStamp(page->_path);
 	if (const char *error = _load(page, path.constData(), &page->_info))
 	{
 		showFileError(tr("Не удалось открыть файл"), QString::fromUtf8(error), page->_path);
 		return;
 	}
 	page->_savedEncoding = page->_info.encoding;
+	page->_diskStamp = stamp;
 	page->setLanguage(page->_manualLanguage ? page->_language : page->detectLanguage(page->_path), true);
 	_viewOptions->attach(*page);
 	page->send(SCI_SETREADONLY, readOnly);
@@ -474,6 +799,8 @@ void PreviewWindow::reloadFile()
 	page->send(SCI_SETFIRSTVISIBLELINE, line);
 	updateCaption(page, false);
 	updateActiveInfo(page);
+	_retirePrevious = true;
+	periodicSnapshot();
 	statusBar()->showMessage(tr("Файл загружен заново"));
 }
 
@@ -495,16 +822,70 @@ void PreviewWindow::addPreferencesMenu()
 		dialog.setWindowTitle(tr("Настройки"));
 		auto *layout = new QGridLayout(&dialog);
 		auto *categories = new QListWidget(&dialog);
-		categories->addItem(tr("Разное"));
-		categories->setCurrentRow(0);
-		categories->setMaximumWidth(130);
+		categories->addItems({tr("Резервное Копирование"), tr("Разное")});
+		categories->setMaximumWidth(190);
 		layout->addWidget(categories, 0, 0);
-		auto *confirm = new QCheckBox(tr("Запрашивать подтверждение для команды 'Сохранить Все'"), &dialog);
+		auto *pages = new QStackedWidget(&dialog);
+		layout->addWidget(pages, 0, 1);
+		auto *backup = new QGroupBox(tr("Снимок Сессии и Периодическое Резервное Копирование"), pages);
+		auto *options = new QVBoxLayout(backup);
+		auto *remember = new QCheckBox(tr("Запоминать текущую сессию для следующего запуска"), backup);
+		auto *periodic = new QCheckBox(tr("Включить периодическое резервное копирование"), backup);
+		auto *seconds = new QSpinBox(backup);
+		seconds->setRange(1, 86400);
+		seconds->setAlignment(Qt::AlignCenter);
+		seconds->setValue(std::clamp(_preferences.value(backupInterval, 7).toInt(), 1, 86400));
+		remember->setChecked(_preferences.value(rememberSession, true).toBool());
+		periodic->setChecked(_preferences.value(periodicBackup, true).toBool());
+		periodic->setEnabled(remember->isChecked());
+		seconds->setEnabled(remember->isChecked() && periodic->isChecked());
+		options->addWidget(remember);
+		options->addWidget(periodic);
+		auto *intervalRow = new QHBoxLayout;
+		intervalRow->addWidget(new QLabel(tr("Запускать резервное копирование при изменении каждые"), backup));
+		intervalRow->addWidget(seconds);
+		intervalRow->addWidget(new QLabel(tr("секунд"), backup));
+		intervalRow->addStretch();
+		options->addLayout(intervalRow);
+		auto *pathRow = new QHBoxLayout;
+		pathRow->addWidget(new QLabel(tr("Путь копии:"), backup));
+		auto *path = new QLineEdit(sessionDirectory(), backup);
+		path->setReadOnly(true);
+		path->setEnabled(seconds->isEnabled());
+		path->setToolTip(path->text());
+		pathRow->addWidget(path);
+		options->addLayout(pathRow);
+		options->addStretch();
+		connect(remember, &QCheckBox::toggled, &dialog, [this, periodic](bool checked) {
+			_preferences.setValue(rememberSession, checked);
+			periodic->setEnabled(checked);
+			if (!checked)
+				periodic->setChecked(false);
+			configureBackupTimer();
+		});
+		connect(periodic, &QCheckBox::toggled, &dialog, [this, seconds, path](bool checked) {
+			_preferences.setValue(periodicBackup, checked);
+			seconds->setEnabled(checked);
+			path->setEnabled(checked);
+			configureBackupTimer();
+		});
+		connect(seconds, &QSpinBox::valueChanged, &dialog, [this](int value) {
+			_preferences.setValue(backupInterval, value);
+			configureBackupTimer();
+		});
+		pages->addWidget(backup);
+		auto *misc = new QWidget(pages);
+		auto *miscLayout = new QVBoxLayout(misc);
+		auto *confirm = new QCheckBox(tr("Запрашивать подтверждение для команды 'Сохранить Все'"), misc);
 		confirm->setChecked(_preferences.value(saveAllConfirmation, true).toBool());
 		connect(confirm, &QCheckBox::toggled, &dialog, [this](bool checked) {
 			_preferences.setValue(saveAllConfirmation, checked);
 		});
-		layout->addWidget(confirm, 0, 1, Qt::AlignTop | Qt::AlignLeft);
+		miscLayout->addWidget(confirm);
+		miscLayout->addStretch();
+		pages->addWidget(misc);
+		connect(categories, &QListWidget::currentRowChanged, pages, &QStackedWidget::setCurrentIndex);
+		categories->setCurrentRow(1);
 		auto *close = new QPushButton(tr("За&крыть"), &dialog);
 		connect(close, &QPushButton::clicked, &dialog, &QDialog::accept);
 		layout->addWidget(close, 1, 1, Qt::AlignRight);
@@ -574,6 +955,17 @@ bool PreviewWindow::saveAs(DocumentPage *page)
 
 bool PreviewWindow::writeFile(DocumentPage *page, const QString &path, bool copy)
 {
+	if (!copy && page->_source == Source::File && path == page->_path && diskStamp(path) != page->_diskStamp)
+	{
+		QMessageBox dialog(QMessageBox::Warning, tr("Файл изменился на диске"),
+			tr("Файл был изменён или удалён другой программой. Записать содержимое этой вкладки по прежнему пути?"),
+			QMessageBox::Yes | QMessageBox::No, this);
+		dialog.setTextFormat(Qt::PlainText);
+		dialog.setInformativeText(path);
+		dialog.setDefaultButton(QMessageBox::No);
+		if (dialog.exec() != QMessageBox::Yes)
+			return false;
+	}
 	if (auto *existing = findFile(path, copy ? nullptr : page))
 	{
 		showFileError(tr("Не удалось сохранить файл"), tr("Этот файл уже открыт в редакторе."), path);
@@ -605,11 +997,14 @@ bool PreviewWindow::writeFile(DocumentPage *page, const QString &path, bool copy
 	}
 	page->_source = Source::File;
 	page->_path = path;
+	page->_diskStamp = diskStamp(path);
+	_retirePrevious = true;
 	const bool styled = !detectLanguage || page->setLanguage(page->detectLanguage(path));
 	_tabs->setTabToolTip(_tabs->indexOf(page), path);
 	updateCaption(page, false);
 	if (page == currentDocument())
 		updateActiveInfo(page);
+	periodicSnapshot();
 	statusBar()->showMessage(styled ? tr("Файл сохранён") : tr("Файл сохранён. Не удалось переключить подсветку."));
 	return true;
 }
@@ -651,10 +1046,13 @@ bool PreviewWindow::mayClose(DocumentPage *page, CloseChoice *remaining)
 
 void PreviewWindow::removePage(DocumentPage *page)
 {
+	if (!page->isUnchangedEmptyDraft())
+		_retirePrevious = true;
 	_recentFiles->closed(page->_path);
 	_tabs->removeDocument(page);
 	updateSaveActions();
 	page->deleteLater();
+	queueSnapshot();
 }
 
 void PreviewWindow::closeTab(int index)
@@ -666,6 +1064,7 @@ void PreviewWindow::closeTab(int index)
 		addDocument(Source::Untitled, {}, page);
 	else
 		removePage(page);
+	periodicSnapshot();
 }
 
 void PreviewWindow::closeGroup(int command)
@@ -714,10 +1113,25 @@ void PreviewWindow::closeGroup(int command)
 		for (auto *page : ready)
 			removePage(page);
 	}
+	periodicSnapshot();
 }
 
 void PreviewWindow::closeEvent(QCloseEvent *event)
 {
+	const bool ownsSession = _session && _session->writable() && !_restoreIncomplete;
+	const bool remember = ownsSession && _preferences.value(rememberSession, true).toBool();
+	QString error;
+	if (remember && _preferences.value(periodicBackup, true).toBool())
+	{
+		if (snapshot(true, error))
+		{
+			_backupTimer.stop();
+			event->accept();
+			return;
+		}
+		showFileError(tr("Не удалось сохранить снимок сессии"), error,
+			tr("Для изменённых вкладок можно выбрать сохранение файла или вернуться в редактор."));
+	}
 	// Keep every page alive until all decisions are made.
 	CloseChoice remaining = CloseChoice::Ask;
 	int dirty = 0;
@@ -732,8 +1146,20 @@ void PreviewWindow::closeEvent(QCloseEvent *event)
 			return;
 		}
 	}
-	for (int i = _tabs->count() - 1; i >= 0; --i)
-		_recentFiles->closed(documentAt(i)->_path);
+	if (remember)
+	{
+		_retirePrevious = true;
+		if (!snapshot(false, error))
+			showFileError(tr("Не удалось сохранить список вкладок"), error, {});
+	}
+	else
+	{
+		if (ownsSession && !_session->clear(error))
+			showFileError(tr("Не удалось очистить сохранённую сессию"), error, {});
+		for (int i = _tabs->count() - 1; i >= 0; --i)
+			_recentFiles->closed(documentAt(i)->_path);
+	}
+	_backupTimer.stop();
 	event->accept();
 }
 
@@ -1054,11 +1480,17 @@ void PreviewWindow::addLanguageActions()
 	}
 }
 
-PreviewWindow::PreviewWindow(Load load, Save save, Search search, FindMatches matches, CollectStats stats) :
-	_load(load), _save(save), _search(search), _matches(matches), _stats(stats), _menus(menuBar())
+PreviewWindow::PreviewWindow(Load load, Restore restore, Save save, Search search, FindMatches matches, CollectStats stats) :
+	_load(load), _restore(restore), _save(save), _search(search), _matches(matches), _stats(stats), _menus(menuBar())
 {
 	onCommand(IDM_FILE_NEW, [this] { addDocument(Source::Untitled); });
 	onCommand(IDM_FILE_OPEN, &PreviewWindow::openFiles);
+	onCommand(IDM_FILE_SAVESESSION, &PreviewWindow::saveSessionFile);
+	onCommand(IDM_FILE_LOADSESSION, [this] {
+		const auto path = QFileDialog::getOpenFileName(this, tr("Загрузить сессию"), {}, tr("Все файлы (*)"));
+		if (!path.isEmpty())
+			loadSessionFile(path);
+	});
 	_saveAction = onCommand(IDM_FILE_SAVE, [this] { saveDocument(currentDocument()); });
 	onCommand(IDM_FILE_SAVEAS, [this] { saveAs(currentDocument()); });
 	onCommand(IDM_FILE_SAVECOPYAS, [this] {
@@ -1134,12 +1566,15 @@ PreviewWindow::PreviewWindow(Load load, Save save, Search search, FindMatches ma
 			menu->popup(at);
 	});
 	setStatusBar(_editorStatus);
+	connect(&_backupTimer, &QTimer::timeout, this, &PreviewWindow::periodicSnapshot);
+	connect(_tabs->tabBar(), &QTabBar::tabMoved, this, [this] { queueSnapshot(); });
 	connect(_tabs, &QTabWidget::currentChanged, this, [this](int index) {
 		if (auto *editor = documentAt(index))
 		{
 			statusBar()->clearMessage();
 			updateActiveInfo(editor);
 			editor->setFocus();
+			queueSnapshot();
 		}
 	});
 	connect(_tabs, &QTabWidget::tabCloseRequested, this, &PreviewWindow::closeTab);
@@ -1152,19 +1587,36 @@ PreviewWindow::PreviewWindow(Load load, Save save, Search search, FindMatches ma
 }
 }
 
-extern "C" int open_window(int argc, char **argv, Load load, Save save, Search search, FindMatches matches, CollectStats stats)
+extern "C" int open_window(int argc, char **argv, Load load, Restore restore, Save save, Search search, FindMatches matches, CollectStats stats)
 {
 	QApplication app(argc, argv);
 	app.setWindowIcon(QIcon(":/app/npp.ico"));
-	PreviewWindow window(load, save, search, matches, stats);
-	auto paths = app.arguments().mid(1);
-	const bool demo = !paths.isEmpty() && paths.first() == "--demo";
-	if (demo || (!paths.isEmpty() && paths.first() == "--"))
-		paths.removeFirst();
-	if (!window.addDocument(demo ? Source::Example : Source::Untitled))
-		return 1;
+	PreviewWindow window(load, restore, save, search, matches, stats);
+	QStringList paths;
+	bool parseOptions = true, demo = false, noSession = false, openSession = false;
+	for (const auto &arg : app.arguments().mid(1))
+	{
+		if (parseOptions && arg == "--")
+			parseOptions = false;
+		else if (parseOptions && arg == "--demo")
+			demo = true;
+		else if (parseOptions && arg == "-nosession")
+			noSession = true;
+		else if (parseOptions && arg == "-openSession")
+			openSession = true;
+		else
+			paths.append(arg);
+	}
 	window.show();
-	window.openPaths(paths);
+	if (!window.startSession(noSession || demo, demo))
+		return 1;
+	if (openSession)
+	{
+		for (const auto &path : paths)
+			window.loadSessionFile(path);
+	}
+	else
+		window.openPaths(paths);
 	const auto snapshot = qEnvironmentVariable("NPP_PREVIEW_SNAPSHOT");
 	if (!snapshot.isEmpty())
 		QTimer::singleShot(350, &window, [&window, snapshot] { window.grab().save(snapshot); });
