@@ -286,7 +286,7 @@ void verify()
 		if (auto *main = qobject_cast<QMainWindow *>(widget))
 			window = main;
 	require(window, "main window exists");
-	auto *tabs = qobject_cast<QTabWidget *>(window->centralWidget());
+	auto *tabs = window->findChild<QTabWidget *>("mainDocumentTabs");
 	require(tabs, "document tabs exist");
 	const auto stage = qgetenv("NPP_SESSION_TEST_STAGE");
 	if (stage.startsWith("viewport-"))

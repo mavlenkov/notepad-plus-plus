@@ -47,11 +47,12 @@ def tab_colours():
         styles = {row.attrib["name"]: row.attrib for row in ET.parse(path).findall(".//GlobalStyles/WidgetStyle")}
         prefix = "Tab color dark mode" if dark else "Tab color"
         fills = ", ".join("0x" + styles[f"{prefix} {i}"]["bgColor"] for i in range(1, 6))
-        stripe = styles["Active tab focused indicator"]["fgColor"]
+        focused = styles["Active tab focused indicator"]["fgColor"]
+        unfocused = styles["Active tab unfocused indicator"]["fgColor"]
         inactive = styles["Inactive tabs"]
         background = dark_defaults["background"] if dark else inactive["bgColor"]
         text = dark_defaults["darkerTextColor"] if dark else inactive["fgColor"]
-        rows.append(f"{{{{{fills}}}, 0x{stripe}, 0x{background}, 0x{text}}},")
+        rows.append(f"{{{{{fills}}}, 0x{focused}, 0x{unfocused}, 0x{background}, 0x{text}}},")
     return "\n".join(rows) + "\n"
 
 

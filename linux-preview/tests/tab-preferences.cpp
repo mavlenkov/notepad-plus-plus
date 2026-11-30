@@ -44,7 +44,7 @@ void verify()
 				if (action->data().toInt() == IDM_SETTING_PREFERENCE)
 					preferences = action;
 	assert(preferences && preferences->isEnabled());
-	auto *tabs = window->findChild<QTabWidget *>();
+	auto *tabs = window->findChild<QTabWidget *>("mainDocumentTabs");
 	assert(tabs && tabs->count() == 2 && tabs->currentIndex() == 1);
 	auto *bar = tabs->tabBar();
 	auto *active = tabs->currentWidget();

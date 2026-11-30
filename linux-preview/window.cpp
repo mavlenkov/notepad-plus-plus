@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <array>
 #include <limits>
 #include <memory>
 #include <utility>
@@ -42,6 +43,7 @@
 
 #include "bookmarks.h"
 #include "document-tabs.h"
+#include "editor-splitter.h"
 #include "edit-commands.h"
 #include "editor-status.h"
 #include "editor-toolbar.h"
@@ -93,7 +95,6 @@ void styleEditor(ScintillaEditBase &editor)
 	const auto palette = editor.palette();
 	const auto base = palette.color(QPalette::Base);
 	const auto text = palette.color(QPalette::Text);
-	const bool dark = base.lightness() < 128;
 	const auto font = QFontDatabase::systemFont(QFontDatabase::FixedFont).family().toUtf8();
 	editor.sends(SCI_STYLESETFONT, STYLE_DEFAULT, font.constData());
 	editor.send(SCI_STYLESETSIZE, STYLE_DEFAULT, 13);
@@ -111,7 +112,6 @@ void styleEditor(ScintillaEditBase &editor)
 	editor.send(SCI_STYLESETBACK, STYLE_LINENUMBER, sciColor(palette.color(QPalette::AlternateBase)));
 	editor.send(SCI_SETTABWIDTH, 4);
 	editor.send(SCI_SETUSETABS, 0);
-
 }
 }
 
@@ -170,51 +170,56 @@ QString diskStamp(const QString &path)
 		.arg(info.st_mtim.tv_sec).arg(info.st_mtim.tv_nsec).arg(info.st_ctim.tv_sec).arg(info.st_ctim.tv_nsec);
 }
 
+struct DocumentState
+{
+	Source source = Source::Untitled;
+	int number = 0;
+	QString path;
+	DocumentInfo info{};
+	Encoding savedEncoding = Encoding::Utf8;
+	int language = 0;
+	bool manualLanguage = false;
+	QString sessionId = QUuid::createUuid().toString(QUuid::WithoutBraces);
+	QString diskStamp;
+	bool needsBackup = true;
+};
+
 class DocumentPage final : public ScintillaEditBase
 {
 public:
-	using ScintillaEditBase::ScintillaEditBase;
-
-	Source _source = Source::Untitled;
-	int _number = 0;
-	QString _path;
-	DocumentInfo _info{};
-	Encoding _savedEncoding = Encoding::Utf8;
-	int _language = 0;
-	bool _manualLanguage = false;
-	QString _sessionId = QUuid::createUuid().toString(QUuid::WithoutBraces);
-	QString _diskStamp;
-	bool _needsBackup = true;
+	explicit DocumentPage(QWidget *parent, std::shared_ptr<DocumentState> state = std::make_shared<DocumentState>()) :
+		ScintillaEditBase(parent), doc(std::move(state)) {}
+	const std::shared_ptr<DocumentState> doc;
 
 	QString name() const
 	{
-		switch (_source)
+		switch (doc->source)
 		{
 			case Source::File:
-				return QFileInfo(_path).fileName();
+				return QFileInfo(doc->path).fileName();
 			case Source::Example:
 				return tr("пример.rs");
 			case Source::Untitled:
-				return tr("новый %1").arg(_number);
+				return tr("новый %1").arg(doc->number);
 		}
 		return {};
 	}
 
 	QString suggestedPath() const
 	{
-		if (_source == Source::File)
-			return _path;
-		if (_source == Source::Example)
+		if (doc->source == Source::File)
+			return doc->path;
+		if (doc->source == Source::Example)
 			return tr("пример-копия.rs");
 		return name() + ".txt";
 	}
 
 	bool isUnchangedEmptyDraft() const
 	{
-		return _source == Source::Untitled && !isDirty() && send(SCI_GETLENGTH) == 0;
+		return doc->source == Source::Untitled && !isDirty() && send(SCI_GETLENGTH) == 0;
 	}
 
-	bool isDirty() const { return send(SCI_GETMODIFY) || _info.encoding != _savedEncoding; }
+	bool isDirty() const { return send(SCI_GETMODIFY) || doc->info.encoding != doc->savedEncoding; }
 
 	QIcon statusIcon(bool dirty) const
 	{
@@ -235,18 +240,17 @@ public:
 		return Languages::detect(path, QByteArray::fromRawData(ptr, size));
 	}
 
-	bool setLanguage(int id, bool force = false)
+	bool setLanguage(int id, bool force = false, bool sharedLexer = false)
 	{
-		if (id == _language && !force)
+		if (id == doc->language && !force)
 			return true;
-		if (!Languages::apply(*this, id))
+		if (!Languages::apply(*this, id, sharedLexer))
 			return false;
 		ViewOptions::languageChanged(*this, id);
 		NppFolding::languageChanged(*this, id);
-		_language = id;
+		doc->language = id;
 		return true;
 	}
-
 };
 
 QString fileKey(const QString &path)
@@ -281,6 +285,8 @@ private:
 	UpstreamMenu _menus;
 	RecentFiles *_recentFiles;
 	DocumentTabs *_tabs;
+	std::array<DocumentTabs *, 2> _views{};
+	EditorSplitter *_splitter;
 	std::unique_ptr<TabPreferences> _tabPreferences;
 	int _preferencePage = 2;
 	NppNavigation *_navigation = nullptr;
@@ -299,6 +305,25 @@ private:
 
 	DocumentPage *documentAt(int index) const { return static_cast<DocumentPage *>(_tabs->widget(index)); }
 	DocumentPage *currentDocument() const { return documentAt(_tabs->currentIndex()); }
+	static DocumentPage *singleEmptyDraft(DocumentTabs *view)
+	{
+		auto *page = static_cast<DocumentPage *>(view->currentWidget());
+		return view->count() == 1 && page && page->isUnchangedEmptyDraft() ? page : nullptr;
+	}
+	DocumentTabs *otherView(DocumentTabs *view) const { return _views[view == _views[0] ? 1 : 0]; }
+	DocumentTabs *tabsFor(const DocumentPage *page) const;
+	DocumentPage *peerIn(const DocumentPage *page, DocumentTabs *view) const;
+	QList<DocumentPage *> allPages(DocumentTabs *first = nullptr) const;
+	QList<DocumentPage *> uniqueDocuments(DocumentTabs *first = nullptr) const;
+	void selectView(DocumentTabs *view);
+	void activatePage(DocumentPage *page);
+	void normalizeViews();
+	void transferPage(DocumentPage *page, bool clone);
+	DocumentPage *clonePage(DocumentPage *page, DocumentTabs *target);
+	void preparePage(DocumentPage &page);
+	DocumentPage *attachPage(std::unique_ptr<DocumentPage> page, DocumentTabs *view);
+	bool setDocumentLanguage(DocumentPage *page, int id, bool force = false);
+	void setDocumentWrap(DocumentPage *page, bool enabled);
 	int freeNumber(const DocumentPage *replaced) const;
 	DocumentPage *findFile(const QString &path, const DocumentPage *except = nullptr) const;
 	void updatePosition(const DocumentPage *page);
@@ -334,7 +359,9 @@ private:
 	void updateUndoActions(const DocumentPage *page);
 	void addViewMenu();
 	void showSummary();
-	int _zoom = 0;
+	std::array<int, 2> _zoom{};
+	bool _syncZoom = false;
+	void setViewZoom(DocumentTabs *view, int zoom);
 	void closeTab(int index);
 	void removePage(DocumentPage *page);
 	QString sessionDirectory() const { return QFileInfo(_preferences.fileName()).dir().filePath(QStringLiteral("session")); }
@@ -348,14 +375,146 @@ private:
 	void applySessionFile(DocumentPage *page, const NppSession::File &entry);
 };
 
+DocumentTabs *PreviewWindow::tabsFor(const DocumentPage *page) const
+{
+	for (auto *view : _views)
+		if (page && view->indexOf(page) >= 0)
+			return view;
+	return nullptr;
+}
+
+DocumentPage *PreviewWindow::peerIn(const DocumentPage *page, DocumentTabs *view) const
+{
+	for (int i = 0; i < view->count(); ++i)
+	{
+		auto *peer = static_cast<DocumentPage *>(view->widget(i));
+		if (peer && peer->doc == page->doc)
+			return peer;
+	}
+	return nullptr;
+}
+
+QList<DocumentPage *> PreviewWindow::allPages(DocumentTabs *first) const
+{
+	QList<DocumentPage *> pages;
+	if (!first)
+		first = _tabs;
+	for (auto *view : {first, otherView(first)})
+		for (int i = 0; i < view->count(); ++i)
+			if (auto *page = static_cast<DocumentPage *>(view->widget(i)))
+				pages.append(page);
+	return pages;
+}
+
+QList<DocumentPage *> PreviewWindow::uniqueDocuments(DocumentTabs *first) const
+{
+	QList<DocumentPage *> documents;
+	QSet<DocumentState *> seen;
+	for (auto *page : allPages(first))
+		if (!seen.contains(page->doc.get()))
+		{
+			documents.append(page);
+			seen.insert(page->doc.get());
+		}
+	return documents;
+}
+
+void PreviewWindow::selectView(DocumentTabs *view)
+{
+	if (_tabs == view)
+		return;
+	// While Qt moves a tab, its page is briefly outside the stack and focus may
+	// jump to the other pane. Keep commands bound to the user's original pane.
+	for (auto *group : _views)
+		if (group->count() && !group->widget(group->count() - 1))
+			return;
+	_tabs = view;
+	for (auto *group : _views)
+		group->setCommandsActive(group == view);
+	if (auto *page = currentDocument())
+		updateActiveInfo(page);
+	queueSnapshot();
+}
+
+void PreviewWindow::activatePage(DocumentPage *page)
+{
+	if (auto *view = tabsFor(page))
+	{
+		selectView(view);
+		view->setCurrentWidget(page);
+		page->setFocus();
+	}
+}
+
+void PreviewWindow::normalizeViews()
+{
+	if (!_tabs->count())
+	{
+		if (otherView(_tabs)->count())
+			selectView(otherView(_tabs));
+		else
+		{
+			selectView(_views[0]);
+			addDocument(Source::Untitled);
+		}
+	}
+	const bool split = _views[0]->count() && _views[1]->count();
+	_splitter->showViews(_views[0]->count() > 0, _views[1]->count() > 0);
+	_menus.command(IDM_VIEW_ZOOM_SYNC)->setEnabled(split);
+	for (auto [command, axis] : {std::pair{IDM_VIEW_SYNSCROLLV, Qt::Vertical}, std::pair{IDM_VIEW_SYNSCROLLH, Qt::Horizontal}})
+	{
+		auto *action = _menus.command(command);
+		action->setEnabled(split);
+		action->setChecked(_splitter->scrollSync(axis));
+	}
+}
+
+void PreviewWindow::transferPage(DocumentPage *page, bool clone)
+{
+	auto *source = tabsFor(page);
+	if (!source)
+		return;
+	auto *target = otherView(source);
+	if (!clone && source->count() == 1 && !target->count())
+		return;
+	auto *destination = clonePage(page, target);
+	if (!clone)
+		removePage(page);
+	normalizeViews();
+	activatePage(destination);
+	queueSnapshot();
+}
+
+bool PreviewWindow::setDocumentLanguage(DocumentPage *page, int id, bool force)
+{
+	if (page->doc->language == id && !force)
+		return true;
+	if (!page->setLanguage(id, true))
+		return false;
+	if (auto *peer = peerIn(page, otherView(tabsFor(page))))
+		peer->setLanguage(id, true, true);
+	return true;
+}
+
+void PreviewWindow::setDocumentWrap(DocumentPage *page, bool enabled)
+{
+	const int mode = enabled ? SC_WRAP_WORD : SC_WRAP_NONE;
+	for (auto *view : _views)
+		if (auto *peer = peerIn(page, view); peer && peer->send(SCI_GETWRAPMODE) != mode)
+		{
+			const auto firstLine = peer->send(SCI_DOCLINEFROMVISIBLE, peer->send(SCI_GETFIRSTVISIBLELINE));
+			peer->send(SCI_SETWRAPMODE, mode);
+			peer->send(SCI_SETFIRSTVISIBLELINE, peer->send(SCI_VISIBLEFROMDOCLINE, firstLine));
+		}
+}
+
 int PreviewWindow::freeNumber(const DocumentPage *replaced) const
 {
 	QSet<int> used;
-	for (int i = 0; i < _tabs->count(); ++i)
+	for (const auto *page : allPages())
 	{
-		const auto *page = documentAt(i);
-		if (page != replaced && page->_source == Source::Untitled)
-			used.insert(page->_number);
+		if (page != replaced && page->doc->source == Source::Untitled)
+			used.insert(page->doc->number);
 	}
 	int number = 1;
 	while (used.contains(number))
@@ -366,10 +525,9 @@ int PreviewWindow::freeNumber(const DocumentPage *replaced) const
 DocumentPage *PreviewWindow::findFile(const QString &path, const DocumentPage *except) const
 {
 	const auto key = fileKey(path);
-	for (int i = 0; i < _tabs->count(); ++i)
+	for (auto *page : allPages())
 	{
-		auto *page = documentAt(i);
-		if (page != except && page->_source == Source::File && fileKey(page->_path) == key)
+		if ((!except || page->doc != except->doc) && page->doc->source == Source::File && fileKey(page->doc->path) == key)
 			return page;
 	}
 	return nullptr;
@@ -388,24 +546,29 @@ void PreviewWindow::updateCaption(DocumentPage *page, bool dirty)
 	label.replace('&', "&&"); // QTabBar treats a single ampersand as a mnemonic.
 	if (dirty)
 		label += '*';
-	const int index = _tabs->indexOf(page);
-	_tabs->setTabText(index, label);
-	_tabs->setTabIcon(index, page->statusIcon(dirty));
-	if (page == currentDocument())
+	for (auto *view : _views)
+		if (auto *peer = peerIn(page, view))
+		{
+			const int index = view->indexOf(peer);
+			view->setTabText(index, label);
+			view->setTabIcon(index, peer->statusIcon(dirty));
+			view->setTabToolTip(index, page->doc->path.isEmpty() ? page->name() : page->doc->path);
+		}
+	if (currentDocument() && page->doc == currentDocument()->doc)
 		setWindowModified(dirty);
 }
 
 void PreviewWindow::updateActiveInfo(DocumentPage *page)
 {
 	_sessionChanged = true;
-	setWindowFilePath(page->_path);
-	auto title = page->_source == Source::File ? QDir::toNativeSeparators(page->_path) : page->name();
+	setWindowFilePath(page->doc->path);
+	auto title = page->doc->source == Source::File ? QDir::toNativeSeparators(page->doc->path) : page->name();
 	title.replace("[*]", "[*][*]"); // Escape literal Qt modification markers in file names.
 	setWindowTitle("[*]" + title + " — Notepad++ для Linux");
 	setWindowModified(page->isDirty());
 	for (int id : Languages::commands())
-		_menus.command(id)->setChecked(id == page->_language);
-	_editorStatus->setDocument(*page, Languages::description(page->_language), static_cast<unsigned>(page->_info.encoding), page->_info.endings);
+		_menus.command(id)->setChecked(id == page->doc->language);
+	_editorStatus->setDocument(*page, Languages::description(page->doc->language), static_cast<unsigned>(page->doc->info.encoding), page->doc->info.endings);
 	_menus.command(IDM_VIEW_WRAP)->setChecked(page->send(SCI_GETWRAPMODE) != SC_WRAP_NONE);
 	_navigation->refresh();
 	updateSaveActions();
@@ -424,10 +587,11 @@ void PreviewWindow::showFileError(const QString &title, const QString &reason, c
 NppSession::File PreviewWindow::sessionFileInfo(DocumentPage *page) const
 {
 	NppSession::File file;
-	file.filename = page->_source == Source::File ? page->_path : page->name();
-	file.lang = _menus.command(page->_language)->text().section('\t', 0, 0);
-	file.tabPinned = _tabs->isPinned(page);
-	file.tabColourId = TabColours::colourId(*_tabs->tabBar(), _tabs->indexOf(page));
+	file.filename = page->doc->source == Source::File ? page->doc->path : page->name();
+	file.lang = _menus.command(page->doc->language)->text().section('\t', 0, 0);
+	auto *view = tabsFor(page);
+	file.tabPinned = view->isPinned(page);
+	file.tabColourId = TabColours::colourId(*view->tabBar(), view->indexOf(page));
 	SessionView::capture(*page, file);
 	return file;
 }
@@ -439,11 +603,12 @@ void PreviewWindow::applySessionFile(DocumentPage *page, const NppSession::File 
 		if (file.lang == _menus.command(id)->text().section('\t', 0, 0) || file.lang == Languages::label(id)
 			|| (id == IDM_LANG_TEXT && file.lang == QStringLiteral("Normal text")))
 		{
-			page->setLanguage(id);
+			setDocumentLanguage(page, id);
 			break;
 		}
 	}
 	SessionView::restore(*page, file);
+	setDocumentWrap(page, file.wordWrap);
 	updateCaption(page, page->isDirty());
 	setTabColour(page, file.tabColourId);
 	if (page == currentDocument())
@@ -475,51 +640,55 @@ void PreviewWindow::queueSnapshot()
 bool PreviewWindow::snapshot(bool includeChanges, QString &error)
 {
 	SessionStore::Snapshot state;
-	QList<DocumentPage *> captured;
-	for (int i = 0; i < _tabs->count(); ++i)
+	state.activeView = _tabs == _views[1] ? 1 : 0;
+	QSet<DocumentState *> captured;
+	for (int group = 0; group < 2; ++group)
 	{
-		auto *page = documentAt(i);
-		if (page->isUnchangedEmptyDraft() || (!includeChanges && page->_source != Source::File))
-			continue;
-		if (i <= _tabs->currentIndex())
-			state.activeIndex = state.files.size();
-		SessionStore::Entry item;
-		static_cast<NppSession::File &>(item) = sessionFileInfo(page);
-		item.id = page->_sessionId;
-		item.kind = page->_source;
-		item.number = page->_number;
-		item.diskStamp = page->_diskStamp;
-		item.language = page->_language;
-		item.manualLanguage = page->_manualLanguage;
-		item.currentEncoding = static_cast<int>(page->_info.encoding);
-		item.savedEncoding = static_cast<int>(page->_savedEncoding);
-		item.eolMode = page->send(SCI_GETEOLMODE);
-		item.endings = QString::fromUtf8(page->_info.endings);
-		item.dirty = includeChanges && page->isDirty();
-		item.textDirty = item.dirty && page->send(SCI_GETMODIFY);
-		if (item.dirty && page->_needsBackup)
+		auto *tabs = _views[group];
+		auto &view = state.views[group];
+		for (int i = 0; i < tabs->count(); ++i)
 		{
-			const auto length = page->send(SCI_GETLENGTH);
-			const auto *bytes = reinterpret_cast<const char *>(page->send(SCI_GETCHARACTERPOINTER));
-			if (!bytes && length)
+			auto *page = static_cast<DocumentPage *>(tabs->widget(i));
+			if (page->isUnchangedEmptyDraft() || (!includeChanges && page->doc->source != Source::File))
+				continue;
+			if (i <= tabs->currentIndex())
+				view.activeIndex = view.files.size();
+			SessionStore::Entry item;
+			static_cast<NppSession::File &>(item) = sessionFileInfo(page);
+			item.id = page->doc->sessionId;
+			item.kind = page->doc->source;
+			item.number = page->doc->number;
+			item.diskStamp = page->doc->diskStamp;
+			item.language = page->doc->language;
+			item.manualLanguage = page->doc->manualLanguage;
+			item.currentEncoding = static_cast<int>(page->doc->info.encoding);
+			item.savedEncoding = static_cast<int>(page->doc->savedEncoding);
+			item.eolMode = page->send(SCI_GETEOLMODE);
+			item.endings = QString::fromUtf8(page->doc->info.endings);
+			item.dirty = includeChanges && page->isDirty();
+			item.textDirty = item.dirty && page->send(SCI_GETMODIFY);
+			if (item.dirty && page->doc->needsBackup && !captured.contains(page->doc.get()))
 			{
-				error = tr("Не удалось прочитать текст вкладки «%1».").arg(page->name());
-				return false;
+				const auto length = page->send(SCI_GETLENGTH);
+				const auto *bytes = reinterpret_cast<const char *>(page->send(SCI_GETCHARACTERPOINTER));
+				if (!bytes && length)
+				{
+					error = tr("Не удалось прочитать текст вкладки «%1».").arg(page->name());
+					return false;
+				}
+				item.contents = QByteArray(bytes, length);
 			}
-			item.contents = QByteArray(bytes, length);
+			if (item.dirty)
+				captured.insert(page->doc.get());
+			view.files.append(std::move(item));
 		}
-		if (item.dirty)
-			captured.append(page);
-		state.files.append(std::move(item));
 	}
 	if (!_session->save(state, error, _retirePrevious))
 		return false;
 	_retirePrevious = false;
 	_sessionChanged = false;
-	for (int i = 0; i < _tabs->count(); ++i)
-		documentAt(i)->_needsBackup = true;
-	for (auto *page : captured)
-		page->_needsBackup = false;
+	for (auto *page : uniqueDocuments())
+		page->doc->needsBackup = !captured.contains(page->doc.get());
 	return true;
 }
 
@@ -570,26 +739,48 @@ bool PreviewWindow::startSession(bool bypass, bool demo)
 		const bool remember = _preferences.value(rememberSession, true).toBool();
 		if (remember && (status == SessionStore::Status::Loaded || status == SessionStore::Status::Recovered))
 		{
-			DocumentPage *active = nullptr;
-			for (int i = 0; i < state.files.size(); ++i)
+			QHash<QString, DocumentPage *> opened;
+			std::array<DocumentPage *, 2> selected{};
+			for (int group = 0; group < 2; ++group)
 			{
-				const auto &entry = state.files.at(i);
-				const auto path = entry.kind == Source::File ? entry.filename : QString();
-				if (!entry.dirty && entry.kind == Source::File && !QFileInfo(path).isFile())
-					continue;
-				if (!addDocument(entry.kind, path, nullptr, &entry))
+				auto *tabs = _views[group];
+				const auto &view = state.views[group];
+				for (int i = 0; i < view.files.size(); ++i)
 				{
-					_restoreIncomplete = true;
-					continue;
+					const auto &entry = view.files.at(i);
+					auto *page = opened.value(entry.id);
+					if (page)
+						page = clonePage(page, tabs);
+					else
+					{
+						const auto path = entry.kind == Source::File ? entry.filename : QString();
+						if (!entry.dirty && entry.kind == Source::File && !QFileInfo(path).isFile())
+							continue;
+						selectView(tabs);
+						if (addDocument(entry.kind, path, nullptr, &entry))
+						{
+							page = currentDocument();
+							opened.insert(entry.id, page);
+						}
+					}
+					if (!page)
+					{
+						_restoreIncomplete = true;
+						continue;
+					}
+					applySessionFile(page, entry);
+					tabs->setPinned(page, entry.tabPinned);
+					if (i == view.activeIndex)
+						selected[group] = page;
 				}
-				auto *page = currentDocument();
-				applySessionFile(page, entry);
-				_tabs->setPinned(page, entry.tabPinned);
-				if (i == state.activeIndex)
-					active = page;
 			}
-			if (active)
-				_tabs->setCurrentWidget(active);
+			for (int group = 0; group < 2; ++group)
+				if (selected[group])
+					_views[group]->setCurrentWidget(selected[group]);
+			normalizeViews();
+			auto *focus = _views[state.activeView]->count() ? _views[state.activeView] : _views[1 - state.activeView];
+			if (focus->count())
+				activatePage(static_cast<DocumentPage *>(focus->currentWidget()));
 		}
 		_restoring = false;
 		if (_restoreIncomplete)
@@ -611,14 +802,20 @@ void PreviewWindow::saveSessionFile()
 	if (path.isEmpty())
 		return;
 	NppSession::Document session;
-	for (int i = 0; i < _tabs->count(); ++i)
+	session.activeView = _tabs == _views[1] ? 1 : 0;
+	for (int group = 0; group < 2; ++group)
 	{
-		auto *page = documentAt(i);
-		if (page->_source != Source::File || !QFileInfo(page->_path).isFile())
-			continue;
-		if (i <= _tabs->currentIndex())
-			session.mainView.activeIndex = session.mainView.files.size();
-		session.mainView.files.append(sessionFileInfo(page));
+		auto *tabs = _views[group];
+		auto &view = group ? session.subView : session.mainView;
+		for (int i = 0; i < tabs->count(); ++i)
+		{
+			auto *page = static_cast<DocumentPage *>(tabs->widget(i));
+			if (page->doc->source != Source::File || !QFileInfo(page->doc->path).isFile())
+				continue;
+			if (i <= tabs->currentIndex())
+				view.activeIndex = view.files.size();
+			view.files.append(sessionFileInfo(page));
+		}
 	}
 	const auto error = NppSession::write(path, session);
 	if (!error.isEmpty())
@@ -634,72 +831,130 @@ void PreviewWindow::loadSessionFile(const QString &path)
 		showFileError(tr("Не удалось загрузить Сессию"), error, path);
 		return;
 	}
-	DocumentPage *active = nullptr;
-	QHash<DocumentPage *, bool> importedPins;
+	auto *previous = currentDocument();
+	const bool wasRestoring = _restoring;
+	_restoring = true;
+	std::array<DocumentPage *, 2> selected{};
+	QHash<DocumentState *, bool> importedPins;
 	QStringList missing;
-	const auto &activeView = session.activeView == 1 ? session.subView : session.mainView;
-	for (const auto *view : {&session.mainView, &session.subView})
+	for (int group = 0; group < 2; ++group)
 	{
-		for (int i = 0; i < view->files.size(); ++i)
+		auto *tabs = _views[group];
+		const auto &view = group ? session.subView : session.mainView;
+		for (int i = 0; i < view.files.size(); ++i)
 		{
-			const auto &item = view->files.at(i);
+			const auto &item = view.files.at(i);
 			const auto filename = NppSession::localPath(item.filename, path);
-			if (filename.isEmpty() || (!findFile(filename) && !QFileInfo(filename).isFile()))
+			selectView(tabs);
+			auto *page = filename.isEmpty() ? nullptr : findFile(filename);
+			if (page && tabsFor(page) != tabs)
+				page = clonePage(page, tabs);
+			else if (!page)
 			{
-				missing.append(item.filename);
-				continue;
+				if (filename.isEmpty() || !QFileInfo(filename).isFile())
+				{
+					missing.append(item.filename);
+					continue;
+				}
+				if (addDocument(Source::File, filename, singleEmptyDraft(tabs)))
+					page = currentDocument();
 			}
-			openPaths({filename});
-			auto *page = findFile(filename);
 			if (!page)
 				continue;
 			applySessionFile(page, item);
-			importedPins.insert(page, item.tabPinned);
+			importedPins.insert(page->doc.get(), item.tabPinned);
 			if (!item.lang.isEmpty())
-				page->_manualLanguage = true;
-			if (view == &activeView && i == view->activeIndex)
-				active = page;
+				page->doc->manualLanguage = true;
+			if (i == view.activeIndex)
+				selected[group] = page;
 		}
 	}
-	// An imported file can already be open. Keep each group's relative order as its members change.
-	for (int i = _tabs->pinnedCount() - 1; i >= 0; --i)
+	// Existing tabs keep their relative order as they enter or leave the pinned prefix.
+	for (int group = 0; group < 2; ++group)
 	{
-		auto *page = documentAt(i);
-		if (!importedPins.value(page, true))
-			_tabs->setPinned(page, false);
+		auto *tabs = _views[group];
+		for (int i = tabs->pinnedCount() - 1; i >= 0; --i)
+		{
+			auto *page = static_cast<DocumentPage *>(tabs->widget(i));
+			if (!importedPins.value(page->doc.get(), true))
+				tabs->setPinned(page, false);
+		}
+		for (int i = tabs->pinnedCount(); i < tabs->count(); ++i)
+		{
+			auto *page = static_cast<DocumentPage *>(tabs->widget(i));
+			if (importedPins.value(page->doc.get()))
+				tabs->setPinned(page, true);
+		}
+		if (selected[group])
+			tabs->setCurrentWidget(selected[group]);
 	}
-	for (int i = _tabs->pinnedCount(); i < _tabs->count(); ++i)
+	if (!importedPins.isEmpty())
 	{
-		auto *page = documentAt(i);
-		if (importedPins.value(page))
-			_tabs->setPinned(page, true);
+		for (int group = 0; group < 2; ++group)
+		{
+			auto *tabs = _views[group];
+			if (auto *placeholder = singleEmptyDraft(tabs); placeholder && _views[1 - group]->count())
+				removePage(placeholder);
+		}
 	}
-	if (active)
-		_tabs->setCurrentWidget(active);
+	normalizeViews();
+	auto *focus = _views[session.activeView]->count() ? _views[session.activeView] : _views[1 - session.activeView];
+	if (importedPins.isEmpty() && previous)
+		activatePage(previous);
+	else if (focus->count())
+		activatePage(static_cast<DocumentPage *>(focus->currentWidget()));
+	_restoring = wasRestoring;
 	queueSnapshot();
 	if (!missing.isEmpty())
 		showFileError(tr("Файл недоступен"), tr("Не удалось открыть файлы из сессии."), missing.join('\n'));
 }
 
+void PreviewWindow::preparePage(DocumentPage &page)
+{
+	styleEditor(page);
+	NppBookmarks::install(page, qobject_cast<QMenu *>(_menus.command(IDM_SEARCH_TOGGLE_BOOKMARK)->parent()));
+	NppFolding::install(page);
+}
+
+DocumentPage *PreviewWindow::clonePage(DocumentPage *source, DocumentTabs *target)
+{
+	if (auto *existing = peerIn(source, target))
+	{
+		activatePage(existing);
+		return existing;
+	}
+	auto location = sessionFileInfo(source);
+	auto *placeholder = singleEmptyDraft(target);
+	auto clone = std::make_unique<DocumentPage>(target, source->doc);
+	preparePage(*clone);
+	clone->send(SCI_SETDOCPOINTER, 0, source->send(SCI_GETDOCPOINTER));
+	clone->setLanguage(source->doc->language, true, true);
+	auto *page = attachPage(std::move(clone), target);
+	if (placeholder)
+		removePage(placeholder);
+	SessionView::restore(*page, location, false);
+	target->setPinned(page, location.tabPinned);
+	setTabColour(page, location.tabColourId);
+	return page;
+}
+
 bool PreviewWindow::addDocument(Source source, const QString &path, DocumentPage *replaced, const SessionStore::Entry *entry)
 {
 	auto page = std::make_unique<DocumentPage>(_tabs);
-	page->_source = source;
-	page->_path = path;
+	page->doc->source = source;
+	page->doc->path = path;
 	if (source == Source::Untitled)
-		page->_number = entry && entry->number > 0 ? entry->number : freeNumber(replaced);
-	styleEditor(*page);
-	NppBookmarks::install(*page, qobject_cast<QMenu *>(_menus.command(IDM_SEARCH_TOGGLE_BOOKMARK)->parent()));
-	NppFolding::install(*page);
+		page->doc->number = entry && entry->number > 0 ? entry->number : freeNumber(replaced);
+	preparePage(*page);
 
 	const auto filename = source == Source::File ? QFile::encodeName(path) : QByteArray("");
 	const auto *input = source == Source::Example ? nullptr : filename.constData();
 	const bool recovered = entry && entry->dirty && entry->contents.has_value();
-	page->_diskStamp = recovered ? entry->diskStamp : diskStamp(path);
+	page->doc->diskStamp = recovered ? entry->diskStamp : diskStamp(path);
 	const char *error = recovered
 		? _restore(page.get(), entry->contents->constData(), entry->contents->size(), static_cast<Encoding>(entry->currentEncoding),
-			entry->eolMode, &page->_info)
-		: _load(page.get(), input, &page->_info);
+			entry->eolMode, &page->doc->info)
+		: _load(page.get(), input, &page->doc->info);
 	if (error)
 	{
 		showFileError(tr("Не удалось открыть файл"), QString::fromUtf8(error), path);
@@ -708,10 +963,10 @@ bool PreviewWindow::addDocument(Source source, const QString &path, DocumentPage
 
 	if (!page->setLanguage(source == Source::Example ? IDM_LANG_RUST : page->detectLanguage(path)))
 		page->setLanguage(IDM_LANG_TEXT);
-	page->_savedEncoding = recovered ? static_cast<Encoding>(entry->savedEncoding) : page->_info.encoding;
+	page->doc->savedEncoding = recovered ? static_cast<Encoding>(entry->savedEncoding) : page->doc->info.encoding;
 	if (entry)
 	{
-		page->_sessionId = entry->id;
+		page->doc->sessionId = entry->id;
 		if (recovered)
 		{
 			page->send(SCI_SETEOLMODE, entry->eolMode);
@@ -719,18 +974,28 @@ bool PreviewWindow::addDocument(Source source, const QString &path, DocumentPage
 				page->send(SCI_SETUNDOSAVEPOINT, static_cast<uintptr_t>(-1));
 		}
 		if (entry->manualLanguage && page->setLanguage(entry->language))
-			page->_manualLanguage = true;
+			page->doc->manualLanguage = true;
 	}
-	page->send(SCI_SETZOOM, _zoom);
+	attachPage(std::move(page), _tabs);
+	if (replaced)
+		removePage(replaced);
+	return true;
+}
+
+DocumentPage *PreviewWindow::attachPage(std::unique_ptr<DocumentPage> page, DocumentTabs *view)
+{
+	if (_syncZoom && !view->count() && otherView(view)->count())
+		setViewZoom(view, _zoom[otherView(view) == _views[1]]);
+	selectView(view);
+	page->send(SCI_SETZOOM, _zoom[view == _views[1]]);
 	_viewOptions->attach(*page);
 	auto *editor = page.get();
-	const int index = _tabs->addTab(editor, editor->statusIcon(editor->isDirty()), editor->name().replace('&', "&&"));
+	view->addTab(editor, editor->statusIcon(editor->isDirty()), editor->name().replace('&', "&&"));
 	page.release(); // The tab widget now owns the editor.
-	_tabs->setTabToolTip(index, path.isEmpty() ? editor->name() : path);
 	connect(editor, &ScintillaEditBase::modified, this, [this, editor](Scintilla::ModificationFlags flags) {
 		if (static_cast<int>(flags) & (SC_MOD_INSERTTEXT | SC_MOD_DELETETEXT))
 		{
-			editor->_needsBackup = true;
+			editor->doc->needsBackup = true;
 			_sessionChanged = true;
 		}
 		else if (static_cast<int>(flags) & (SC_MOD_CHANGEMARKER | SC_MOD_CHANGEFOLD))
@@ -748,6 +1013,7 @@ bool PreviewWindow::addDocument(Source source, const QString &path, DocumentPage
 	connect(editor, &ScintillaEditBase::updateUi, this, [this, editor](Scintilla::Update updated) {
 		if (static_cast<int>(updated))
 			_sessionChanged = true;
+		_splitter->editorUpdated(*editor);
 		if (editor == currentDocument())
 		{
 			updatePosition(editor);
@@ -755,13 +1021,11 @@ bool PreviewWindow::addDocument(Source source, const QString &path, DocumentPage
 		}
 	});
 	connect(editor, &ScintillaEditBase::zoom, this, [this, editor](int zoom) {
-		if (editor == currentDocument() && _zoom != zoom)
+		if (editor == currentDocument())
 		{
-			_zoom = zoom;
-			_preferences.setValue("View/Zoom", zoom);
-			for (int i = 0; i < _tabs->count(); ++i)
-				if (auto *other = documentAt(i); other != editor)
-					other->send(SCI_SETZOOM, zoom);
+			setViewZoom(_tabs, zoom);
+			if (_syncZoom && otherView(_tabs)->count())
+				setViewZoom(otherView(_tabs), zoom);
 		}
 	});
 	connect(editor, &ScintillaEditBase::uriDropped, this, [this](const QString &uri) {
@@ -769,17 +1033,15 @@ bool PreviewWindow::addDocument(Source source, const QString &path, DocumentPage
 		if (url.isLocalFile())
 			openPaths({url.toLocalFile()});
 	});
-	_tabs->setCurrentWidget(editor);
-	if (replaced)
-		removePage(replaced);
+	normalizeViews();
+	activatePage(editor);
 	updateCaption(editor, editor->isDirty());
-	editor->setFocus();
-	return true;
+	return editor;
 }
 
 void PreviewWindow::openFiles()
 {
-	const QString currentPath = currentDocument()->_path;
+	const QString currentPath = currentDocument()->doc->path;
 	const auto paths = QFileDialog::getOpenFileNames(this, tr("Открыть файл"),
 		currentPath.isEmpty() ? QString() : QFileInfo(currentPath).absolutePath());
 	openPaths(paths);
@@ -793,14 +1055,11 @@ void PreviewWindow::openPaths(const QStringList &paths)
 		_recentFiles->opened(path);
 		if (auto *existing = findFile(path))
 		{
-			_tabs->setCurrentWidget(existing);
-			existing->setFocus();
+			activatePage(existing);
 		}
 		else
 		{
-			auto *current = currentDocument();
-			auto *replaced = _tabs->count() == 1 && current->isUnchangedEmptyDraft() ? current : nullptr;
-			addDocument(Source::File, path, replaced);
+			addDocument(Source::File, path, singleEmptyDraft(_tabs));
 		}
 	}
 }
@@ -808,31 +1067,34 @@ void PreviewWindow::openPaths(const QStringList &paths)
 void PreviewWindow::reloadFile()
 {
 	auto *page = currentDocument();
-	if (page->_source != Source::File)
+	if (page->doc->source != Source::File)
 		return;
 	if (page->isDirty() && QMessageBox::question(this, tr("Обновить с диска"),
 		tr("Изменения в документе будут потеряны. Загрузить файл заново?"),
 		QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes)
 		return;
-	const bool readOnly = page->send(SCI_GETREADONLY);
-	const auto anchor = page->send(SCI_GETANCHOR);
-	const auto caret = page->send(SCI_GETCURRENTPOS);
-	const auto line = page->send(SCI_GETFIRSTVISIBLELINE);
-	const auto path = QFile::encodeName(page->_path);
-	const auto stamp = diskStamp(page->_path);
-	if (const char *error = _load(page, path.constData(), &page->_info))
+	QList<std::pair<DocumentPage *, NppSession::File>> positions;
+	for (auto *view : _views)
+		if (auto *peer = peerIn(page, view))
+			positions.append({peer, sessionFileInfo(peer)});
+	const auto path = QFile::encodeName(page->doc->path);
+	const auto stamp = diskStamp(page->doc->path);
+	if (const char *error = _load(page, path.constData(), &page->doc->info))
 	{
-		showFileError(tr("Не удалось открыть файл"), QString::fromUtf8(error), page->_path);
+		showFileError(tr("Не удалось открыть файл"), QString::fromUtf8(error), page->doc->path);
 		return;
 	}
-	page->_savedEncoding = page->_info.encoding;
-	page->_diskStamp = stamp;
-	page->setLanguage(page->_manualLanguage ? page->_language : page->detectLanguage(page->_path), true);
-	_viewOptions->attach(*page);
-	page->send(SCI_SETREADONLY, readOnly);
-	const auto length = page->send(SCI_GETLENGTH);
-	page->send(SCI_SETSEL, qMin(anchor, length), qMin(caret, length));
-	page->send(SCI_SETFIRSTVISIBLELINE, line);
+	page->doc->savedEncoding = page->doc->info.encoding;
+	page->doc->diskStamp = stamp;
+	for (const auto &[peer, location] : positions)
+		if (peer != page)
+			peer->send(SCI_SETDOCPOINTER, 0, page->send(SCI_GETDOCPOINTER));
+	setDocumentLanguage(page, page->doc->manualLanguage ? page->doc->language : page->detectLanguage(page->doc->path), true);
+	for (const auto &[peer, location] : positions)
+	{
+		_viewOptions->attach(*peer);
+		SessionView::restore(*peer, location, peer == page);
+	}
 	updateCaption(page, false);
 	updateActiveInfo(page);
 	_retirePrevious = true;
@@ -843,11 +1105,13 @@ void PreviewWindow::reloadFile()
 void PreviewWindow::updateSaveActions()
 {
 	const auto *current = currentDocument();
-	_menus.command(IDM_FILE_RELOAD)->setEnabled(current && current->_source == Source::File);
+	_menus.command(IDM_FILE_RELOAD)->setEnabled(current && current->doc->source == Source::File);
 	bool dirty = current && current->isDirty();
 	_saveAction->setEnabled(dirty);
-	for (int i = 0; !dirty && i < _tabs->count(); ++i)
-		dirty = documentAt(i)->isDirty();
+	if (!dirty)
+		for (auto *page : uniqueDocuments())
+			if ((dirty = page->isDirty()))
+				break;
 	_saveAllAction->setEnabled(dirty);
 }
 
@@ -955,21 +1219,20 @@ bool PreviewWindow::saveDocument(DocumentPage *page)
 {
 	if (!page->isDirty())
 		return false;
-	return page->_source == Source::File ? writeFile(page, page->_path) : saveAs(page);
+	return page->doc->source == Source::File ? writeFile(page, page->doc->path) : saveAs(page);
 }
 
 void PreviewWindow::saveAll()
 {
 	QList<DocumentPage *> dirty;
-	for (int i = 0; i < _tabs->count(); ++i)
+	for (auto *page : uniqueDocuments(_views[0]))
 	{
-		auto *page = documentAt(i);
 		if (page->isDirty())
 			dirty.append(page);
 	}
 	if (dirty.isEmpty())
 		return;
-	if (dirty.size() == 1 && dirty.first() == currentDocument())
+	if (dirty.size() == 1 && dirty.first() == currentDocument() && !peerIn(dirty.first(), otherView(_tabs)))
 	{
 		saveDocument(dirty.first());
 		return;
@@ -993,7 +1256,7 @@ bool PreviewWindow::saveAs(DocumentPage *page)
 
 bool PreviewWindow::writeFile(DocumentPage *page, const QString &path, bool copy)
 {
-	if (!copy && page->_source == Source::File && path == page->_path && diskStamp(path) != page->_diskStamp)
+	if (!copy && page->doc->source == Source::File && path == page->doc->path && diskStamp(path) != page->doc->diskStamp)
 	{
 		QMessageBox dialog(QMessageBox::Warning, tr("Файл изменился на диске"),
 			tr("Файл был изменён или удалён другой программой. Записать содержимое этой вкладки по прежнему пути?"),
@@ -1007,13 +1270,12 @@ bool PreviewWindow::writeFile(DocumentPage *page, const QString &path, bool copy
 	if (auto *existing = findFile(path, copy ? nullptr : page))
 	{
 		showFileError(tr("Не удалось сохранить файл"), tr("Этот файл уже открыт в редакторе."), path);
-		_tabs->setCurrentWidget(existing);
-		existing->setFocus();
+		activatePage(existing);
 		return false;
 	}
 
 	QSaveFile destination(path);
-	if (const char *error = _save(page, &destination, &page->_info, !copy))
+	if (const char *error = _save(page, &destination, &page->doc->info, !copy))
 	{
 		const auto reason = destination.error() == QFileDevice::NoError
 			? QString::fromUtf8(error) : destination.errorString();
@@ -1026,22 +1288,21 @@ bool PreviewWindow::writeFile(DocumentPage *page, const QString &path, bool copy
 		statusBar()->showMessage(tr("Копия сохранена"));
 		return true;
 	}
-	page->_savedEncoding = page->_info.encoding;
-	const bool detectLanguage = !page->_manualLanguage && (page->_source != Source::File || page->_path != path);
-	if (page->_source != Source::File || page->_path != path)
+	page->doc->savedEncoding = page->doc->info.encoding;
+	const bool detectLanguage = !page->doc->manualLanguage && (page->doc->source != Source::File || page->doc->path != path);
+	if (page->doc->source != Source::File || page->doc->path != path)
 	{
-		_recentFiles->closed(page->_path);
+		_recentFiles->closed(page->doc->path);
 		_recentFiles->opened(path);
 	}
-	page->_source = Source::File;
-	page->_path = path;
-	page->_diskStamp = diskStamp(path);
+	page->doc->source = Source::File;
+	page->doc->path = path;
+	page->doc->diskStamp = diskStamp(path);
 	_retirePrevious = true;
-	const bool styled = !detectLanguage || page->setLanguage(page->detectLanguage(path));
-	_tabs->setTabToolTip(_tabs->indexOf(page), path);
+	const bool styled = !detectLanguage || setDocumentLanguage(page, page->detectLanguage(path));
 	updateCaption(page, false);
-	if (page == currentDocument())
-		updateActiveInfo(page);
+	if (currentDocument() && page->doc == currentDocument()->doc)
+		updateActiveInfo(currentDocument());
 	periodicSnapshot();
 	statusBar()->showMessage(styled ? tr("Файл сохранён") : tr("Файл сохранён. Не удалось переключить подсветку."));
 	return true;
@@ -1054,11 +1315,11 @@ bool PreviewWindow::mayClose(DocumentPage *page, CloseChoice *remaining)
 	if (remaining && *remaining == CloseChoice::Save)
 		return saveDocument(page);
 
-	_tabs->setCurrentWidget(page);
+	activatePage(page);
 	QMessageBox dialog(QMessageBox::Question, tr("Сохранить изменения?"),
 		tr("Сохранить изменения в документе «%1»?").arg(page->name()), QMessageBox::NoButton, this);
 	dialog.setTextFormat(Qt::PlainText);
-	dialog.setInformativeText(page->_path);
+	dialog.setInformativeText(page->doc->path);
 	auto *save = dialog.addButton(tr("Сохранить"), QMessageBox::AcceptRole);
 	auto *discard = dialog.addButton(tr("Отбросить правки"), QMessageBox::DestructiveRole);
 	auto *saveAll = remaining ? dialog.addButton(tr("Сохранить все"), QMessageBox::YesRole) : nullptr;
@@ -1084,10 +1345,16 @@ bool PreviewWindow::mayClose(DocumentPage *page, CloseChoice *remaining)
 
 void PreviewWindow::removePage(DocumentPage *page)
 {
-	if (!page->isUnchangedEmptyDraft())
-		_retirePrevious = true;
-	_recentFiles->closed(page->_path);
-	_tabs->removeDocument(page);
+	auto *view = tabsFor(page);
+	if (auto *peer = peerIn(page, otherView(view)))
+		_results->rebindDocument(page, peer);
+	else
+	{
+		if (!page->isUnchangedEmptyDraft())
+			_retirePrevious = true;
+		_recentFiles->closed(page->doc->path);
+	}
+	view->removeDocument(page);
 	updateSaveActions();
 	page->deleteLater();
 	queueSnapshot();
@@ -1096,40 +1363,51 @@ void PreviewWindow::removePage(DocumentPage *page)
 void PreviewWindow::closeTab(int index)
 {
 	auto *page = documentAt(index);
-	if (!page || (_tabs->count() == 1 && page->isUnchangedEmptyDraft()) || !mayClose(page))
+	if (!page || (allPages().size() == 1 && page->isUnchangedEmptyDraft()))
 		return;
-	if (_tabs->count() == 1)
-		addDocument(Source::Untitled, {}, page);
-	else
-		removePage(page);
+	if (!peerIn(page, otherView(_tabs)) && !mayClose(page))
+		return;
+	removePage(page);
+	normalizeViews();
+	activatePage(currentDocument());
 	periodicSnapshot();
 }
 
 void PreviewWindow::closeGroup(int command)
 {
 	const int active = _tabs->currentIndex();
+	const auto pages = allPages();
 	QList<DocumentPage *> targets;
-	int dirty = 0;
-	for (int i = 0; i < _tabs->count(); ++i)
+	for (auto *page : pages)
 	{
-		auto *page = documentAt(i);
-		if ((command == IDM_FILE_CLOSEALL_BUT_CURRENT && i == active)
-			|| (command == IDM_FILE_CLOSEALL_BUT_PINNED && _tabs->isPinned(page))
-			|| (command == IDM_FILE_CLOSEALL_TOLEFT && i >= active)
-			|| (command == IDM_FILE_CLOSEALL_TORIGHT && i <= active)
-			|| (command == IDM_FILE_CLOSEALL_UNCHANGED && page->isDirty()))
+		auto *view = tabsFor(page);
+		const int index = view->indexOf(page);
+		if ((command == IDM_FILE_CLOSEALL_BUT_CURRENT && page == currentDocument())
+			|| (command == IDM_FILE_CLOSEALL_BUT_PINNED && view->isPinned(page))
+			|| (command == IDM_FILE_CLOSEALL_TOLEFT && (view != _tabs || index >= active))
+			|| (command == IDM_FILE_CLOSEALL_TORIGHT && (view != _tabs || index <= active))
+			|| (command == IDM_FILE_CLOSEALL_UNCHANGED && (view != _tabs || page->isDirty())))
 			continue;
 		targets.append(page);
-		dirty += page->isDirty();
 	}
+	if (targets.size() == 1 && pages.size() == 1 && targets.first()->isUnchangedEmptyDraft())
+		return;
 	if (command == IDM_FILE_CLOSEALL_TOLEFT || command == IDM_FILE_CLOSEALL_TORIGHT || command == IDM_FILE_CLOSEALL_UNCHANGED
 		|| command == IDM_FILE_CLOSEALL_BUT_PINNED)
 		std::reverse(targets.begin(), targets.end());
+	QSet<DocumentState *> dirty;
+	for (auto *page : targets)
+	{
+		auto *peer = peerIn(page, otherView(tabsFor(page)));
+		if (page->isDirty() && (!peer || targets.contains(peer)))
+			dirty.insert(page->doc.get());
+	}
 	CloseChoice remaining = CloseChoice::Ask;
 	QList<DocumentPage *> ready;
 	for (auto *page : targets)
 	{
-		if (!mayClose(page, dirty > 1 || remaining != CloseChoice::Ask ? &remaining : nullptr))
+		auto *peer = peerIn(page, otherView(tabsFor(page)));
+		if ((!peer || ready.contains(peer)) && !mayClose(page, dirty.size() > 1 ? &remaining : nullptr))
 		{
 			if (command == IDM_FILE_CLOSEALL)
 				return;
@@ -1139,20 +1417,10 @@ void PreviewWindow::closeGroup(int command)
 	}
 	if (command == IDM_FILE_CLOSEALL)
 		std::reverse(ready.begin(), ready.end());
-	// Create the replacement before removing the final page so the editor always has a tab.
-	if (ready.size() == _tabs->count() && !ready.isEmpty())
-	{
-		if (ready.size() == 1 && ready.first()->isUnchangedEmptyDraft())
-			return;
-		for (int i = 0; i < ready.size() - 1; ++i)
-			removePage(ready[i]);
-		addDocument(Source::Untitled, {}, ready.last());
-	}
-	else
-	{
-		for (auto *page : ready)
-			removePage(page);
-	}
+	for (auto *page : ready)
+		removePage(page);
+	normalizeViews();
+	activatePage(currentDocument());
 	periodicSnapshot();
 }
 
@@ -1161,8 +1429,8 @@ void PreviewWindow::changeEvent(QEvent *event)
 	QMainWindow::changeEvent(event);
 	if (event->type() == QEvent::PaletteChange)
 		QTimer::singleShot(0, this, [this] {
-			for (int i = 0; i < _tabs->count(); ++i)
-				_tabs->setTabIcon(i, documentAt(i)->statusIcon(documentAt(i)->isDirty()));
+			for (auto *page : uniqueDocuments())
+				updateCaption(page, page->isDirty());
 		});
 }
 
@@ -1185,12 +1453,13 @@ void PreviewWindow::closeEvent(QCloseEvent *event)
 	// Keep every page alive until all decisions are made.
 	CloseChoice remaining = CloseChoice::Ask;
 	int dirty = 0;
-	for (int i = 0; i < _tabs->count(); ++i)
-		dirty += documentAt(i)->isDirty();
+	const auto documents = uniqueDocuments(_views[0]);
+	for (auto *page : documents)
+		dirty += page->isDirty();
 	const bool allowAll = dirty > 1;
-	for (int i = 0; i < _tabs->count(); ++i)
+	for (auto *page : documents)
 	{
-		if (!mayClose(documentAt(i), allowAll ? &remaining : nullptr))
+		if (!mayClose(page, allowAll ? &remaining : nullptr))
 		{
 			event->ignore();
 			return;
@@ -1206,8 +1475,8 @@ void PreviewWindow::closeEvent(QCloseEvent *event)
 	{
 		if (ownsSession && !_session->clear(error))
 			showFileError(tr("Не удалось очистить сохранённую сессию"), error, {});
-		for (int i = _tabs->count() - 1; i >= 0; --i)
-			_recentFiles->closed(documentAt(i)->_path);
+		for (auto it = documents.crbegin(); it != documents.crend(); ++it)
+			_recentFiles->closed((*it)->doc->path);
 	}
 	_backupTimer.stop();
 	event->accept();
@@ -1243,9 +1512,8 @@ void PreviewWindow::addEditMenu()
 	})->setCheckable(true);
 	for (int id : {IDM_EDIT_SETREADONLYFORALLDOCS, IDM_EDIT_CLEARREADONLYFORALLDOCS})
 		onCommand(id, [this, id] {
-			for (int i = 0; i < _tabs->count(); ++i)
+			for (auto *page : uniqueDocuments())
 			{
-				auto *page = documentAt(i);
 				page->send(SCI_SETREADONLY, id == IDM_EDIT_SETREADONLYFORALLDOCS);
 				updateCaption(page, page->isDirty());
 			}
@@ -1257,10 +1525,10 @@ void PreviewWindow::addEditMenu()
 		onCommand(id, [this, id] {
 			const auto *page = currentDocument();
 			QString name = page->name();
-			if (id == IDM_EDIT_FULLPATHTOCLIP && !page->_path.isEmpty())
-				name = page->_path;
+			if (id == IDM_EDIT_FULLPATHTOCLIP && !page->doc->path.isEmpty())
+				name = page->doc->path;
 			else if (id == IDM_EDIT_CURRENTDIRTOCLIP)
-				name = QFileInfo(page->_path).absolutePath();
+				name = QFileInfo(page->doc->path).absolutePath();
 			QApplication::clipboard()->setText(name);
 		});
 	connect(QApplication::clipboard(), &QClipboard::dataChanged, this, &PreviewWindow::updateEditActions);
@@ -1285,7 +1553,7 @@ void PreviewWindow::updateEditActions()
 		return;
 	updateUndoActions(page);
 	_menus.command(IDM_EDIT_PASTE)->setEnabled(page->send(SCI_CANPASTE));
-	_menus.command(IDM_EDIT_CURRENTDIRTOCLIP)->setEnabled(!page->_path.isEmpty());
+	_menus.command(IDM_EDIT_CURRENTDIRTOCLIP)->setEnabled(!page->doc->path.isEmpty());
 }
 
 void PreviewWindow::updateUndoActions(const DocumentPage *page)
@@ -1295,20 +1563,47 @@ void PreviewWindow::updateUndoActions(const DocumentPage *page)
 	_menus.command(IDM_EDIT_REDO)->setEnabled(writable && page->send(SCI_CANREDO));
 }
 
+void PreviewWindow::setViewZoom(DocumentTabs *view, int zoom)
+{
+	const int index = view == _views[1];
+	if (_zoom[index] == zoom)
+		return;
+	_zoom[index] = zoom;
+	_preferences.setValue(index ? "View/Zoom2" : "View/Zoom", zoom);
+	for (int i = 0; i < view->count(); ++i)
+	{
+		auto *page = static_cast<DocumentPage *>(view->widget(i));
+		if (page->send(SCI_GETZOOM) != zoom)
+			page->send(SCI_SETZOOM, zoom);
+	}
+}
+
 void PreviewWindow::addViewMenu()
 {
 	for (int id : NppFolding::commandIds)
 		onCommand(id, [this, id] { NppFolding::execute(*currentDocument(), id); });
 	onCommand(IDM_VIEW_SUMMARY, &PreviewWindow::showSummary);
-	_zoom = _preferences.value("View/Zoom", 0).toInt();
+	_zoom = {_preferences.value("View/Zoom", 0).toInt(), _preferences.value("View/Zoom2", 0).toInt()};
+	_syncZoom = _preferences.value("View/SyncZoom", false).toBool();
+	auto *syncZoom = onCommand(IDM_VIEW_ZOOM_SYNC, [this](bool enabled) {
+		_syncZoom = enabled;
+		_preferences.setValue("View/SyncZoom", enabled);
+		if (enabled && otherView(_tabs)->count())
+			setViewZoom(otherView(_tabs), currentDocument()->send(SCI_GETZOOM));
+	});
+	syncZoom->setCheckable(true);
+	syncZoom->setChecked(_syncZoom);
+	for (auto [command, axis] : {std::pair{IDM_VIEW_SYNSCROLLV, Qt::Vertical}, std::pair{IDM_VIEW_SYNSCROLLH, Qt::Horizontal}})
+	{
+		auto *sync = onCommand(command, [this, axis](bool enabled) { _splitter->setScrollSync(axis, enabled); });
+		sync->setCheckable(true);
+		sync->setEnabled(false);
+	}
 	onCommand(IDM_VIEW_ZOOMIN, [this] { currentDocument()->send(SCI_ZOOMIN); });
 	onCommand(IDM_VIEW_ZOOMOUT, [this] { currentDocument()->send(SCI_ZOOMOUT); });
 	onCommand(IDM_VIEW_ZOOMRESTORE, [this] { currentDocument()->send(SCI_SETZOOM, 0); });
 	onCommand(IDM_VIEW_WRAP, [this](bool checked) {
-		auto *page = currentDocument();
-		const auto firstLine = page->send(SCI_DOCLINEFROMVISIBLE, page->send(SCI_GETFIRSTVISIBLELINE));
-		page->send(SCI_SETWRAPMODE, checked ? SC_WRAP_WORD : SC_WRAP_NONE);
-		page->send(SCI_SETFIRSTVISIBLELINE, page->send(SCI_VISIBLEFROMDOCLINE, firstLine));
+		setDocumentWrap(currentDocument(), checked);
 	})->setCheckable(true);
 }
 
@@ -1318,15 +1613,15 @@ void PreviewWindow::showSummary()
 	DocumentStats stats{};
 	if (!_stats(page, &stats))
 	{
-		showFileError(tr("Информация о Файле"), tr("Не удалось прочитать текст из редактора."), page->_path);
+		showFileError(tr("Информация о Файле"), tr("Не удалось прочитать текст из редактора."), page->doc->path);
 		return;
 	}
 	QStringList rows;
 	const QLocale locale;
-	if (page->_source == Source::File)
+	if (page->doc->source == Source::File)
 	{
-		const QFileInfo file(page->_path);
-		rows << tr("Полный путь к файлу :  ") + page->_path;
+		const QFileInfo file(page->doc->path);
+		rows << tr("Полный путь к файлу :  ") + page->doc->path;
 		if (file.birthTime().isValid())
 			rows << tr("Создан :  ") + locale.toString(file.birthTime(), QLocale::ShortFormat);
 		if (file.lastModified().isValid())
@@ -1368,18 +1663,17 @@ QString PreviewWindow::findAll(const QByteArray &needle, unsigned mode, unsigned
 	flags |= FindDialog::Wrap;
 	if (allDocuments)
 		flags &= ~FindDialog::InSelection;
-	const int files = allDocuments ? _tabs->count() : 1;
-	for (int i = 0; i < files; ++i)
+	const auto files = allDocuments ? uniqueDocuments() : QList<DocumentPage *>{currentDocument()};
+	for (auto *page : files)
 	{
-		auto *page = allDocuments ? documentAt(i) : currentDocument();
-		_results->beginFile(page, page->_path.isEmpty() ? page->name() : page->_path, page->_path);
+		_results->beginFile(page, page->doc->path.isEmpty() ? page->name() : page->doc->path, page->doc->path);
 		if (auto *error = _matches(page, mode, flags, needle.constData(), _results, &SearchResults::receive))
 		{
 			_results->discardSearch();
 			return QString::fromUtf8(error);
 		}
 	}
-	const auto count = _results->finishSearch(files);
+	const auto count = _results->finishSearch(files.size());
 	for (int id : {IDM_FOCUS_ON_FOUND_RESULTS, IDM_SEARCH_GOTONEXTFOUND, IDM_SEARCH_GOTOPREVFOUND})
 		_menus.command(id)->setEnabled(true);
 	return tr("Найдено совпадений: %1").arg(count);
@@ -1388,7 +1682,9 @@ QString PreviewWindow::findAll(const QByteArray &needle, unsigned mode, unsigned
 void PreviewWindow::addSearchMenu()
 {
 	_results = new SearchResults(this, [this](QWidget *document, const QString &path, qintptr start, qintptr end) {
-		auto *page = documentAt(_tabs->indexOf(document));
+		auto *page = static_cast<DocumentPage *>(document);
+		if (!tabsFor(page))
+			page = nullptr;
 		if (!page && !path.isEmpty())
 		{
 			openPaths({path});
@@ -1399,7 +1695,7 @@ void PreviewWindow::addSearchMenu()
 			statusBar()->showMessage(tr("Документ закрыт"));
 			return;
 		}
-		_tabs->setCurrentWidget(page);
+		activatePage(page);
 		const auto length = page->send(SCI_GETLENGTH);
 		page->send(SCI_SETSEL, qMin(start, length), qMin(end, length));
 		page->send(SCI_SCROLLCARET);
@@ -1423,9 +1719,8 @@ void PreviewWindow::addSearchMenu()
 		else if (action == FindDialog::Action::ReplaceAllOpen)
 		{
 			const auto whole = (flags | FindDialog::Wrap) & ~FindDialog::InSelection;
-			for (int i = 0; i < _tabs->count(); ++i)
+			for (auto *page : uniqueDocuments())
 			{
-				auto *page = documentAt(i);
 				if (page->send(SCI_GETREADONLY))
 					continue;
 				intptr_t replaced = 0;
@@ -1468,18 +1763,32 @@ void PreviewWindow::addSearchMenu()
 
 void PreviewWindow::setTabColour(DocumentPage *page, int colour)
 {
-	auto *bar = _tabs->tabBar();
-	const int index = _tabs->indexOf(page);
-	if (index >= 0 && TabColours::colourId(*bar, index) != colour)
-	{
-		bar->setTabData(index, colour);
-		bar->update(bar->tabRect(index));
-		queueSnapshot();
-	}
+	for (auto *view : _views)
+		if (auto *peer = peerIn(page, view))
+		{
+			auto *bar = view->tabBar();
+			const int index = view->indexOf(peer);
+			if (TabColours::colourId(*bar, index) != colour)
+			{
+				bar->setTabData(index, colour);
+				bar->update(bar->tabRect(index));
+				queueSnapshot();
+			}
+		}
 }
 
 void PreviewWindow::addTabMenu()
 {
+	onCommand(IDM_VIEW_GOTO_ANOTHER_VIEW, [this] { transferPage(currentDocument(), false); });
+	onCommand(IDM_VIEW_CLONE_TO_ANOTHER_VIEW, [this] { transferPage(currentDocument(), true); });
+	onCommand(IDM_VIEW_SWITCHTO_OTHER_VIEW, [this] {
+		auto *other = otherView(_tabs);
+		auto *focus = QApplication::focusWidget();
+		if (other->count() && (!focus || _tabs->isAncestorOf(focus)))
+			activatePage(static_cast<DocumentPage *>(other->currentWidget()));
+		else
+			activatePage(currentDocument());
+	});
 	for (int id = IDM_VIEW_TAB_COLOUR_NONE; id <= IDM_VIEW_TAB_COLOUR_5; ++id)
 		onCommand(id, [this, id] { setTabColour(currentDocument(), id - IDM_VIEW_TAB_COLOUR_1); });
 	for (int index = 0; index < 9; ++index)
@@ -1541,8 +1850,8 @@ void PreviewWindow::addLanguageActions()
 	{
 		auto *action = onCommand(id, [this, id] {
 			auto *page = currentDocument();
-			if (page->setLanguage(id))
-				page->_manualLanguage = true;
+			if (setDocumentLanguage(page, id))
+				page->doc->manualLanguage = true;
 			updateActiveInfo(page);
 		});
 		action->setCheckable(true);
@@ -1574,7 +1883,7 @@ PreviewWindow::PreviewWindow(Load load, Restore restore, Save save, Search searc
 	{
 		onCommand(id, [this, encoding] {
 			auto *page = currentDocument();
-			page->_info.encoding = encoding;
+			page->doc->info.encoding = encoding;
 			updateCaption(page, page->isDirty());
 			updateActiveInfo(page);
 		});
@@ -1586,7 +1895,7 @@ PreviewWindow::PreviewWindow(Load load, Restore restore, Save save, Search searc
 			auto *page = currentDocument();
 			page->send(SCI_SETEOLMODE, mode);
 			page->send(SCI_CONVERTEOLS, mode);
-			page->_info.endings = mode == SC_EOL_CRLF ? "CRLF" : mode == SC_EOL_CR ? "CR" : "LF";
+			page->doc->info.endings = mode == SC_EOL_CRLF ? "CRLF" : mode == SC_EOL_CR ? "CR" : "LF";
 			updateActiveInfo(page);
 		});
 	}
@@ -1597,20 +1906,36 @@ PreviewWindow::PreviewWindow(Load load, Restore restore, Save save, Search searc
 		IDM_FILE_CLOSEALL_TORIGHT, IDM_FILE_CLOSEALL_UNCHANGED, IDM_FILE_CLOSEALL_BUT_PINNED})
 		onCommand(id, [this, id] { closeGroup(id); });
 	onCommand(IDM_FILE_EXIT, &QWidget::close);
-	_tabs = new DocumentTabs(this);
-	_tabs->setDocumentMode(true);
-	_tabs->pinnedChanged = [this](QWidget *, bool) { queueSnapshot(); };
-	_tabPreferences = std::make_unique<TabPreferences>(_preferences, *_tabs);
-	new TabColours(*_tabs->tabBar(), _menus);
-	setCentralWidget(_tabs);
+	_views = {new DocumentTabs(this), new DocumentTabs(this)};
+	_tabs = _views[0];
+	_splitter = new EditorSplitter(_preferences, *_views[0], *_views[1], this);
+	setCentralWidget(_splitter);
+	for (auto *view : _views)
+	{
+		view->setDocumentMode(true);
+		view->setCommandsActive(view == _tabs);
+		view->activated = [this, view] { selectView(view); };
+		view->transferRequested = [this](QWidget *page, bool clone) { transferPage(static_cast<DocumentPage *>(page), clone); };
+		view->pinnedChanged = [this, view](QWidget *widget, bool pinned) {
+			auto *page = static_cast<DocumentPage *>(widget);
+			auto *other = otherView(view);
+			if (auto *peer = peerIn(page, other); peer && other->isPinned(peer) != pinned)
+				other->setPinned(peer, pinned);
+			queueSnapshot();
+		};
+		new TabColours(*view->tabBar(), _menus);
+	}
+	_splitter->showViews(true, false);
+	_tabPreferences = std::make_unique<TabPreferences>(_preferences, *_views[0], _views[1]);
 	addEditMenu();
 	addViewMenu();
-	_viewOptions = new ViewOptions(_menus, _preferences, *_tabs);
+	_viewOptions = new ViewOptions(_menus, _preferences, *_views[0], _views[1]);
 	addSearchMenu();
 	for (int id : NppBookmarks::commandIds)
 		onCommand(id, [this, id] { NppBookmarks::execute(*currentDocument(), id); });
 	addTabMenu();
-	new TabContext(*_tabs, _menus);
+	for (auto *view : _views)
+		new TabContext(*view, _menus);
 	_recentFiles = new RecentFiles(_menus, _preferences, [this](const QStringList &paths) { openPaths(paths); });
 	addLanguageActions();
 	_navigation = new NppNavigation(this, _menus, [this] { return currentDocument(); });
@@ -1634,20 +1959,35 @@ PreviewWindow::PreviewWindow(Load load, Restore restore, Save save, Search searc
 	});
 	setStatusBar(_editorStatus);
 	connect(&_backupTimer, &QTimer::timeout, this, &PreviewWindow::periodicSnapshot);
-	connect(_tabs->tabBar(), &QTabBar::tabMoved, this, [this] { queueSnapshot(); });
-	connect(_tabs, &QTabWidget::currentChanged, this, [this](int index) {
-		if (auto *editor = documentAt(index))
-		{
-			statusBar()->clearMessage();
-			updateActiveInfo(editor);
-			editor->setFocus();
+	for (auto *view : _views)
+	{
+		connect(view->tabBar(), &QTabBar::tabMoved, this, [this] { queueSnapshot(); });
+		connect(view, &QTabWidget::currentChanged, this, [this, view](int index) {
+			if (view == _tabs && index >= 0)
+			{
+				auto *editor = static_cast<DocumentPage *>(view->widget(index));
+				statusBar()->clearMessage();
+				updateActiveInfo(editor);
+				editor->setFocus();
+			}
 			queueSnapshot();
-		}
-	});
-	connect(_tabs, &QTabWidget::tabCloseRequested, this, &PreviewWindow::closeTab);
-	connect(_tabs, &QTabWidget::tabBarDoubleClicked, this, [this](int index) {
-		if (index < 0)
-			addDocument(Source::Untitled);
+		});
+		connect(view, &QTabWidget::tabCloseRequested, this, [this, view](int index) {
+			selectView(view);
+			closeTab(index);
+		});
+		connect(view, &QTabWidget::tabBarDoubleClicked, this, [this, view](int index) {
+			if (index < 0)
+			{
+				selectView(view);
+				addDocument(Source::Untitled);
+			}
+		});
+	}
+	connect(qApp, &QApplication::focusChanged, this, [this](QWidget *, QWidget *focus) {
+		for (auto *view : _views)
+			if (focus && view->isAncestorOf(focus))
+				selectView(view);
 	});
 
 	resize(qMin(screen()->availableGeometry().width(), qMax(810, menuBar()->sizeHint().width() + 12)), 550);

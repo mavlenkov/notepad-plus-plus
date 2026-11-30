@@ -40,8 +40,12 @@ public:
 		{
 			QProxyStyle::drawControl(element, option, painter, widget);
 			if (_bar.property("nppDrawTabTopBar").toBool())
-				painter->fillRect(QRect(tab->rect.topLeft(), QSize(tab->rect.width(), 4)),
-					coloured ? swatch(id) : QColor::fromRgb(theme.indicator));
+			{
+				const bool focused = !_bar.property("nppInactiveView").toBool();
+				const auto stripe = coloured ? (focused ? swatch(id) : QColor::fromRgb(theme.backgrounds[id])) :
+					QColor::fromRgb(focused ? theme.focused : theme.unfocused);
+				painter->fillRect(QRect(tab->rect.topLeft(), QSize(tab->rect.width(), 4)), stripe);
+			}
 			return;
 		}
 		auto fill = option->palette.color(QPalette::Window);
@@ -68,7 +72,7 @@ protected:
 	}
 
 private:
-	struct Theme { QRgb backgrounds[5], indicator, inactiveBackground, inactiveText; };
+	struct Theme { QRgb backgrounds[5], focused, unfocused, inactiveBackground, inactiveText; };
 	QTabBar &_bar;
 	UpstreamMenu &_menus;
 

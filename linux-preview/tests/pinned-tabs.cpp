@@ -452,7 +452,7 @@ void verify()
 		if (auto *main = qobject_cast<QMainWindow *>(widget))
 			window = main;
 	require(window, "main window");
-	auto *tabs = qobject_cast<QTabWidget *>(window->centralWidget());
+	auto *tabs = window->findChild<QTabWidget *>("mainDocumentTabs");
 	auto *context = tabs ? tabs->findChild<QMenu *>("tabContext") : nullptr;
 	require(context, "tab context menu");
 	Editor ui{*window, *tabs, *tabs->tabBar(), *context};

@@ -39,7 +39,7 @@ void verifyEditor()
 	for (auto *widget : QApplication::topLevelWidgets())
 		if (auto *window = qobject_cast<QMainWindow *>(widget))
 			main = window;
-	auto *tabs = main ? main->findChild<QTabWidget *>() : nullptr;
+	auto *tabs = main ? main->findChild<QTabWidget *>("mainDocumentTabs") : nullptr;
 	require(tabs && tabs->count() == 1, "one restored named document");
 	auto *editor = qobject_cast<ScintillaEditBase *>(tabs->currentWidget());
 	require(editor, "restored Scintilla page");

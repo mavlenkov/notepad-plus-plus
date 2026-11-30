@@ -35,7 +35,7 @@ void verify()
 		assert(false && "command unavailable");
 	};
 
-	auto *tabs = main->findChild<QTabWidget *>();
+	auto *tabs = main->findChild<QTabWidget *>("mainDocumentTabs");
 	assert(tabs && tabs->count() == 2);
 	auto *first = static_cast<ScintillaEditBase *>(tabs->widget(0));
 	auto *second = static_cast<ScintillaEditBase *>(tabs->widget(1));

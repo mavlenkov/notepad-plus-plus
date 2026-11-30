@@ -46,7 +46,7 @@ mkdir -p -- "$work/tmp"
     boosth="$repo/scintilla/include/BoostRegexSearch.h"
     lexh="$repo/lexilla/include/SciLexer.h"
     if [[ ! -s "$bridge" || "$preview/window.cpp" -nt "$bridge" || "$preview/document-tabs.h" -nt "$bridge" || "$preview/find-dialog.h" -nt "$bridge" ||
-        "$preview/tab-preferences.h" -nt "$bridge" || "$preview/tab-colours.h" -nt "$bridge" || "$work/tab-colours.inc" -nt "$bridge" ||
+        "$preview/editor-splitter.h" -nt "$bridge" || "$preview/tab-preferences.h" -nt "$bridge" || "$preview/tab-colours.h" -nt "$bridge" || "$work/tab-colours.inc" -nt "$bridge" ||
         "$preview/session-store.h" -nt "$bridge" || "$preview/session-file.h" -nt "$bridge" || "$preview/session-view.h" -nt "$bridge" ||
         "$preview/search-results.h" -nt "$bridge" || "$preview/view-options.h" -nt "$bridge" || "$work/view-data.inc" -nt "$bridge" ||
         "$preview/bookmarks.h" -nt "$bridge" || "$preview/editor-status.h" -nt "$bridge" || "$preview/folding.h" -nt "$bridge" || "$preview/recent-files.h" -nt "$bridge" || "$repo/PowerEditor/src/rgba_icons.h" -nt "$bridge" ||

@@ -6,14 +6,19 @@
 
 #include <QAbstractButton>
 #include <QApplication>
+#include <QContextMenuEvent>
+#include <QDialog>
 #include <QHoverEvent>
 #include <QKeyEvent>
 #include <QListWidget>
+#include <QMenu>
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPointer>
+#include <QScopedValueRollback>
 #include <QTabBar>
 #include <QTabWidget>
+#include <QTimer>
 #include <QToolButton>
 
 class DocumentTabs : public QTabWidget
@@ -48,6 +53,19 @@ public:
 	}
 
 	std::function<void(QWidget *, bool)> pinnedChanged;
+	std::function<void()> activated;
+	std::function<void(QWidget *, bool)> transferRequested;
+
+	void setPeer(DocumentTabs *peer) { _peer = peer; }
+
+	void setCommandsActive(bool active)
+	{
+		_commandsActive = active;
+		tabBar()->setProperty("nppInactiveView", !active);
+		tabBar()->update();
+		if (!active)
+			_switcher->hide();
+	}
 
 	bool isPinned(const QWidget *page) const
 	{
@@ -69,7 +87,7 @@ public:
 			return;
 		const int boundary = pinnedCount();
 		page->setProperty(pinnedProperty, pinned);
-		tabBar()->moveTab(from, pinned ? boundary : boundary - 1);
+		moveTab(from, pinned ? boundary : boundary - 1);
 		refreshPin(page);
 		if (pinnedChanged)
 			pinnedChanged(page, pinned);
@@ -82,7 +100,7 @@ public:
 			return;
 		const int boundary = pinnedCount();
 		const bool pinned = isPinned(currentWidget());
-		tabBar()->moveTab(from, std::clamp(target, pinned ? 0 : boundary, pinned ? boundary - 1 : count() - 1));
+		moveTab(from, std::clamp(target, pinned ? 0 : boundary, pinned ? boundary - 1 : count() - 1));
 	}
 
 	bool pinEnabled() const { return _pinEnabled; }
@@ -142,9 +160,28 @@ protected:
 	bool eventFilter(QObject *receiver, QEvent *event) override
 	{
 		const auto type = event->type();
+		const bool focusChanged = type == QEvent::FocusIn && !_reordering && (!_peer || !_peer->_reordering);
+		if (!_commandsActive && activated && (focusChanged || type == QEvent::MouseButtonPress || type == QEvent::ContextMenu))
+		{
+			auto *target = qobject_cast<QWidget *>(receiver);
+			if (target && target->window() == window() && (target == this || isAncestorOf(target)))
+			{
+				activated();
+				// A right click on the already selected tab does not change the
+				// index. Give this view focus before its context menu saves it.
+				if (type != QEvent::FocusIn && currentWidget() && (target == tabBar() || tabBar()->isAncestorOf(target)))
+					currentWidget()->setFocus(Qt::MouseFocusReason);
+			}
+		}
 		if (receiver == tabBar())
 		{
-			if (type == QEvent::HoverMove || type == QEvent::HoverEnter)
+			if (type == QEvent::ContextMenu)
+			{
+				const auto *request = static_cast<QContextMenuEvent *>(event);
+				if (currentWidget() && (request->reason() == QContextMenuEvent::Keyboard || visibleTabAt(request->pos()) >= 0))
+					currentWidget()->setFocus(Qt::MouseFocusReason);
+			}
+			else if (type == QEvent::HoverMove || type == QEvent::HoverEnter)
 				updateHover(visibleTabAt(static_cast<QHoverEvent *>(event)->position().toPoint()));
 			else if (type == QEvent::Leave)
 				updateHover(-1);
@@ -162,11 +199,19 @@ protected:
 			if (target && target != _switcher && !_switcher->isAncestorOf(target))
 				_switcher->hide();
 		}
-		if (type != QEvent::ShortcutOverride && type != QEvent::KeyPress && type != QEvent::KeyRelease)
+		if (!_commandsActive || !isVisible() || (type != QEvent::ShortcutOverride && type != QEvent::KeyPress && type != QEvent::KeyRelease))
 			return false;
 		const auto *target = qobject_cast<QWidget *>(receiver);
-		if (!target || target->window() != window())
+		if (!target)
 			return false;
+		if (target->window() != window())
+		{
+			// Find/Replace is a modeless window owned by the editor. Keep using the
+			// last active view when its text field or the docked search results have focus.
+			const auto *dialog = qobject_cast<QDialog *>(target->window());
+			if (!dialog || dialog->isModal() || !dialog->parentWidget() || dialog->parentWidget()->window() != window())
+				return false;
+		}
 
 		auto *key = static_cast<QKeyEvent *>(event);
 		const auto modifiers = key->modifiers();
@@ -205,10 +250,13 @@ private:
 	// The active document stays first until Ctrl is released and the selection is committed.
 	QList<QWidget *> _history;
 	QListWidget *_switcher;
+	QPointer<DocumentTabs> _peer;
 	QPointer<QWidget> _hovered, _pressed;
 	QPoint _pressPoint;
 	int _previousSwap = -1;
 	bool _dragging = false;
+	bool _commandsActive = true;
+	bool _reordering = false;
 	bool _closeEnabled = true, _pinEnabled = true, _onlyPinned = false, _showInactive = false;
 
 	class TabButton final : public QAbstractButton
@@ -335,6 +383,19 @@ private:
 		repaintButtons(page);
 	}
 
+	void moveTab(int from, int to)
+	{
+		if (from == to)
+			return;
+		// QTabWidget removes and reinserts the page. Qt can focus a widget in
+		// the other view during that interval, even when moving a background tab.
+		const QScopedValueRollback<bool> guard(_reordering, true);
+		const QPointer<QWidget> focused = QApplication::focusWidget();
+		tabBar()->moveTab(from, to);
+		if (focused && focused->isVisible() && QApplication::focusWidget() != focused)
+			focused->setFocus(Qt::OtherFocusReason);
+	}
+
 	int visibleTabAt(const QPoint &pos) const
 	{
 		auto *bar = tabBar();
@@ -343,6 +404,52 @@ private:
 		if (!bar->rect().contains(pos) || qobject_cast<QToolButton *>(bar->childAt(pos)))
 			return -1;
 		return bar->tabAt(pos);
+	}
+
+	// The source bar holds the mouse grab. Look up the actual widget under the
+	// release so a floating dialog over either editor cannot receive a tab.
+	enum class DropTarget { None, OwnEditor, OtherView };
+
+	DropTarget dropTarget(const QPoint &global) const
+	{
+		if (!_peer || !transferRequested)
+			return DropTarget::None;
+		auto *hit = QApplication::widgetAt(global);
+		if (!hit || hit->window() != window())
+			return DropTarget::None;
+		if (currentWidget() && (hit == currentWidget() || currentWidget()->isAncestorOf(hit)))
+			return DropTarget::OwnEditor;
+		if (hit == _peer->tabBar() || _peer->tabBar()->isAncestorOf(hit) ||
+			(_peer->currentWidget() && (hit == _peer->currentWidget() || _peer->currentWidget()->isAncestorOf(hit))))
+			return DropTarget::OtherView;
+		return DropTarget::None;
+	}
+
+	void dropOutside(QPointer<QWidget> page, const QPoint &global, bool clone)
+	{
+		const auto where = dropTarget(global);
+		if (where == DropTarget::None)
+			return;
+		// Let QTabBar finish the native release before reparenting its selected page.
+		QTimer::singleShot(0, this, [this, page, global, clone, where] {
+			if (!page || indexOf(page) < 0 || !transferRequested)
+				return;
+			if (where == DropTarget::OtherView)
+			{
+				transferRequested(page, clone);
+				return;
+			}
+			auto *menu = new QMenu(this);
+			menu->setAttribute(Qt::WA_DeleteOnClose);
+			menu->setObjectName("tabDropMenu");
+			auto *move = menu->addAction(tr("Переместить в Другую Область"));
+			menu->addAction(tr("Дублировать в Другой Области"));
+			connect(menu, &QMenu::triggered, this, [this, page, move](QAction *chosen) {
+				if (page && indexOf(page) >= 0 && transferRequested)
+					transferRequested(page, chosen != move);
+			});
+			menu->popup(global);
+		});
 	}
 
 	bool handleTabMouse(QMouseEvent *mouse)
@@ -362,12 +469,20 @@ private:
 				return true;
 			_dragging = true;
 			setCurrentWidget(_pressed);
+			if (_peer && transferRequested)
+			{
+				const auto where = dropTarget(mouse->globalPosition().toPoint());
+				const auto shape = where != DropTarget::None
+					? (mouse->modifiers().testFlag(Qt::ControlModifier) ? Qt::DragCopyCursor : Qt::DragMoveCursor)
+					: (tabBar()->rect().contains(pos) ? Qt::ArrowCursor : Qt::ForbiddenCursor);
+				tabBar()->setCursor(shape);
+			}
 			const int from = indexOf(_pressed);
 			if (over == from || over < 0)
 				_previousSwap = -1;
 			else if (over != _previousSwap && isPinned(_pressed) == isPinned(widget(over)))
 			{
-				tabBar()->moveTab(from, over);
+				moveTab(from, over);
 				_previousSwap = from;
 			}
 			return true;
@@ -380,7 +495,13 @@ private:
 				return true;
 			}
 			if (mouse->button() == Qt::LeftButton)
+			{
+				if (_dragging && _pressed)
+					dropOutside(_pressed, mouse->globalPosition().toPoint(), mouse->modifiers().testFlag(Qt::ControlModifier));
+				_dragging = false;
 				_pressed.clear();
+				tabBar()->unsetCursor();
+			}
 		}
 		return false;
 	}

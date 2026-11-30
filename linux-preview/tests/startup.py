@@ -2,8 +2,12 @@
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import time
+
+sys.dont_write_bytecode = True
+from x11_keys import native_keycode
 
 preview = Path(__file__).resolve().parents[1]
 work = preview / "work"
@@ -21,7 +25,7 @@ with tempfile.TemporaryDirectory(dir=work) as directory:
             env["DISPLAY"] = ":" + str(int(server.stdout.readline()))
             assert env["DISPLAY"] != os.environ.get("DISPLAY")
 
-            def verify(args, expected):
+            def verify(args, expected, switch="ctrl+Page_Up"):
                 with subprocess.Popen([preview / "run.sh", *args], cwd=root, env=env) as app:
                     def xdo(*args):
                         return subprocess.check_output(["xdotool", *args], env=env, text=True, timeout=10).strip()
@@ -32,7 +36,7 @@ with tempfile.TemporaryDirectory(dir=work) as directory:
                         xdo("windowfocus", "--sync", window)
                         for index, title in enumerate(expected):
                             if index:
-                                xdo("key", "ctrl+Page_Up")
+                                xdo("key", switch)
                             deadline = time.monotonic() + 3
                             while not xdo("getwindowname", window).startswith(title + " — "):
                                 assert time.monotonic() < deadline, (title, xdo("getwindowname", window))
@@ -49,7 +53,10 @@ with tempfile.TemporaryDirectory(dir=work) as directory:
                 '<NotepadPlus><Session activeView="1"><mainView activeIndex="0">'
                 '<File filename="--demo"/></mainView><subView activeIndex="0">'
                 '<File filename="один файл.txt"/></subView></Session></NotepadPlus>', encoding="utf-8")
-            verify(["-nosession", "-openSession", "проект.xml"], [str(root / "один файл.txt"), str(root / "--demo")])
+            # xdotool's keysym lookup can turn F8 into Alt+F8 on the Xvfb keymap.
+            f8 = native_keycode(env["DISPLAY"], 0xFFC5)
+            verify(["-nosession", "-openSession", "проект.xml"],
+                   [str(root / "один файл.txt"), str(root / "--demo")], switch=str(f8))
             (root / "-openSession").write_text("literal filename")
             verify(["-nosession", "--", "-openSession"], [str(root / "-openSession")])
             print("PASS blank startup, demo, relative paths, Unicode, option-like filenames, duplicate tabs and -openSession")

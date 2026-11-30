@@ -27,7 +27,7 @@ void verify()
 		if (auto *main = qobject_cast<QMainWindow *>(widget))
 			window = main;
 	assert(window);
-	auto *tabs = window->findChild<QTabWidget *>();
+	auto *tabs = window->findChild<QTabWidget *>("mainDocumentTabs");
 	assert(tabs && tabs->count() == 2);
 	auto command = [window](int id) {
 		for (auto *a : window->findChildren<QAction *>())

@@ -14,9 +14,11 @@
 class ViewOptions final : public QObject
 {
 public:
-	ViewOptions(UpstreamMenu &menus, QSettings &settings, QTabWidget &tabs) :
-		QObject(&tabs), _menus(menus), _settings(settings), _tabs(tabs)
+	ViewOptions(UpstreamMenu &menus, QSettings &settings, QTabWidget &tabs, QTabWidget *other = nullptr) :
+		QObject(&tabs), _menus(menus), _settings(settings), _views{&tabs}
 	{
+		if (other)
+			_views.append(other);
 		for (const auto &option : options)
 		{
 			auto *action = menus.activate(option.id);
@@ -35,8 +37,9 @@ public:
 				if (option.symbol)
 					setOption(option, show);
 		});
-		for (int i = 0; i < tabs.count(); ++i)
-			attach(*static_cast<ScintillaEditBase *>(tabs.widget(i)));
+		for (auto *view : _views)
+			for (int i = 0; i < view->count(); ++i)
+				attach(*static_cast<ScintillaEditBase *>(view->widget(i)));
 	}
 
 	void attach(ScintillaEditBase &editor)
@@ -79,14 +82,15 @@ private:
 	static constexpr auto languageProperty = "nppViewLanguage";
 	UpstreamMenu &_menus;
 	QSettings &_settings;
-	QTabWidget &_tabs;
+	QList<QTabWidget *> _views;
 
 	void setOption(const Option &option, bool show)
 	{
 		_menus.command(option.id)->setChecked(show);
 		_settings.setValue(option.key, show);
-		for (int i = 0; i < _tabs.count(); ++i)
-			apply(*static_cast<ScintillaEditBase *>(_tabs.widget(i)), option.id, show);
+		for (auto *view : _views)
+			for (int i = 0; i < view->count(); ++i)
+				apply(*static_cast<ScintillaEditBase *>(view->widget(i)), option.id, show);
 	}
 
 	void updateAllChecked()

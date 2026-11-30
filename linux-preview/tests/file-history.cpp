@@ -34,7 +34,7 @@ void verifyHistory()
 			QMetaObject::invokeMethod(dialog, "accept", Qt::DirectConnection);
 		});
 	};
-	auto *tabs = window->findChild<QTabWidget *>();
+	auto *tabs = window->findChild<QTabWidget *>("mainDocumentTabs");
 	auto *restore = action(IDM_FILE_RESTORELASTCLOSEDFILE);
 	assert(restore && restore->shortcut() == QKeySequence("Ctrl+Shift+T"));
 	auto first = [&] { return action(IDM_FILEMENU_LASTONE + 1); };

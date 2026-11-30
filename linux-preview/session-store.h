@@ -1,9 +1,11 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <cstring>
 #include <optional>
+#include <tuple>
 
 #include <fcntl.h>
 #include <sys/file.h>
@@ -42,7 +44,8 @@ public:
 		// An engaged, zero-size value represents an edit deleting the entire text.
 		std::optional<QByteArray> contents;
 	};
-	struct Snapshot { QList<Entry> files; int activeIndex = 0; };
+	struct View { QList<Entry> files; int activeIndex = 0; };
+	struct Snapshot { std::array<View, 2> views; int activeView = 0; };
 
 	explicit SessionStore(const QString &directory) : _root(QDir(directory).absolutePath()), _configured(!directory.isEmpty()) {}
 	SessionStore(const SessionStore &) = delete;
@@ -209,62 +212,80 @@ public:
 	{
 		if (!unchanged(error))
 			return false;
-		if (!validIndex(snapshot.activeIndex, snapshot.files.size()))
+		if (!validIndex(snapshot.activeView, snapshot.views.size()))
 			return invalid(error);
+		QMap<QString, const Entry *> documents;
+		for (const auto &view : snapshot.views)
+		{
+			if (!validIndex(view.activeIndex, view.files.size()))
+				return invalid(error);
+			QSet<QString> ids;
+			for (const auto &entry : view.files)
+			{
+				if (!validEntry(entry) || ids.contains(entry.id))
+					return invalid(error);
+				ids.insert(entry.id);
+				const auto *first = documents.value(entry.id);
+				if (first && (!sameDocument(*first, entry) ||
+					(first->contents && entry.contents && first->contents != entry.contents)))
+					return invalid(error);
+				if (!first || entry.contents)
+					documents.insert(entry.id, &entry);
+			}
+		}
 		QMap<QString, QByteArray> refs;
-		QSet<QString> ids;
+		for (const auto *entry : documents)
+		{
+			if (!entry->dirty)
+				continue;
+			const auto &text = entry->contents;
+			if (text && !text->isValidUtf8())
+				return invalid(error);
+			const auto name = text ? backupName(*text) : _refs.value(entry->id);
+			if (!validName(name))
+			{
+				error = QStringLiteral("Для изменённой вкладки «%1» нет резервного текста.").arg(entry->filename);
+				return false;
+			}
+			if (!ensureBackup(name, text, error))
+				return false;
+			refs.insert(entry->id, name);
+		}
+
 		QByteArray xml;
 		QXmlStreamWriter writer(&xml);
 		writer.setAutoFormatting(true);
 		writer.writeStartDocument();
 		writer.writeStartElement(QStringLiteral("NotepadPlus"));
 		writer.writeStartElement(QStringLiteral("Session"));
-		writer.writeAttribute(QStringLiteral("activeView"), QStringLiteral("0"));
-		writer.writeAttribute(QStringLiteral("linuxSnapshotVersion"), QStringLiteral("1"));
-		writer.writeStartElement(QStringLiteral("mainView"));
-		writer.writeAttribute(QStringLiteral("activeIndex"), QString::number(snapshot.activeIndex));
-		for (const auto &entry : snapshot.files)
+		writer.writeAttribute(QStringLiteral("activeView"), QString::number(snapshot.activeView));
+		writer.writeAttribute(QStringLiteral("linuxSnapshotVersion"), QStringLiteral("2"));
+		for (int i = 0; i < 2; ++i)
 		{
-			if (!validEntry(entry) || ids.contains(entry.id))
-				return invalid(error);
-			ids.insert(entry.id);
-			QByteArray name;
-			if (entry.dirty)
+			const auto &view = snapshot.views[i];
+			writer.writeStartElement(i ? QStringLiteral("subView") : QStringLiteral("mainView"));
+			writer.writeAttribute(QStringLiteral("activeIndex"), QString::number(view.activeIndex));
+			for (const auto &entry : view.files)
 			{
-				const auto &text = entry.contents;
-				if (text && !text->isValidUtf8())
-					return invalid(error);
-				name = text ? backupName(*text) : _refs.value(entry.id);
-				if (!validName(name))
-				{
-					error = QStringLiteral("Для изменённой вкладки «%1» нет резервного текста.").arg(entry.filename);
-					return false;
-				}
-				if (!ensureBackup(name, text, error))
-					return false;
-				refs.insert(entry.id, name);
+				NppSession::File file = entry;
+				auto &a = file.extraAttributes;
+				a["linuxId"] = entry.id;
+				a["linuxKind"] = QString::number(static_cast<int>(entry.kind));
+				a["linuxNumber"] = QString::number(entry.number);
+				a["linuxLanguage"] = QString::number(entry.language);
+				a["linuxCurrentEncoding"] = QString::number(entry.currentEncoding);
+				a["linuxSavedEncoding"] = QString::number(entry.savedEncoding);
+				a["linuxEolMode"] = QString::number(entry.eolMode);
+				a["linuxEndings"] = entry.endings;
+				a["linuxManualLanguage"] = entry.manualLanguage ? "yes" : "no";
+				a["linuxDirty"] = entry.dirty ? "yes" : "no";
+				a["linuxTextDirty"] = entry.textDirty ? "yes" : "no";
+				a["linuxDiskStamp"] = entry.diskStamp;
+				a["backupFilePath"] = QString::fromLatin1(refs.value(entry.id));
+				NppSession::writeFile(writer, file);
 			}
-			NppSession::File file = entry;
-			auto &a = file.extraAttributes;
-			a["linuxId"] = entry.id;
-			a["linuxKind"] = QString::number(static_cast<int>(entry.kind));
-			a["linuxNumber"] = QString::number(entry.number);
-			a["linuxLanguage"] = QString::number(entry.language);
-			a["linuxCurrentEncoding"] = QString::number(entry.currentEncoding);
-			a["linuxSavedEncoding"] = QString::number(entry.savedEncoding);
-			a["linuxEolMode"] = QString::number(entry.eolMode);
-			a["linuxEndings"] = entry.endings;
-			a["linuxManualLanguage"] = entry.manualLanguage ? "yes" : "no";
-			a["linuxDirty"] = entry.dirty ? "yes" : "no";
-			a["linuxTextDirty"] = entry.textDirty ? "yes" : "no";
-			a["linuxDiskStamp"] = entry.diskStamp;
-			a["backupFilePath"] = QString::fromLatin1(name);
-			NppSession::writeFile(writer, file);
+			writer.writeEndElement();
 		}
-		writer.writeEndElement(); // mainView
-		writer.writeStartElement(QStringLiteral("subView"));
-		writer.writeAttribute(QStringLiteral("activeIndex"), QStringLiteral("0"));
-		writer.writeEndElement();
 		writer.writeEndElement(); // Session
 		writer.writeEndElement(); // NotepadPlus
 		writer.writeEndDocument();
@@ -362,6 +383,15 @@ private:
 	{
 		error = QStringLiteral("Некорректные данные автосессии.");
 		return false;
+	}
+	static bool sameDocument(const Entry &a, const Entry &b)
+	{
+		// These fields describe one logical buffer; caret, scroll and folds belong to each view.
+		const auto fields = [](const Entry &e) {
+			return std::tie(e.filename, e.kind, e.number, e.language, e.currentEncoding, e.savedEncoding,
+				e.eolMode, e.endings, e.manualLanguage, e.dirty, e.textDirty, e.diskStamp);
+		};
+		return fields(a) == fields(b);
 	}
 	static bool validIndex(int index, qsizetype count) { return count ? index >= 0 && index < count : index == 0; }
 	static bool validEntry(const Entry &e)
@@ -666,73 +696,97 @@ inline bool SessionStore::decode(const QByteArray &xml, Snapshot &out, QMap<QStr
 	QXmlStreamReader reader(xml);
 	Snapshot result;
 	QMap<QString, QByteArray> backups;
-	QSet<QString> ids;
+	QMap<QString, qsizetype> mainEntries;
 	auto reject = [&] {
 		error = reader.hasError() ? QStringLiteral("Ошибка XML, строка %1: %2").arg(reader.lineNumber()).arg(reader.errorString())
 			: QStringLiteral("Неверная структура файла автосессии.");
 		return false;
 	};
 	if (!reader.readNextStartElement() || reader.name() != QLatin1String("NotepadPlus") ||
-		!reader.readNextStartElement() || reader.name() != QLatin1String("Session") ||
-		reader.attributes().value("linuxSnapshotVersion") != QLatin1String("1") ||
-		!reader.readNextStartElement() || reader.name() != QLatin1String("mainView"))
+		!reader.readNextStartElement() || reader.name() != QLatin1String("Session"))
 		return reject();
-	bool valid = false;
-	result.activeIndex = reader.attributes().value("activeIndex").toInt(&valid);
-	if (!valid)
+	const auto version = reader.attributes().value("linuxSnapshotVersion").toString();
+	if (version != QLatin1String("1") && version != QLatin1String("2"))
 		return reject();
-	while (reader.readNextStartElement())
+	bool valid = true;
+	if (version == QLatin1String("2"))
 	{
-		if (reader.name() != QLatin1String("File"))
+		result.activeView = reader.attributes().value("activeView").toInt(&valid);
+		if (!valid || !validIndex(result.activeView, result.views.size()))
 			return reject();
-		Entry entry;
-		NppSession::readFile(reader, entry);
-		auto &a = entry.extraAttributes;
-		auto integer = [&](const char *key) {
-			bool ok = false;
-			const int number = a.take(QLatin1String(key)).toInt(&ok);
-			valid &= ok;
-			return number;
-		};
-		auto flag = [&](const char *key) {
-			const auto value = a.take(QLatin1String(key));
-			valid &= value == QLatin1String("yes") || value == QLatin1String("no");
-			return value == QLatin1String("yes");
-		};
-		entry.id = a.take("linuxId");
-		entry.kind = static_cast<Kind>(integer("linuxKind"));
-		entry.number = integer("linuxNumber");
-		entry.language = integer("linuxLanguage");
-		entry.currentEncoding = integer("linuxCurrentEncoding");
-		entry.savedEncoding = integer("linuxSavedEncoding");
-		entry.eolMode = integer("linuxEolMode");
-		entry.endings = a.take("linuxEndings");
-		entry.diskStamp = a.take("linuxDiskStamp");
-		entry.manualLanguage = flag("linuxManualLanguage");
-		entry.dirty = flag("linuxDirty");
-		entry.textDirty = flag("linuxTextDirty");
-		const auto name = a.take("backupFilePath").toLatin1();
-		if (!valid || reader.hasError() || !validEntry(entry) || ids.contains(entry.id) || entry.dirty == name.isEmpty())
-			return reject();
-		ids.insert(entry.id);
-		if (entry.dirty)
-		{
-			QByteArray text;
-			if (!readBackup(name, text, error))
-				return false;
-			entry.contents = std::move(text);
-			backups.insert(entry.id, name);
-		}
-		result.files.append(std::move(entry));
 	}
-	// Only one main view is supported for private snapshots. Do not silently
-	// discard another view or unexpected document lists in a damaged manifest.
-	if (!reader.readNextStartElement() || reader.name() != QLatin1String("subView") ||
-		reader.readNextStartElement() || reader.readNextStartElement() || reader.readNextStartElement())
+	for (int i = 0; i < 2; ++i)
+	{
+		if (!reader.readNextStartElement() || reader.name() != (i ? QLatin1String("subView") : QLatin1String("mainView")))
+			return reject();
+		auto &view = result.views[i];
+		const bool legacySub = i && version == QLatin1String("1");
+		if (!legacySub)
+			view.activeIndex = reader.attributes().value("activeIndex").toInt(&valid);
+		if (!valid)
+			return reject();
+		QSet<QString> ids;
+		while (reader.readNextStartElement())
+		{
+			if (legacySub || reader.name() != QLatin1String("File"))
+				return reject();
+			Entry entry;
+			NppSession::readFile(reader, entry);
+			auto &a = entry.extraAttributes;
+			auto integer = [&](const char *key) {
+				bool ok = false;
+				const int number = a.take(QLatin1String(key)).toInt(&ok);
+				valid &= ok;
+				return number;
+			};
+			auto flag = [&](const char *key) {
+				const auto value = a.take(QLatin1String(key));
+				valid &= value == QLatin1String("yes") || value == QLatin1String("no");
+				return value == QLatin1String("yes");
+			};
+			entry.id = a.take("linuxId");
+			entry.kind = static_cast<Kind>(integer("linuxKind"));
+			entry.number = integer("linuxNumber");
+			entry.language = integer("linuxLanguage");
+			entry.currentEncoding = integer("linuxCurrentEncoding");
+			entry.savedEncoding = integer("linuxSavedEncoding");
+			entry.eolMode = integer("linuxEolMode");
+			entry.endings = a.take("linuxEndings");
+			entry.diskStamp = a.take("linuxDiskStamp");
+			entry.manualLanguage = flag("linuxManualLanguage");
+			entry.dirty = flag("linuxDirty");
+			entry.textDirty = flag("linuxTextDirty");
+			const auto name = a.take("backupFilePath").toLatin1();
+			if (!valid || reader.hasError() || !validEntry(entry) || ids.contains(entry.id) || entry.dirty == name.isEmpty())
+				return reject();
+			ids.insert(entry.id);
+			if (i && mainEntries.contains(entry.id))
+			{
+				const auto &first = result.views[0].files.at(mainEntries.value(entry.id));
+				if (!sameDocument(entry, first) || name != backups.value(entry.id))
+					return reject();
+				entry.contents = first.contents;
+			}
+			else if (entry.dirty)
+			{
+				QByteArray text;
+				if (!readBackup(name, text, error))
+					return false;
+				entry.contents = std::move(text);
+				backups.insert(entry.id, name);
+			}
+			if (!i)
+				mainEntries.insert(entry.id, view.files.size());
+			view.files.append(std::move(entry));
+		}
+		if (!validIndex(view.activeIndex, view.files.size()))
+			return reject();
+	}
+	if (reader.readNextStartElement() || reader.readNextStartElement())
 		return reject();
 	while (!reader.atEnd())
 		reader.readNext();
-	if (reader.hasError() || !validIndex(result.activeIndex, result.files.size()))
+	if (reader.hasError())
 		return reject();
 	out = std::move(result);
 	refs = std::move(backups);

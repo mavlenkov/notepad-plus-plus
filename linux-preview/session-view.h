@@ -45,14 +45,18 @@ inline void capture(const ScintillaEditBase &page, NppSession::File &file)
 			file.folds.append(line);
 }
 
-inline void restore(ScintillaEditBase &page, const NppSession::File &file)
+inline void restore(ScintillaEditBase &page, const NppSession::File &file, bool restoreDocument = true)
 {
 	const auto lines = page.send(SCI_GETLINECOUNT);
 	page.send(SCI_SETWRAPMODE, file.wordWrap ? SC_WRAP_WORD : SC_WRAP_NONE);
-	page.send(SCI_MARKERDELETEALL, NppBookmarks::marker);
-	for (auto line : file.marks)
-		if (line >= 0 && line < lines)
-			NppBookmarks::set(page, line);
+	if (restoreDocument)
+	{
+		page.send(SCI_MARKERDELETEALL, NppBookmarks::marker);
+		for (auto line : file.marks)
+			if (line >= 0 && line < lines)
+				NppBookmarks::set(page, line);
+		page.send(SCI_SETREADONLY, file.userReadOnly);
+	}
 	if (!page.send(SCI_GETALLLINESVISIBLE))
 		page.send(SCI_FOLDALL, SC_FOLDACTION_EXPAND);
 	if (!file.folds.isEmpty())
@@ -89,6 +93,5 @@ inline void restore(ScintillaEditBase &page, const NppSession::File &file)
 		}, Qt::SingleShotConnection);
 		page.send(SCI_SCROLLVERTICAL, top, file.offset);
 	}
-	page.send(SCI_SETREADONLY, file.userReadOnly);
 }
 }

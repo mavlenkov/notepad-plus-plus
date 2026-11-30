@@ -167,6 +167,14 @@ public:
 		endResetModel();
 	}
 
+	void rebindDocument(QWidget *previous, QWidget *next)
+	{
+		for (auto &group : _groups)
+			for (auto &file : group->files)
+				if (file->document == previous)
+					file->document = next;
+	}
+
 	QModelIndex adjacent(const QModelIndex &from, bool backwards) const
 	{
 		const int count = rowCount();
@@ -261,6 +269,7 @@ public:
 class SearchResults final : public QDockWidget
 {
 public:
+	void rebindDocument(QWidget *previous, QWidget *next) { _model.rebindDocument(previous, next); }
 	using Navigate = std::function<void(QWidget *, const QString &, qintptr, qintptr)>;
 
 	SearchResults(QWidget *parent, Navigate navigate) :

@@ -149,38 +149,45 @@ inline int detect(const QString &path, const QByteArray &firstLine = {})
 	return IDM_LANG_TEXT;
 }
 
-inline bool apply(ScintillaEditBase &editor, int command)
+inline bool apply(ScintillaEditBase &editor, int command, bool sharedLexer = false)
 {
 	using namespace Detail;
 	const auto *lang = definition(command);
 	if (!lang)
 		return false;
-	auto *lexer = CreateLexer(lang->lexer);
-	if (!lexer)
-		return false;
-	editor.send(SCI_SETILEXER, 0, reinterpret_cast<intptr_t>(lexer));
+	if (!sharedLexer)
+	{
+		auto *lexer = CreateLexer(lang->lexer);
+		if (!lexer)
+			return false;
+		editor.send(SCI_SETILEXER, 0, reinterpret_cast<intptr_t>(lexer));
+		for (const auto &item : lang->settings.in(properties))
+			editor.sends(SCI_SETPROPERTY, reinterpret_cast<uintptr_t>(item.name), item.value);
+	}
 
 	editor.send(SCI_SETCHARSDEFAULT);
 	if (*lang->wordChars)
 		editor.sends(SCI_SETWORDCHARS, 0, lang->wordChars);
-	for (const auto &item : lang->settings.in(properties))
-		editor.sends(SCI_SETPROPERTY, reinterpret_cast<uintptr_t>(item.name), item.value);
 
 	std::array<int, STYLE_MAX + 1> styleIds;
 	std::iota(styleIds.begin(), styleIds.end(), 0);
 	for (const auto &group : lang->substyles.in(groups))
 	{
-		const auto actual = editor.send(SCI_ALLOCATESUBSTYLES, group.base, group.count);
+		const auto actual = sharedLexer ? editor.send(SCI_GETSUBSTYLESSTART, group.base) :
+			editor.send(SCI_ALLOCATESUBSTYLES, group.base, group.count);
 		if (actual >= 0)
 			for (int i = 0; i < group.count; ++i)
 				styleIds[group.first + i] = static_cast<int>(actual) + i;
 	}
-	for (const auto &list : lang->keywords.in(wordLists))
+	if (!sharedLexer)
 	{
-		if (list.slot >= 128)
-			editor.sends(SCI_SETIDENTIFIERS, styleIds[list.slot], list.words);
-		else
-			editor.sends(SCI_SETKEYWORDS, list.slot, list.words);
+		for (const auto &list : lang->keywords.in(wordLists))
+		{
+			if (list.slot >= 128)
+				editor.sends(SCI_SETIDENTIFIERS, styleIds[list.slot], list.words);
+			else
+				editor.sends(SCI_SETKEYWORDS, list.slot, list.words);
+		}
 	}
 
 	const bool dark = editor.palette().color(QPalette::Base).lightness() < 128;
@@ -201,8 +208,11 @@ inline bool apply(ScintillaEditBase &editor, int command)
 	for (const int id : lang->eol.in(filled))
 		editor.send(SCI_STYLESETEOLFILLED, id, true);
 
-	editor.send(SCI_CLEARDOCUMENTSTYLE);
-	editor.send(SCI_COLOURISE, 0, -1);
+	if (!sharedLexer)
+	{
+		editor.send(SCI_CLEARDOCUMENTSTYLE);
+		editor.send(SCI_COLOURISE, 0, -1);
+	}
 	return true;
 }
 }

@@ -26,7 +26,7 @@ void verify()
 		if (auto *main = qobject_cast<QMainWindow *>(w))
 			window = main;
 	assert(window);
-	auto *tabs = window->findChild<QTabWidget *>();
+	auto *tabs = window->findChild<QTabWidget *>("mainDocumentTabs");
 	auto *bar = tabs->tabBar();
 	auto *menu = tabs->findChild<QMenu *>("tabContext");
 	assert(menu && tabs->currentIndex() == 1 && menu->actions().size() == 17);

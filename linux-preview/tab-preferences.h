@@ -11,8 +11,10 @@
 class TabPreferences
 {
 public:
-	TabPreferences(QSettings &settings, DocumentTabs &tabs) : _settings(settings), _tabs(tabs)
+	TabPreferences(QSettings &settings, DocumentTabs &tabs, DocumentTabs *other = nullptr) : _settings(settings), _views{&tabs}
 	{
+		if (other)
+			_views.append(other);
 		applyDrag();
 		applyAppearance();
 		applyButtons();
@@ -80,18 +82,25 @@ private:
 	static constexpr Setting inactiveButtons{"TabBar/buttonsOninactiveTabs", false};
 
 	QSettings &_settings;
-	DocumentTabs &_tabs;
+	QList<DocumentTabs *> _views;
 
 	bool value(Setting option) const { return _settings.value(option.key, option.defaultValue).toBool(); }
 
-	void applyDrag() { _tabs.setMovable(value(dragAndDrop)); }
+	void applyDrag()
+	{
+		for (auto *tabs : _views)
+			tabs->setMovable(value(dragAndDrop));
+	}
 
 	void applyAppearance()
 	{
-		auto *bar = _tabs.tabBar();
-		bar->setProperty("nppDrawTabTopBar", value(drawTopBar));
-		bar->setProperty("nppDrawInactiveTab", value(drawInactive));
-		bar->update();
+		for (auto *tabs : _views)
+		{
+			auto *bar = tabs->tabBar();
+			bar->setProperty("nppDrawTabTopBar", value(drawTopBar));
+			bar->setProperty("nppDrawInactiveTab", value(drawInactive));
+			bar->update();
+		}
 	}
 
 	void applyButtons()
@@ -104,6 +113,7 @@ private:
 			inactive = false;
 			_settings.setValue(inactiveButtons.key, false);
 		}
-		_tabs.setButtonOptions(close, pin, value(onlyPinned), inactive);
+		for (auto *tabs : _views)
+			tabs->setButtonOptions(close, pin, value(onlyPinned), inactive);
 	}
 };
