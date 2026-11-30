@@ -41,7 +41,7 @@ int main(int argc, char **argv)
     <File firstVisibleLine="42" xOffset="19" scrollWidth="314" startPos="5000000000" endPos="7"
           selMode="1" offset="3" wrapCount="4" lang="C++" encoding="1251" userReadOnly="yes"
           filename="C:\Users\Тест\A &amp; Б.cpp" backupFilePath="Z:\NoMount\backup"
-          mapFirstVisibleDisplayLine="12" tabPinned="yes" wordWrap="yes" linuxCustom="данные">
+          mapFirstVisibleDisplayLine="12" tabPinned="yes" tabColourId="4" wordWrap="yes" linuxCustom="данные">
       <Mark line="0"/><Fold line="3"/><Mark line="8"/><Fold line="11"/>
       <Mark line="-1"/><Fold line="overflow"/><Future><Mark line="99"/></Future>
     </File>
@@ -68,11 +68,12 @@ int main(int argc, char **argv)
 		"zero-based marks/folds, ignored invalid lines and unknown subtrees");
 	require(file.extraAttributes.value("backupFilePath") == QStringLiteral(R"(Z:\NoMount\backup)")
 		&& file.extraAttributes.value("mapFirstVisibleDisplayLine") == "12"
-		&& file.extraAttributes.value("tabPinned") == "yes" && file.extraAttributes.value("linuxCustom") == "данные",
+		&& file.extraAttributes.value("linuxCustom") == "данные" && file.tabPinned && file.tabColourId == 4,
 		"preserve inert upstream and Linux-specific attributes");
 	const auto &second = doc.mainView.files[1];
 	require(second.filename == doc.subView.files.first().filename && second.scrollWidth == 1 && second.encoding == -1
-		&& !second.wordWrap && !second.userReadOnly && !second.endPos && doc.subView.files.first().endPos == 16,
+		&& !second.wordWrap && !second.userReadOnly && !second.tabPinned && second.tabColourId == -1
+		&& !second.endPos && doc.subView.files.first().endPos == 16,
 		"clones have independent view positions, omitted optional fields have native defaults");
 	require(doc.fileBrowser && doc.fileBrowser->selected == QStringLiteral(R"(C:\Каталог\src)")
 		&& doc.fileBrowser->roots.size() == 1 && doc.fileBrowser->roots.first().expanded == QStringList{doc.fileBrowser->selected},
@@ -84,9 +85,22 @@ int main(int argc, char **argv)
 	require(read(exported, restored).isEmpty() && restored.mainView.files.first().filename == file.filename
 		&& restored.mainView.files.first().marks == file.marks && restored.mainView.files.first().folds == file.folds
 		&& restored.mainView.files.first().extraAttributes == file.extraAttributes
+		&& restored.mainView.files.first().tabPinned && restored.mainView.files.first().tabColourId == 4
 		&& restored.subView.files.first().endPos == 16, "round-trip ordered files and extra attributes");
 	require(initial.contains("encoding=\"UTF-8\"") && initial.contains("Тест") && initial.contains("&amp;"),
 		"UTF-8 declaration, literal Unicode and XML escaping");
+	require(initial.contains("tabPinned=\"yes\"") && initial.contains("tabPinned=\"no\"") &&
+		initial.contains("tabColourId=\"4\"") && initial.contains("tabColourId=\"-1\""), "write native pin and colour attributes");
+
+	for (int id = -2; id <= 5; ++id)
+	{
+		const auto input = QByteArray("<File filename=\"a\" tabPinned=\"true\" tabColourId=\"") + QByteArray::number(id) + "\"/>";
+		QXmlStreamReader xml(input);
+		File parsed;
+		const auto expected = id < 0 || id >= 5 ? -1 : id;
+		require(xml.readNextStartElement() && readFile(xml, parsed) && !parsed.tabPinned && parsed.tabColourId == expected,
+			"five zero-based colour IDs, unknown colours unset, pin uses native yes/no");
+	}
 
 	QByteArray sequence;
 	QXmlStreamWriter writer(&sequence);

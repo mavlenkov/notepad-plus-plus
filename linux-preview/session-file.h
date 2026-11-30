@@ -20,8 +20,8 @@ struct File
 {
 	QString filename, lang;
 	qint64 firstVisibleLine = 0, startPos = 0, endPos = 0, xOffset = 0, scrollWidth = 1, offset = 0, wrapCount = 0;
-	int selMode = 0, encoding = -1;
-	bool userReadOnly = false, wordWrap = false;
+	int selMode = 0, encoding = -1, tabColourId = -1;
+	bool userReadOnly = false, wordWrap = false, tabPinned = false;
 	QList<qint64> marks, folds;
 	QMap<QString, QString> extraAttributes;
 };
@@ -78,6 +78,8 @@ inline int smallInteger(const QString &value, int fallback = 0)
 	const auto number = value.toInt(&ok);
 	return ok ? number : fallback;
 }
+
+inline int tabColour(int id) { return id >= 0 && id < 5 ? id : -1; }
 }
 
 // The reader enters on <File> and leaves on </File>. Extra attributes are data,
@@ -110,8 +112,10 @@ inline bool readFile(QXmlStreamReader &xml, File &output)
 	file.wrapCount = Detail::integer(attrs.take("wrapCount"));
 	file.selMode = Detail::smallInteger(attrs.take("selMode"));
 	file.encoding = Detail::smallInteger(attrs.take("encoding"), -1);
+	file.tabColourId = Detail::tabColour(Detail::smallInteger(attrs.take("tabColourId"), -1));
 	file.userReadOnly = attrs.take("userReadOnly") == QLatin1String("yes");
 	file.wordWrap = attrs.take("wordWrap") == QLatin1String("yes");
+	file.tabPinned = attrs.take("tabPinned") == QLatin1String("yes");
 	while (xml.readNextStartElement())
 	{
 		const auto name = xml.qualifiedName();
@@ -144,8 +148,10 @@ inline void writeFile(QXmlStreamWriter &xml, const File &file)
 	attrs.insert("wrapCount", QString::number(file.wrapCount));
 	attrs.insert("selMode", QString::number(file.selMode));
 	attrs.insert("encoding", QString::number(file.encoding));
+	attrs.insert("tabColourId", QString::number(Detail::tabColour(file.tabColourId)));
 	attrs.insert("userReadOnly", file.userReadOnly ? "yes" : "no");
 	attrs.insert("wordWrap", file.wordWrap ? "yes" : "no");
+	attrs.insert("tabPinned", file.tabPinned ? "yes" : "no");
 	for (auto attr = attrs.cbegin(); attr != attrs.cend(); ++attr)
 		xml.writeAttribute(attr.key(), attr.value());
 	const auto writeLines = [&](const QString &name, const QList<qint64> &lines) {

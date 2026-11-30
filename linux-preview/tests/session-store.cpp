@@ -42,6 +42,8 @@ Snapshot sample(const QString &source)
 	named.filename = source;
 	named.lang = "Rust";
 	named.language = 77;
+	named.tabPinned = true;
+	named.tabColourId = 0;
 	named.diskStamp = "inode:size:mtime:ctime";
 	named.marks = {1, 3};
 	named.folds = {2};
@@ -54,6 +56,7 @@ Snapshot sample(const QString &source)
 	draft.manualLanguage = true;
 	draft.dirty = draft.textDirty = true;
 	draft.eolMode = 0;
+	draft.tabColourId = 4;
 	draft.endings = "CRLF";
 	draft.startPos = 9;
 	draft.endPos = 1;
@@ -105,10 +108,11 @@ void metadata(const QString &dir, const QString &source)
 		Snapshot loaded;
 		check(restore.open(loaded, err) == Status::Loaded && restore.writable(), err);
 		const auto &a = loaded.files[0], &b = loaded.files[1];
-		check(loaded.files.size() == 2 && loaded.activeIndex == 1 && a.filename == source && !a.contents &&
+		check(loaded.files.size() == 2 && loaded.activeIndex == 1 && a.filename == source && !a.contents && a.tabPinned && a.tabColourId == 0 &&
 			a.marks == QList<qint64>{1,3} && a.folds == QList<qint64>{2} && a.diskStamp == "inode:size:mtime:ctime" && a.lang == "Rust", "named document metadata");
 		check(b.kind == SessionStore::Kind::Untitled && b.number == 4 && b.contents == snapshot.files[1].contents &&
-			b.textDirty && b.dirty && b.manualLanguage && b.startPos == 9 && b.endPos == 1 && b.firstVisibleLine == 2 &&
+			b.textDirty && b.dirty && b.manualLanguage && !b.tabPinned && b.tabColourId == 4 &&
+			b.startPos == 9 && b.endPos == 1 && b.firstVisibleLine == 2 &&
 			b.xOffset == 12 && b.currentEncoding == 2 && b.savedEncoding == 3 && b.endings == "CRLF" && b.eolMode == 0, "draft metadata");
 		// Zero-length edited buffers still carry a backup. Removed entries cease to
 		// protect generations only after both current and previous manifests rotate.
