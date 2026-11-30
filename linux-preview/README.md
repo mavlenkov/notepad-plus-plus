@@ -57,9 +57,18 @@
 
 ## Сборка и рабочие файлы
 
-Для сборки нужны Bash, Python 3.9 или новее, Rust с поддержкой edition 2024, компилятор C++17, GNU Make, `flock`, `pkg-config`, Qt 6 Widgets, Core5Compat и инструменты Qt 6 `qmake` и `rcc`. При первом запуске скрипт собирает библиотеки. Чтобы пересобрать движки после изменения их исходников, выполни `./linux-preview/build-engines.sh`.
+Для сборки нужны Bash, Python 3.9 или новее, Rust с поддержкой edition 2024, компилятор C++17, GNU Make, `flock`, `pkg-config` и файлы разработки Qt 6 Widgets и Core5Compat. На ALT Linux пакеты `qt6-base-devel` и `qt6-5compat-devel` предоставляют заголовки, модули qmake и инструменты `qmake-qt6` и `rcc`.
 
-Сборочные файлы и результаты проверок находятся в `linux-preview/work/`. Диалог открытия файлов KDE использует штатный временный каталог графического сеанса для связи со своими службами. На этой машине в `work/` также находятся предыдущий эксперимент в `previous/` и [снимок первого окна](work/preview.png). Для локальной сборки Qt 6.11.2 скрипт может использовать сохранённые в `previous/qt-compat/` заголовки Core5Compat. Лексер пользовательских языков (UDL) исключён из этой сборки из-за зависимости от Win32.
+Из корня репозитория выполни `./linux-preview/run.sh --build-only`. При первой сборке скрипт компилирует Scintilla и Lexilla. После изменения их исходников запусти `./linux-preview/build-engines.sh`, затем `./linux-preview/run.sh`. Пользовательский лексер UDL требует Win32. Сборочные файлы и результаты проверок сохраняются в `linux-preview/work/`. Диалоги KDE используют временный каталог графического сеанса для связи со службами рабочего стола.
+
+Если библиотека Core5Compat уже установлена, заголовки можно взять из пакета разработки той же версии Qt. Например, распакуй ALT RPM в каталог проекта и передай путь к папке с `QTextCodec`.
+
+```bash
+sdk="$PWD/linux-preview/work/qt-sdk"
+mkdir -p -- "$sdk"
+rpm2cpio /путь/к/qt6-5compat-devel.rpm | (cd -- "$sdk" && cpio -idm --quiet)
+NPP_QT_CORE5COMPAT_INCLUDE="$sdk/usr/include/qt6/QtCore5Compat" ./linux-preview/run.sh --build-only
+```
 
 ## Проверки
 

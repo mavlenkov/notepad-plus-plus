@@ -16,17 +16,24 @@ if ! qmake=$(command -v qmake6 || command -v qmake-qt6); then
 	exit 1
 fi
 
-cd -- "$build/qt"
 qt_args=()
-qt_modules=$("$qmake" -query QT_INSTALL_ARCHDATA)/mkspecs/modules
-headers="$preview/work/previous/qt-compat"
-if [[ ! -f "$qt_modules/qt_lib_core5compat.pri" && -f "$headers/QTextCodec" &&
-	$("$qmake" -query QT_VERSION) == 6.11.2 ]]; then
-	# The initial ALT Linux probe kept the matching public headers alongside its binaries.
-	ln -sfnT -- "$headers" qt5-headers
-	qt_args=('QT -= core5compat' 'INCLUDEPATH += $$quote($$OUT_PWD/qt5-headers)' 'LIBS += -l:libQt6Core5Compat.so.6')
+if [[ -n ${NPP_QT_CORE5COMPAT_INCLUDE:-} ]]; then
+	if [[ ! -r "$NPP_QT_CORE5COMPAT_INCLUDE/QTextCodec" ]]; then
+		printf 'Expected QTextCodec in NPP_QT_CORE5COMPAT_INCLUDE=%s\n' "$NPP_QT_CORE5COMPAT_INCLUDE" >&2
+		exit 1
+	fi
+	if [[ ! -r "$("$qmake" -query QT_INSTALL_LIBS)/libQt6Core5Compat.so.6" ]]; then
+		printf 'Missing libQt6Core5Compat.so.6 for %s\n' "$qmake" >&2
+		exit 1
+	fi
+	headers=$(cd -- "$NPP_QT_CORE5COMPAT_INCLUDE" && pwd)
+	mkdir -p -- "$build/qt/compat-sdk"
+	ln -sfnT -- "$headers" "$build/qt/compat-sdk/QtCore5Compat"
+	qt_args=('QT -= core5compat' 'INCLUDEPATH += $$quote($$OUT_PWD/compat-sdk/QtCore5Compat) $$quote($$OUT_PWD/compat-sdk)'
+		'LIBS += $$quote($$[QT_INSTALL_LIBS]/libQt6Core5Compat.so.6)')
 fi
 
+cd -- "$build/qt"
 ln -sfnT -- "$repo/boostregex" boostregex
 "$qmake" "$repo/scintilla/qt/ScintillaEditBase/ScintillaEditBase.pro" -after \
 	'DESTDIR = ../lib' 'QMAKE_CXXFLAGS_RELEASE = -O0' 'QMAKE_CXXFLAGS += -include stdint.h' \
