@@ -52,6 +52,7 @@ mkdir -p -- "$work/tmp"
         "$preview/bookmarks.h" -nt "$bridge" || "$preview/editor-status.h" -nt "$bridge" || "$preview/folding.h" -nt "$bridge" || "$preview/recent-files.h" -nt "$bridge" || "$repo/PowerEditor/src/rgba_icons.h" -nt "$bridge" ||
         "$preview/navigation.h" -nt "$bridge" || "$preview/editor-toolbar.h" -nt "$bridge" || "$work/toolbar-data.inc" -nt "$bridge" || "$preview/edit-commands.h" -nt "$bridge" ||
         "$preview/line-sort.h" -nt "$bridge" || "$preview/locale-sort.h" -nt "$bridge" ||
+        "$preview/column-edit.h" -nt "$bridge" || "$preview/column-dialog.h" -nt "$bridge" ||
         "$preview/languages.h" -nt "$bridge" || "$work/language-data.inc" -nt "$bridge" ||
         "$preview/upstream-menu.h" -nt "$bridge" || "$preview/tab-context.h" -nt "$bridge" || "$work/tab-context.inc" -nt "$bridge" || "$menu_data" -nt "$bridge" || "$repo/PowerEditor/src/menuCmdID.h" -nt "$bridge" ||
         "$tab_icons" -nt "$bridge" || "$scih" -nt "$bridge" || "$lexh" -nt "$bridge" || "$0" -nt "$bridge" ]]; then

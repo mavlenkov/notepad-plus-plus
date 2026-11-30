@@ -30,6 +30,77 @@ struct Range
 	sptr_t end;
 };
 
+struct BeginEndSelection
+{
+	int command = 0;
+	sptr_t anchor = 0;
+
+	void toggle(ScintillaEditBase &editor, int id)
+	{
+		const auto caret = editor.send(SCI_GETCURRENTPOS);
+		if (!command)
+		{
+			anchor = caret;
+			command = id;
+			return;
+		}
+		const bool rectangle = id == IDM_EDIT_BEGINENDSELECT_COLUMNMODE;
+		editor.send(SCI_CHANGESELECTIONMODE, rectangle ? SC_SEL_RECTANGLE : SC_SEL_STREAM);
+		editor.send(rectangle ? SCI_SETANCHOR : SCI_SETSEL, std::min(anchor, editor.send(SCI_GETLENGTH)), caret);
+		command = 0;
+	}
+
+	void modified(bool inserted, sptr_t position, sptr_t length)
+	{
+		// The upstream view leaves the marker fixed for edits immediately before it.
+		if (command && position < anchor - 1)
+			anchor = inserted ? anchor + length : std::max(position, anchor - length);
+	}
+};
+
+// Scintilla normally protects line endings when there are multiple carets.
+// Notepad++ permits Delete to join lines at stream carets and protects column blocks.
+inline bool deleteAtLineEnds(ScintillaEditBase &editor, bool rectangle)
+{
+	const auto count = editor.send(SCI_GETSELECTIONS);
+	if (count < 2 || editor.send(SCI_GETREADONLY))
+		return false;
+	const auto length = editor.send(SCI_GETLENGTH);
+	std::vector<sptr_t> atEnd;
+	for (sptr_t i = 0; i < count; ++i)
+	{
+		const auto pos = editor.send(SCI_GETSELECTIONNSTART, i);
+		if (pos == editor.send(SCI_GETSELECTIONNEND, i) && pos < length &&
+			pos == editor.send(SCI_GETLINEENDPOSITION, editor.send(SCI_LINEFROMPOSITION, pos)))
+			atEnd.push_back(i);
+	}
+	if (atEnd.empty())
+		return false;
+	if (static_cast<sptr_t>(atEnd.size()) < count)
+		editor.send(SCI_CLEAR);
+	if (!rectangle)
+	{
+		editor.send(SCI_BEGINUNDOACTION);
+		for (auto i : atEnd)
+		{
+			if (i >= editor.send(SCI_GETSELECTIONS))
+				continue;
+			const auto pos = editor.send(SCI_GETSELECTIONNSTART, i);
+			const auto line = editor.send(SCI_LINEFROMPOSITION, pos);
+			if (pos == editor.send(SCI_GETSELECTIONNEND, i) && line + 1 < editor.send(SCI_GETLINECOUNT) &&
+				pos == editor.send(SCI_GETLINEENDPOSITION, line))
+			{
+				editor.send(SCI_SETTARGETRANGE, pos, editor.send(SCI_POSITIONFROMLINE, line + 1));
+				editor.sends(SCI_REPLACETARGET, 0, "");
+				editor.send(SCI_SETSELECTIONNSTART, i, pos);
+				editor.send(SCI_SETSELECTIONNEND, i, pos);
+			}
+		}
+		editor.send(SCI_ENDUNDOACTION);
+	}
+	return true;
+}
+
 inline Range selectedLines(ScintillaEditBase &editor)
 {
 	const auto start = editor.send(SCI_GETSELECTIONSTART);

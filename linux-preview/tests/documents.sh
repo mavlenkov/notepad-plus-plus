@@ -18,7 +18,7 @@ touch second.txt
 # ld.so treats spaces in LD_PRELOAD as separators even when the shell quotes the path.
 probe_env=(env LD_LIBRARY_PATH="$case_dir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" LD_PRELOAD=test.so)
 timeout 30s "${probe_env[@]}" "$preview/work/npp-linux-preview" -nosession second.txt unicode.txt
-if [[ $probe == file-history || $probe == find-history ]]; then
+if [[ $probe == file-history || $probe == find-history || $probe == column-editor ]]; then
     timeout 30s "${probe_env[@]}" PREVIEW_TEST_RESTART=1 "$preview/work/npp-linux-preview" -nosession
 fi
 if [[ $probe == find-history ]]; then

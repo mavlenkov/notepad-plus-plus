@@ -9,6 +9,7 @@ PREVIEW_BUILD_DIR="$work" rustc --edition=2024 --test "$preview/main.rs" -o "$wo
 python3 "$preview/tests/startup.py"
 "$preview/tests/documents.sh"
 "$preview/tests/documents.sh" line-sort
+"$preview/tests/documents.sh" column-editor
 "$preview/tests/documents.sh" find-history
 "$preview/tests/documents.sh" find-in-tabs
 "$preview/tests/documents.sh" file-history

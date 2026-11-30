@@ -21,6 +21,7 @@
 #include <QGroupBox>
 #include <QHBoxLayout>
 #include <QIcon>
+#include <QKeyEvent>
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
@@ -42,6 +43,7 @@
 #include <QVBoxLayout>
 
 #include "bookmarks.h"
+#include "column-dialog.h"
 #include "document-tabs.h"
 #include "editor-splitter.h"
 #include "edit-commands.h"
@@ -253,6 +255,52 @@ public:
 		doc->language = id;
 		return true;
 	}
+
+protected:
+	bool event(QEvent *event) override
+	{
+		// The physical Delete key has special handling at multiple line endings.
+		// The Edit menu's Delete action remains the ordinary Scintilla command.
+		if (event->type() == QEvent::ShortcutOverride)
+		{
+			const auto *key = static_cast<QKeyEvent *>(event);
+			if (key->key() == Qt::Key_Delete && key->modifiers() == Qt::NoModifier && send(SCI_GETSELECTIONS) > 1)
+			{
+				event->accept();
+				return true;
+			}
+		}
+		return ScintillaEditBase::event(event);
+	}
+
+	void keyPressEvent(QKeyEvent *key) override
+	{
+		const auto mode = send(SCI_GETSELECTIONMODE);
+		const bool rectangle = mode == SC_SEL_RECTANGLE || mode == SC_SEL_THIN;
+		if (key->key() == Qt::Key_Delete && key->modifiers() == Qt::NoModifier && NppEdit::deleteAtLineEnds(*this, rectangle))
+		{
+			key->accept();
+			return;
+		}
+		if (rectangle && !(key->modifiers() & (Qt::AltModifier | Qt::MetaModifier)))
+		{
+			switch (key->key())
+			{
+				case Qt::Key_Escape:
+				{
+					const auto caret = send(SCI_GETSELECTIONNCARET, send(SCI_GETMAINSELECTION));
+					send(SCI_SETSELECTION, caret, caret);
+					[[fallthrough]];
+				}
+				case Qt::Key_Left: case Qt::Key_Right: case Qt::Key_Up: case Qt::Key_Down:
+				case Qt::Key_Home: case Qt::Key_End: case Qt::Key_Return: case Qt::Key_Enter: case Qt::Key_Backspace:
+					send(SCI_CHANGESELECTIONMODE, SC_SEL_STREAM);
+					send(SCI_SETMOVEEXTENDSSELECTION, false);
+					break;
+			}
+		}
+		ScintillaEditBase::keyPressEvent(key);
+	}
 };
 
 QString fileKey(const QString &path)
@@ -289,10 +337,12 @@ private:
 	RecentFiles *_recentFiles;
 	DocumentTabs *_tabs;
 	std::array<DocumentTabs *, 2> _views{};
+	std::array<NppEdit::BeginEndSelection, 2> _beginEnd;
 	EditorSplitter *_splitter;
 	std::unique_ptr<TabPreferences> _tabPreferences;
 	int _preferencePage = 2;
 	NppNavigation *_navigation = nullptr;
+	ColumnDialog *_columnDialog = nullptr;
 	EditorStatus *_editorStatus;
 	QAction *_saveAction;
 	QAction *_saveAllAction;
@@ -915,6 +965,12 @@ void PreviewWindow::loadSessionFile(const QString &path)
 void PreviewWindow::preparePage(DocumentPage &page)
 {
 	styleEditor(page);
+	page.send(SCI_SETMULTIPLESELECTION, true);
+	page.send(SCI_SETADDITIONALSELECTIONTYPING, true);
+	page.send(SCI_SETVIRTUALSPACEOPTIONS, SCVS_RECTANGULARSELECTION);
+	page.send(SCI_SETMULTIPASTE, SC_MULTIPASTE_EACH);
+	page.send(SCI_SETMOUSESELECTIONRECTANGULARSWITCH, true);
+	page.send(SCI_SETUNDOSELECTIONHISTORY, SC_UNDO_SELECTION_HISTORY_ENABLED | SC_UNDO_SELECTION_HISTORY_SCROLL);
 	NppBookmarks::install(page, qobject_cast<QMenu *>(_menus.command(IDM_SEARCH_TOGGLE_BOOKMARK)->parent()));
 	NppFolding::install(page);
 }
@@ -995,11 +1051,15 @@ DocumentPage *PreviewWindow::attachPage(std::unique_ptr<DocumentPage> page, Docu
 	auto *editor = page.get();
 	view->addTab(editor, editor->statusIcon(editor->isDirty()), editor->name().replace('&', "&&"));
 	page.release(); // The tab widget now owns the editor.
-	connect(editor, &ScintillaEditBase::modified, this, [this, editor](Scintilla::ModificationFlags flags) {
+	connect(editor, &ScintillaEditBase::modified, this, [this, editor](Scintilla::ModificationFlags flags,
+		Scintilla::Position position, Scintilla::Position length) {
 		if (static_cast<int>(flags) & (SC_MOD_INSERTTEXT | SC_MOD_DELETETEXT))
 		{
 			editor->doc->needsBackup = true;
 			_sessionChanged = true;
+			for (size_t i = 0; i < _views.size(); ++i)
+				if (_beginEnd[i].command && _views[i]->currentWidget() == editor)
+					_beginEnd[i].modified(static_cast<int>(flags) & SC_MOD_INSERTTEXT, position, length);
 		}
 		else if (static_cast<int>(flags) & (SC_MOD_CHANGEMARKER | SC_MOD_CHANGEFOLD))
 			_sessionChanged = true;
@@ -1507,6 +1567,36 @@ void PreviewWindow::addEditMenu()
 	action(IDM_EDIT_PASTE, SCI_PASTE);
 	action(IDM_EDIT_DELETE, SCI_CLEAR);
 	action(IDM_EDIT_SELECTALL, SCI_SELECTALL);
+	for (int id : {IDM_EDIT_BEGINENDSELECT, IDM_EDIT_BEGINENDSELECT_COLUMNMODE})
+		onCommand(id, [this, id] {
+			_beginEnd[_tabs == _views[1]].toggle(*currentDocument(), id);
+			updateEditActions();
+		})->setCheckable(true);
+	onCommand(IDM_EDIT_COLUMNMODETIP, [this] {
+		QMessageBox::information(this, tr("Режим выделения Столбца"),
+			tr("Существует 3 способа выделения в режиме выбора столбцом:\n\n"
+				"1. (Клавиатура и Мышь)\n     Удерживайте Alt во время выделения Левой Кнопкой Мыши\n\n"
+				"2. (Только Клавиатура)\n     Удерживайте Alt+Shift во время выделения Клавишами со Стрелками\n\n"
+				"3. (Клавиатура или Мышь)\n     Поместите курсор в желаемое место начала блока столбца, выполните\n"
+				"       команду \"Выделение Столбца Начало/Конец\"\n"
+				"     Переместите курсор в желаемое место конца блока столбца, снова\n"
+				"       выполните команду \"Выделение Столбца Начало/Конец\"."));
+	});
+	onCommand(IDM_EDIT_COLUMNMODE, [this] {
+		if (!_columnDialog)
+		{
+			_columnDialog = new ColumnDialog(this, _preferences, [this](const NppColumn::Values &values) {
+				if (auto *editor = currentDocument())
+					NppColumn::apply(*editor, values);
+			});
+			connect(_columnDialog, &QDialog::finished, this, [this] {
+				activateWindow();
+				if (auto *editor = currentDocument())
+					editor->setFocus();
+			});
+		}
+		_columnDialog->openEditor();
+	});
 	onCommand(IDM_EDIT_TOGGLEREADONLY, [this](bool enabled) {
 		auto *page = currentDocument();
 		page->send(SCI_SETREADONLY, enabled);
@@ -1560,6 +1650,13 @@ void PreviewWindow::updateEditActions()
 	auto *page = currentDocument();
 	if (!page)
 		return;
+	const int pending = _beginEnd[_tabs == _views[1]].command;
+	for (int id : {IDM_EDIT_BEGINENDSELECT, IDM_EDIT_BEGINENDSELECT_COLUMNMODE})
+	{
+		auto *item = _menus.command(id);
+		item->setChecked(pending == id);
+		item->setEnabled(!pending || pending == id);
+	}
 	updateUndoActions(page);
 	_menus.command(IDM_EDIT_PASTE)->setEnabled(page->send(SCI_CANPASTE));
 	_menus.command(IDM_EDIT_CURRENTDIRTOCLIP)->setEnabled(!page->doc->path.isEmpty());
