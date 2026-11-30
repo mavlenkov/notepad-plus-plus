@@ -3,10 +3,12 @@
 
 #include <QAction>
 #include <QApplication>
+#include <QCheckBox>
 #include <QComboBox>
 #include <QDialog>
 #include <QKeyEvent>
 #include <QLineEdit>
+#include <QListWidget>
 #include <QMainWindow>
 #include <QMessageBox>
 #include <QPushButton>
@@ -49,9 +51,9 @@ void trigger(QMainWindow &window, int id)
 	QCoreApplication::processEvents();
 }
 
-void key(QWidget &widget, Qt::Key code, Qt::KeyboardModifiers modifiers = Qt::NoModifier)
+void key(QWidget &widget, Qt::Key code, Qt::KeyboardModifiers modifiers = Qt::NoModifier, const QString &input = {})
 {
-	QKeyEvent press(QEvent::KeyPress, code, modifiers), release(QEvent::KeyRelease, code, modifiers);
+	QKeyEvent press(QEvent::KeyPress, code, modifiers, input), release(QEvent::KeyRelease, code, modifiers, input);
 	QApplication::sendEvent(&widget, &press);
 	QApplication::sendEvent(&widget, &release);
 	QCoreApplication::processEvents();
@@ -205,6 +207,23 @@ void caretAndRanges(QMainWindow &window, ScintillaEditBase &editor)
 		editor.send(SCI_GETSELECTIONSTART) == 2 && editor.send(SCI_GETSELECTIONEND) == 3,
 		"realizing virtual spaces leaves the first inserted cell selected");
 	undo(window, editor, "abcd\nx\nabcd");
+
+	reset(editor, "abcdef\nx\nabcdef");
+	editor.send(SCI_GOTOPOS, editor.send(SCI_POSITIONFROMLINE, 2) + 4);
+	trigger(window, block);
+	editor.send(SCI_GOTOPOS, 2);
+	trigger(window, block);
+	setText(open(window), "XY");
+	submit(dialog);
+	expect(editor, "abXYef\nx XY\nabXYef");
+	undo(window, editor, "abcdef\nx\nabcdef");
+
+	reset(editor, "яаб\nйцук");
+	editor.send(SCI_GOTOPOS, editor.send(SCI_POSITIONAFTER, 0));
+	numbers(open(window), "columnDecimal", "1", "1", "1", 0);
+	submit(dialog);
+	expect(editor, "я1аб\nй2цук");
+	undo(window, editor, "яаб\nйцук");
 }
 
 void numbering(QMainWindow &window, ScintillaEditBase &editor)
@@ -273,6 +292,117 @@ void keyboardEdits(QMainWindow &window, ScintillaEditBase &editor)
 	undo(window, editor, mixed);
 }
 
+template<typename Callback> void editingPreferences(QMainWindow &window, Callback inspect)
+{
+	bool visited = false;
+	QTimer::singleShot(0, &window, [&] {
+		auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+		check(dialog && dialog->windowTitle() == "Настройки", "Preferences opened from its menu action");
+		auto *categories = dialog->findChild<QListWidget *>();
+		check(categories, "Preferences category list");
+		const auto page = categories->findItems("Правка 2", Qt::MatchExactly);
+		check(page.size() == 1, "localized Editing 2 category");
+		categories->setCurrentItem(page.first());
+		auto &multi = child<QCheckBox>(*dialog, "multiEdit");
+		auto &column = child<QCheckBox>(*dialog, "columnToMultiEdit");
+		check(multi.isVisible() && column.isVisible() && multi.text() == "Включить (Ctrl + Мышь клик / выделение)" &&
+			column.text() == "Включить Выделение Столбцом при Мультиредактировании", "localized options on the chosen page");
+		inspect(multi, column);
+		visited = true;
+		dialog->accept();
+	});
+	trigger(window, IDM_SETTING_PREFERENCE);
+	check(visited, "Editing 2 page exercised");
+}
+
+void checkEditors(QMainWindow &window, bool enabled)
+{
+	for (const auto name : {"mainDocumentTabs", "subDocumentTabs"})
+	{
+		auto &tabs = child<QTabWidget>(window, name);
+		for (int i = 0; i < tabs.count(); ++i)
+		{
+			auto &editor = *static_cast<ScintillaEditBase *>(tabs.widget(i));
+			check((editor.send(SCI_GETMULTIPLESELECTION) != 0) == enabled, "multi-edit flag on every open editor");
+			check(editor.send(SCI_GETADDITIONALSELECTIONTYPING) && editor.send(SCI_GETMULTIPASTE) == SC_MULTIPASTE_EACH,
+				"column typing and paste stay available independently of Ctrl+click");
+		}
+	}
+}
+
+void rectangleLeft(QMainWindow &window, ScintillaEditBase &editor, bool convert)
+{
+	const QByteArray source = "keep\nabcdef\nbcdefg\ncdefgh\nlast";
+	reset(editor, source);
+	editor.send(SCI_GOTOPOS, 7);
+	trigger(window, block);
+	editor.send(SCI_GOTOPOS, 23);
+	trigger(window, block);
+	check(editor.send(SCI_SELECTIONISRECTANGLE) && !editor.send(SCI_GETMOVEEXTENDSSELECTION),
+		"menu creates the same unlatched rectangle as Alt+drag");
+	key(editor, Qt::Key_Left);
+	check(editor.send(SCI_GETSELECTIONMODE) == SC_SEL_STREAM && editor.send(SCI_GETSELECTIONEMPTY) &&
+		editor.send(SCI_GETSELECTIONS) == (convert ? 3 : 1) && editor.send(SCI_GETSELECTIONNCARET, 0) == 7,
+		"Left collapses to three left edges when conversion is on and to one upper-left caret when off");
+	key(editor, Qt::Key_X, Qt::NoModifier, "x");
+	expect(editor, convert ? "keep\nabxcdef\nbcxdefg\ncdxefgh\nlast" : "keep\nabxcdef\nbcdefg\ncdefgh\nlast");
+	undo(window, editor, source);
+
+	if (!convert)
+	{
+		// SETSELECTIONMODE latches extension, unlike the menu and the mouse gesture.
+		editor.send(SCI_SETSELECTIONMODE, SC_SEL_RECTANGLE);
+		editor.send(SCI_SETRECTANGULARSELECTIONANCHOR, 7);
+		editor.send(SCI_SETRECTANGULARSELECTIONCARET, 23);
+		check(editor.send(SCI_GETMOVEEXTENDSSELECTION), "latched rectangle fixture");
+		key(editor, Qt::Key_Left);
+		check(editor.send(SCI_GETSELECTIONMODE) == SC_SEL_RECTANGLE && editor.send(SCI_GETSELECTIONS) == 3 &&
+			editor.send(SCI_GETRECTANGULARSELECTIONCARET) == 22, "Left shrinks the latched rectangle by one column");
+		key(editor, Qt::Key_X, Qt::NoModifier, "x");
+		expect(editor, "keep\nabxdef\nbcxefg\ncdxfgh\nlast");
+		undo(window, editor, source);
+	}
+}
+
+void multiEditSettings(QMainWindow &window, QTabWidget &main, QTabWidget &sub)
+{
+	check(main.count() == 2 && sub.count() == 1, "fixture includes a background tab and a clone in the other view");
+	editingPreferences(window, [&](QCheckBox &multi, QCheckBox &column) {
+		check(multi.isChecked() && column.isEnabled() && column.isChecked(), "both upstream defaults on");
+		column.click();
+		check(multi.isChecked() && !column.isChecked(), "conversion can be turned off independently");
+		checkEditors(window, true);
+	});
+	rectangleLeft(window, *static_cast<ScintillaEditBase *>(main.currentWidget()), false);
+	editingPreferences(window, [&](QCheckBox &multi, QCheckBox &column) {
+		check(multi.isChecked() && !column.isChecked(), "conversion setting survives closing Preferences");
+		column.click();
+		multi.click();
+		check(!multi.isChecked() && !column.isChecked() && !column.isEnabled(), "turning off multi-edit clears and disables conversion");
+		checkEditors(window, false);
+	});
+	trigger(window, IDM_FILE_NEW);
+	trigger(window, IDM_VIEW_SWITCHTO_OTHER_VIEW);
+	trigger(window, IDM_FILE_NEW);
+	check(main.count() == 3 && sub.count() == 2, "new document in each view while multi-edit is off");
+	checkEditors(window, false);
+	auto &newSub = *static_cast<ScintillaEditBase *>(sub.currentWidget());
+	rectangleLeft(window, newSub, false);
+	editingPreferences(window, [&](QCheckBox &multi, QCheckBox &column) {
+		multi.click();
+		check(multi.isChecked() && column.isEnabled() && !column.isChecked(), "re-enabling multi-edit leaves conversion off");
+		checkEditors(window, true);
+		column.click();
+	});
+	rectangleLeft(window, newSub, true);
+	editingPreferences(window, [&](QCheckBox &multi, QCheckBox &column) {
+		check(column.isChecked(), "conversion was explicitly re-enabled");
+		multi.click();
+		check(!column.isChecked() && !column.isEnabled(), "persist both nondefault settings");
+		checkEditors(window, false);
+	});
+}
+
 void verify()
 {
 	QMainWindow *window = nullptr;
@@ -291,6 +421,16 @@ void verify()
 			&& child<QLineEdit>(dialog, "columnInitial").text().compare("2A", Qt::CaseInsensitive) == 0
 			&& child<QLineEdit>(dialog, "columnText").text() == "строка", "last edited values and mode restored even after Cancel");
 		std::puts("PASS column editor restores both modes and number format after restart");
+		key(child<QLineEdit>(dialog, "columnInitial"), Qt::Key_Escape);
+		checkEditors(*window, false);
+		editingPreferences(*window, [&](QCheckBox &multi, QCheckBox &column) {
+			check(!multi.isChecked() && !column.isChecked() && !column.isEnabled(), "new process restores both switches off");
+			multi.click();
+			check(!column.isChecked() && column.isEnabled(), "saved conversion stays off after enabling multi-edit");
+			checkEditors(*window, true);
+		});
+		rectangleLeft(*window, editor, false);
+		std::puts("PASS editing preferences and independent rectangular keyboard behavior survive restart");
 		qApp->quit();
 		return;
 	}
@@ -329,6 +469,8 @@ void verify()
 	key(child<QLineEdit>(dialog, "columnInitial"), Qt::Key_Escape);
 	check(!dialog.isVisible() && !other.send(SCI_CANUNDO), "Escape closes without applying");
 	std::puts("PASS Alt+C, text and numeric insertion, four bases, repeats, padding, range commands, virtual space, multi-selection, active tab, read-only and one Undo");
+	multiEditSettings(*window, tabs, sub);
+	std::puts("PASS both Editing 2 options update existing documents and new tabs in both views");
 	qApp->quit();
 }
 void schedule() { QTimer::singleShot(20, verify); }

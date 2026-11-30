@@ -34,6 +34,7 @@
 #include <QScreen>
 #include <QSet>
 #include <QSettings>
+#include <QSignalBlocker>
 #include <QSpinBox>
 #include <QStackedWidget>
 #include <QStatusBar>
@@ -161,6 +162,8 @@ namespace {
 using Source = SessionStore::Kind;
 enum class CloseChoice { Ask, Save, Discard };
 constexpr auto saveAllConfirmation = "SaveAllConfirm";
+constexpr auto multiSelectionKey = "Editing/multiSelection";
+constexpr auto columnToMultiEditKey = "Editing/columnSel2MultiEdit";
 constexpr auto rememberSession = "Backup/RememberSession";
 constexpr auto periodicBackup = "Backup/Snapshot";
 constexpr auto backupInterval = "Backup/IntervalSeconds";
@@ -225,6 +228,12 @@ public:
 
 	bool isDirty() const { return send(SCI_GETMODIFY) || doc->info.encoding != doc->savedEncoding; }
 
+	void setMultiEditing(bool enabled, bool convertColumns)
+	{
+		send(SCI_SETMULTIPLESELECTION, enabled);
+		_convertColumns = enabled && convertColumns;
+	}
+
 	QIcon statusIcon(bool dirty) const
 	{
 		static const QIcon saved(":/tabs/saved.ico"), unsaved(":/tabs/unsaved.ico"), readOnly(":/tabs/readonly.ico");
@@ -282,7 +291,7 @@ protected:
 			key->accept();
 			return;
 		}
-		if (rectangle && !(key->modifiers() & (Qt::AltModifier | Qt::MetaModifier)))
+		if (_convertColumns && rectangle && !(key->modifiers() & (Qt::AltModifier | Qt::MetaModifier)))
 		{
 			switch (key->key())
 			{
@@ -301,6 +310,9 @@ protected:
 		}
 		ScintillaEditBase::keyPressEvent(key);
 	}
+
+private:
+	bool _convertColumns = true;
 };
 
 QString fileKey(const QString &path)
@@ -340,7 +352,7 @@ private:
 	std::array<NppEdit::BeginEndSelection, 2> _beginEnd;
 	EditorSplitter *_splitter;
 	std::unique_ptr<TabPreferences> _tabPreferences;
-	int _preferencePage = 2;
+	int _preferencePage = -1;
 	NppNavigation *_navigation = nullptr;
 	ColumnDialog *_columnDialog = nullptr;
 	EditorStatus *_editorStatus;
@@ -392,6 +404,7 @@ private:
 	void setTabColour(DocumentPage *page, int colour);
 	void addDocumentList(QMenu *menu, bool numbered);
 	void addLanguageActions();
+	QWidget *multiEditingPage(QWidget *parent);
 	void addPreferencesMenu();
 	template <class Handler> QAction *onCommand(int id, Handler handler)
 	{
@@ -965,7 +978,7 @@ void PreviewWindow::loadSessionFile(const QString &path)
 void PreviewWindow::preparePage(DocumentPage &page)
 {
 	styleEditor(page);
-	page.send(SCI_SETMULTIPLESELECTION, true);
+	page.setMultiEditing(_preferences.value(multiSelectionKey, true).toBool(), _preferences.value(columnToMultiEditKey, true).toBool());
 	page.send(SCI_SETADDITIONALSELECTIONTYPING, true);
 	page.send(SCI_SETVIRTUALSPACEOPTIONS, SCVS_RECTANGULARSELECTION);
 	page.send(SCI_SETMULTIPASTE, SC_MULTIPASTE_EACH);
@@ -1178,6 +1191,43 @@ void PreviewWindow::updateSaveActions()
 	_saveAllAction->setEnabled(dirty);
 }
 
+QWidget *PreviewWindow::multiEditingPage(QWidget *parent)
+{
+	auto *page = new QWidget(parent);
+	auto *layout = new QVBoxLayout(page);
+	auto *group = new QGroupBox(tr("Мультиредактирование"), page);
+	auto *options = new QGridLayout(group);
+	auto *multi = new QCheckBox(tr("Включить (Ctrl + Мышь клик / выделение)"), group);
+	auto *column = new QCheckBox(tr("Включить Выделение Столбцом при Мультиредактировании"), group);
+	multi->setObjectName("multiEdit");
+	column->setObjectName("columnToMultiEdit");
+	multi->setChecked(_preferences.value(multiSelectionKey, true).toBool());
+	column->setEnabled(multi->isChecked());
+	column->setChecked(multi->isChecked() && _preferences.value(columnToMultiEditKey, true).toBool());
+	options->setColumnMinimumWidth(0, 16);
+	options->addWidget(multi, 0, 0, 1, 2);
+	options->addWidget(column, 1, 1);
+	layout->addWidget(group);
+	layout->addStretch();
+
+	auto update = [this, multi, column] {
+		const bool enabled = multi->isChecked();
+		column->setEnabled(enabled);
+		if (!enabled)
+		{
+			const QSignalBlocker blocker(column);
+			column->setChecked(false);
+		}
+		_preferences.setValue(multiSelectionKey, enabled);
+		_preferences.setValue(columnToMultiEditKey, column->isChecked());
+		for (auto *editor : allPages())
+			editor->setMultiEditing(enabled, column->isChecked());
+	};
+	connect(multi, &QCheckBox::toggled, page, update);
+	connect(column, &QCheckBox::toggled, page, update);
+	return page;
+}
+
 void PreviewWindow::addPreferencesMenu()
 {
 	onCommand(IDM_SETTING_PREFERENCE, [this] {
@@ -1185,12 +1235,13 @@ void PreviewWindow::addPreferencesMenu()
 		dialog.setWindowTitle(tr("Настройки"));
 		auto *layout = new QGridLayout(&dialog);
 		auto *categories = new QListWidget(&dialog);
-		categories->addItems({tr("Панель Вкладок"), tr("Резервное Копирование"), tr("Разное")});
+		categories->addItems({tr("Панель Вкладок"), tr("Правка 2"), tr("Резервное Копирование"), tr("Разное")});
 		categories->setMaximumWidth(190);
 		layout->addWidget(categories, 0, 0);
 		auto *pages = new QStackedWidget(&dialog);
 		layout->addWidget(pages, 0, 1);
 		pages->addWidget(_tabPreferences->page(pages));
+		pages->addWidget(multiEditingPage(pages));
 		auto *backup = new QGroupBox(tr("Снимок Сессии и Периодическое Резервное Копирование"), pages);
 		auto *options = new QVBoxLayout(backup);
 		auto *remember = new QCheckBox(tr("Запоминать текущую сессию для следующего запуска"), backup);
@@ -1249,7 +1300,7 @@ void PreviewWindow::addPreferencesMenu()
 		miscLayout->addStretch();
 		pages->addWidget(misc);
 		connect(categories, &QListWidget::currentRowChanged, pages, &QStackedWidget::setCurrentIndex);
-		categories->setCurrentRow(_preferencePage);
+		categories->setCurrentRow(_preferencePage < 0 ? pages->indexOf(misc) : _preferencePage);
 		auto *close = new QPushButton(tr("За&крыть"), &dialog);
 		connect(close, &QPushButton::clicked, &dialog, &QDialog::accept);
 		layout->addWidget(close, 1, 1, Qt::AlignRight);
