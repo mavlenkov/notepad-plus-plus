@@ -44,10 +44,10 @@ public:
 	using Handler = std::function<QString(Action, Mode, unsigned, const QString &, const QString &, QString &hint, bool &markSucceeded)>;
 	struct FileRequest
 	{
-		QString pattern, filters, directory;
+		QString pattern, replacement, filters, directory;
 		Mode mode;
 		unsigned flags;
-		bool recursive, hidden;
+		bool recursive, hidden, replace;
 	};
 
 	FindDialog(QWidget *owner, Handler handler, std::function<void()> focusEditor, std::function<qsizetype()> selectedCharacters, QSettings *prefs = nullptr);
@@ -91,6 +91,7 @@ private:
 	FindHistoryField *_replacement;
 	FindHistoryField *_filters, *_directory;
 	QPushButton *_findFiles;
+	QPushButton *_replaceFiles;
 	QCheckBox *_subfolders, *_hiddenFolders;
 	QList<QWidget *> _fileControls;
 	QWidget *_optionsPanel;
@@ -128,7 +129,7 @@ private:
 
 	FindHistoryField *makeField(const QString &caption, const char *name, FindHistoryField::History history);
 	void addFileControls();
-	void runFileSearch();
+	void runFileSearch(bool replace = false);
 	static bool needsDefaultFilter(const QString &filters);
 	Mode searchMode() const;
 	void bindPreferences(QSettings &prefs, QRadioButton *normal);
@@ -439,12 +440,13 @@ inline void FindDialog::addFileControls()
 	_findFiles = makeButton(label(IDD_FINDINFILES_FIND_BUTTON, "Find All"));
 	_findFiles->setObjectName("findFilesAll");
 	_findFiles->setEnabled(false);
-	connect(_findFiles, &QPushButton::clicked, this, &FindDialog::runFileSearch);
-	auto *replaceFiles = makeButton(label(IDD_FINDINFILES_REPLACEINFILES, "Replace in Files"));
-	replaceFiles->setObjectName("replaceInFiles");
-	replaceFiles->setEnabled(false);
+	connect(_findFiles, &QPushButton::clicked, this, [this] { runFileSearch(false); });
+	_replaceFiles = makeButton(label(IDD_FINDINFILES_REPLACEINFILES, "Replace in Files"));
+	_replaceFiles->setObjectName("replaceInFiles");
+	_replaceFiles->setEnabled(false);
+	connect(_replaceFiles, &QPushButton::clicked, this, [this] { runFileSearch(true); });
 	_body->addWidget(_findFiles, 0, 4);
-	_body->addWidget(replaceFiles, 1, 4);
+	_body->addWidget(_replaceFiles, 1, 4);
 	auto *fileOptions = new QWidget(this);
 	auto *layout = new QVBoxLayout(fileOptions);
 	layout->setContentsMargins(0, 0, 0, 0);
@@ -457,7 +459,7 @@ inline void FindDialog::addFileControls()
 	layout->addWidget(_subfolders);
 	layout->addWidget(_hiddenFolders);
 	_body->addWidget(fileOptions, 4, 4, Qt::AlignLeft | Qt::AlignBottom);
-	_fileControls = {filterLabel, _filters, directoryLabel, _directory, tip, directoryTools, _findFiles, replaceFiles, fileOptions};
+	_fileControls = {filterLabel, _filters, directoryLabel, _directory, tip, directoryTools, _findFiles, _replaceFiles, fileOptions};
 }
 
 inline void FindDialog::setFileSearch(std::function<QString(const FileRequest &)> start,
@@ -467,6 +469,7 @@ inline void FindDialog::setFileSearch(std::function<QString(const FileRequest &)
 	_currentDirectory = std::move(currentDirectory);
 	_currentFilters = std::move(currentFilters);
 	_findFiles->setEnabled(bool(_fileSearch));
+	_replaceFiles->setEnabled(bool(_fileSearch));
 }
 
 inline void FindDialog::showFiles(const QString &directory, const QString &selectedText)
@@ -498,13 +501,13 @@ inline void FindDialog::fileDirectoryChecked(bool valid)
 		_filters->setEditText(QStringLiteral("*.*"));
 }
 
-inline void FindDialog::runFileSearch()
+inline void FindDialog::runFileSearch(bool replace)
 {
 	if (!_fileSearch)
 		return;
 	setStatus();
-	_lastSearch = _find->currentText();
-	_find->remember();
+	const auto pattern = _find->currentText();
+	const auto replacement = _replacement->currentText();
 	auto filters = _filters->currentText();
 	// The native filter buffer holds 511 UTF-16 units and a terminator.
 	if (filters.size() > 511)
@@ -520,6 +523,23 @@ inline void FindDialog::runFileSearch()
 	const auto folder = _directory->currentText().remove(edgeSpaces);
 	if (!folder.isEmpty())
 	{
+		if (replace)
+		{
+			const auto type = needsDefaultFilter(filters) ? QStringLiteral("*.*") : filters;
+			const auto message = NppUiLanguage::misc("replace-in-files-confirm-directory", "Are you sure you want to replace all occurrences in:")
+				+ "\n\n" + folder + "\n\n" + NppUiLanguage::misc("replace-in-files-confirm-filetype", "For file type:") + "\n\n" + type;
+			QMessageBox confirm(QMessageBox::Question, NppUiLanguage::misc("replace-in-files-confirm-title", "Are you sure?"),
+				message, QMessageBox::Ok | QMessageBox::Cancel, this);
+			confirm.setObjectName("replaceInFilesConfirm");
+			confirm.setTextFormat(Qt::PlainText);
+			confirm.setDefaultButton(QMessageBox::Cancel);
+			confirm.setEscapeButton(QMessageBox::Cancel);
+			if (confirm.exec() != QMessageBox::Ok)
+				return;
+			_replacement->remember();
+		}
+		_lastSearch = pattern;
+		_find->remember();
 		_directory->setEditText(folder);
 		_directory->remember();
 		const auto mode = searchMode();
@@ -527,8 +547,9 @@ inline void FindDialog::runFileSearch()
 		if (mode == Mode::Regex && _dotNewline->isChecked())
 			flags |= DotNewline;
 		_invalidFileDirectory = false;
-		setStatus(_fileSearch({_lastSearch, needsDefaultFilter(filters) ? QStringLiteral("*.*") : filters,
-			QDir().absoluteFilePath(folder), mode, flags, _subfolders->isChecked(), _hiddenFolders->isChecked()}));
+		const auto type = needsDefaultFilter(filters) ? QStringLiteral("*.*") : filters;
+		setStatus(_fileSearch({pattern, replacement, type, QDir().absoluteFilePath(folder), mode, flags,
+			_subfolders->isChecked(), _hiddenFolders->isChecked(), replace}));
 		if (!_invalidFileDirectory)
 			return;
 	}

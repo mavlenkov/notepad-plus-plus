@@ -726,7 +726,11 @@ private:
 	void addEditMenu();
 	void addSearchMenu();
 	QString findAll(const QByteArray &needle, unsigned mode, unsigned flags, bool allDocuments);
+	std::optional<NppFindFiles::Result> discoverFiles(const FindDialog::FileRequest &request, QProgressDialog &progress,
+		const std::shared_ptr<std::atomic_bool> &cancelled);
 	QString findFiles(const FindDialog::FileRequest &request);
+	QString replaceFiles(const FindDialog::FileRequest &request);
+	bool saveReplacedFile(ScintillaEditBase &editor, DocumentPage *page, const QString &path, DocumentInfo &info);
 	QString finishFindAll(qsizetype filesSearched);
 	void showFindFiles(const QString &directory = {});
 	QString markAll(const QByteArray &needle, unsigned mode, unsigned flags, QString &hint, bool &succeeded);
@@ -3552,12 +3556,10 @@ std::optional<T> awaitSearchJob(QFuture<T> future, QProgressDialog &progress)
 	return job.result();
 }
 
-QString PreviewWindow::findFiles(const FindDialog::FileRequest &request)
+std::optional<NppFindFiles::Result> PreviewWindow::discoverFiles(const FindDialog::FileRequest &request,
+	QProgressDialog &progress, const std::shared_ptr<std::atomic_bool> &cancelled)
 {
 	const NppFindFiles::Request scope{request.directory, request.filters, request.recursive, request.hidden};
-	auto cancelled = std::make_shared<std::atomic_bool>(false);
-	const auto stopReading = qScopeGuard([cancelled] { cancelled->store(true); });
-	QProgressDialog progress(_findDialog);
 	progress.setObjectName("findFilesProgress");
 	progress.setWindowModality(Qt::ApplicationModal);
 	progress.setAutoClose(false);
@@ -3567,9 +3569,17 @@ QString PreviewWindow::findFiles(const FindDialog::FileRequest &request)
 	progress.setLabelText(request.directory);
 	connect(&progress, &QProgressDialog::canceled, &progress, [cancelled] { cancelled->store(true); });
 	progress.show();
-	const auto files = awaitSearchJob(QtConcurrent::run([scope, cancelled] {
+	return awaitSearchJob(QtConcurrent::run([scope, cancelled] {
 		return NppFindFiles::candidates(scope, *cancelled);
 	}), progress);
+}
+
+QString PreviewWindow::findFiles(const FindDialog::FileRequest &request)
+{
+	auto cancelled = std::make_shared<std::atomic_bool>(false);
+	const auto stopReading = qScopeGuard([cancelled] { cancelled->store(true); });
+	QProgressDialog progress(_findDialog);
+	const auto files = discoverFiles(request, progress, cancelled);
 	if (!files || files->cancelled)
 		return {};
 	_findDialog->fileDirectoryChecked(files->validDirectory);
@@ -3628,6 +3638,112 @@ QString PreviewWindow::findFiles(const FindDialog::FileRequest &request)
 	}
 	progress.hide();
 	const auto message = finishFindAll(searched);
+	statusBar()->showMessage(message);
+	return message;
+}
+
+
+bool PreviewWindow::saveReplacedFile(ScintillaEditBase &editor, DocumentPage *page, const QString &path, DocumentInfo &info)
+{
+	auto disk = NppFileStatus::inspect(path);
+	if (disk.state != NppFileStatus::State::Present || disk.readOnly)
+		return false;
+	SaveDestination destination(path, disk.stamp);
+	if (_save(&editor, &destination, &info, true))
+		return false;
+	if (page)
+	{
+		page->doc->savedEncoding = info.encoding;
+		page->doc->rememberDecoder(-1);
+		page->doc->recordDiskRevision(destination.written);
+		setDiskReadOnly(page, NppFileStatus::inspect(path).readOnly);
+		_retirePrevious = true;
+		updateCaption(page, false);
+		if (currentDocument() && page->doc == currentDocument()->doc)
+			updateActiveInfo(currentDocument());
+		periodicSnapshot();
+	}
+	return true;
+}
+
+QString PreviewWindow::replaceFiles(const FindDialog::FileRequest &request)
+{
+	auto cancelled = std::make_shared<std::atomic_bool>(false);
+	const auto stopReading = qScopeGuard([cancelled] { cancelled->store(true); });
+	QProgressDialog progress(_findDialog);
+	const auto files = discoverFiles(request, progress, cancelled);
+	if (!files || files->cancelled)
+		return {};
+	_findDialog->fileDirectoryChecked(files->validDirectory);
+	if (!files->validDirectory)
+		return {};
+
+	progress.setWindowTitle(NppUiLanguage::misc("replace-in-files-progress-title", "Replace In Files progress..."));
+	progress.setRange(0, qMax(1, static_cast<int>(qMin<qsizetype>(files->files.size(), std::numeric_limits<int>::max()))));
+	const bool useBuffers = !_preferences.value(preferSearchDisk, false).toBool();
+	QHash<QString, QPointer<DocumentPage>> open;
+	if (useBuffers)
+		for (auto *page : uniqueDocuments(_tabs))
+			if (page->doc->source == Source::File && !page->doc->unavailable)
+				open.insert(fileKey(page->doc->path), page);
+
+	ScintillaEditBase scratch;
+	scratch.send(SCI_SETCODEPAGE, SC_CP_UTF8);
+	const auto needle = request.pattern.toUtf8();
+	const auto insert = request.replacement.toUtf8();
+	const auto flags = (request.flags | FindDialog::Wrap) & ~(FindDialog::InSelection | FindDialog::Backwards);
+	const auto options = readOptions(-1, NppNewDocument::settings(_preferences));
+	qsizetype processed = 0, total = 0;
+	for (const auto &path : files->files)
+	{
+		progress.setLabelText(path);
+		progress.setValue(static_cast<int>(qMin<qsizetype>(processed, progress.maximum())));
+		if (progress.wasCanceled())
+			break;
+		++processed;
+		const auto disk = NppFileStatus::inspect(path);
+		if (disk.state != NppFileStatus::State::Present || disk.readOnly)
+			continue;
+		auto *page = open.isEmpty() ? nullptr : open.value(fileKey(path)).data();
+		if (page && (page->doc->userReadOnly || page->doc->diskReadOnly || page->send(SCI_GETREADONLY)))
+			continue;
+		DocumentInfo fileInfo{};
+		DocumentInfo *info = page ? &page->doc->info : &fileInfo;
+		if (page)
+			scratch.send(SCI_SETDOCPOINTER, 0, page->send(SCI_GETDOCPOINTER));
+		else
+		{
+			const auto data = awaitSearchJob(QtConcurrent::run([loader = _fileLoader, path, options, cancelled] {
+				void *prepared = nullptr;
+				loader.prepare(QFile::encodeName(path).constData(), nullptr, cancelled.get(), options, &prepared);
+				return std::shared_ptr<void>(prepared, loader.release);
+			}), progress);
+			if (!data)
+				break;
+			if (!*data || _fileLoader.install(&scratch, data->get(), info, false))
+				continue;
+		}
+		intptr_t replaced = 0;
+		const auto *error = _search(&scratch, static_cast<unsigned>(FindDialog::Action::ReplaceAll),
+			static_cast<unsigned>(request.mode), flags, needle.constData(), insert.constData(), &replaced);
+		if (replaced < 0)
+		{
+			if (error && std::strcmp(error, "find-status-replaceall-readonly") == 0)
+				continue;
+			progress.hide();
+			return NppSearchMessages::text(error);
+		}
+		if (!replaced)
+			continue;
+		if (saveReplacedFile(scratch, page, path, *info))
+			total += replaced;
+		else if (page)
+			scratch.send(SCI_UNDO);
+	}
+	progress.hide();
+	auto message = NppUiLanguage::misc(total == 1 ? "find-status-replaceinfiles-1-replaced" : "find-status-replaceinfiles-nb-replaced",
+		total == 1 ? "Replace in Files: 1 occurrence was replaced." : "Replace in Files: $INT_REPLACE$ occurrences were replaced.");
+	message.replace("$INT_REPLACE$", QString::number(total));
 	statusBar()->showMessage(message);
 	return message;
 }
@@ -3764,7 +3880,7 @@ void PreviewWindow::addSearchMenu()
 			editor->setFocus();
 	}, selectedCharacters, &_preferences);
 	_findDialog = dialog;
-	dialog->setFileSearch([this](const FindDialog::FileRequest &request) { return findFiles(request); }, [this] {
+	dialog->setFileSearch([this](const FindDialog::FileRequest &request) { return request.replace ? replaceFiles(request) : findFiles(request); }, [this] {
 		const auto *page = currentDocument();
 		if (!page || page->doc->source != Source::File || !QFileInfo(page->doc->path).isFile())
 			return QString();

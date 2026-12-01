@@ -1,0 +1,94 @@
+"""Verify batch replacement in files against buffers, encodings, permissions and cancellation."""
+
+from pathlib import Path
+import sys
+from xml.etree import ElementTree as ET
+
+sys.dont_write_bytecode = True
+from sessions import Profile, main, work
+
+PROJECT = "Проект замены #1"
+DIRTY = "открытый.rs"
+UTF16 = "модуль/данные.txt"
+CLOSED = "модуль/закрытый.rs"
+READONLY = "модуль/защищённый.rs"
+WORD = "МЕТКА"
+REPLACEMENT = "ЗАМЕНА🌨"
+DISK_ORIGINAL = "диск МЕТКА\r\n".encode()
+UTF16_ORIGINAL = b"\xff\xfe" + "зима\r\n🌨 МЕТКА температура\r\n".encode("utf-16-le")
+CLOSED_ORIGINAL = "закрытый МЕТКА\n".encode()
+READONLY_ORIGINAL = "read-only МЕТКА\n".encode()
+
+
+def write_file(project, name, data):
+    path = project / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+    return path
+
+
+def make_files(profile):
+    project = profile.directory / PROJECT
+    write_file(project, DIRTY, DISK_ORIGINAL)
+    write_file(project, UTF16, UTF16_ORIGINAL)
+    write_file(project, CLOSED, CLOSED_ORIGINAL)
+    locked = write_file(project, READONLY, READONLY_ORIGINAL)
+    locked.chmod(0o444)
+    neighbor = profile.directory / "сосед.txt"
+    neighbor.write_text("соседний документ\n")
+    document = ET.Element("NotepadPlus")
+    session = ET.SubElement(document, "Session", activeView="0")
+    for view, entries in (("mainView", (project / DIRTY, neighbor)), ("subView", (project / DIRTY,))):
+        group = ET.SubElement(session, view, activeIndex="0")
+        for entry in entries:
+            ET.SubElement(group, "File", filename=str(entry))
+    xml = profile.directory / "views.xml"
+    ET.ElementTree(document).write(xml, encoding="utf-8")
+    return xml, project
+
+
+def replaced(data):
+    return data.replace(WORD.encode(), REPLACEMENT.encode())
+
+
+def utf16_replaced(data):
+    body = data[2:].decode("utf-16-le").replace(WORD, REPLACEMENT)
+    return data[:2] + body.encode("utf-16-le")
+
+
+def assert_main_results(project):
+    dirty_expected = replaced(DISK_ORIGINAL + "память МЕТКА\r\nчерновик\r\n".encode())
+    assert (project / DIRTY).read_bytes() == dirty_expected
+    assert (project / UTF16).read_bytes() == utf16_replaced(UTF16_ORIGINAL)
+    assert (project / UTF16).read_bytes().startswith(b"\xff\xfe")
+    assert (project / CLOSED).read_bytes() == replaced(CLOSED_ORIGINAL)
+    assert (project / READONLY).read_bytes() == READONLY_ORIGINAL
+
+
+def exercise(root, env):
+    for language in ("english", "russian"):
+        profile = Profile(root / language, env)
+        profile.env["NPP_UI_LANGUAGE"] = language
+        xml, project = make_files(profile)
+        profile.run("replace-files-main", "-openSession", str(xml))
+        assert_main_results(project)
+        write_file(project, DIRTY, DISK_ORIGINAL)
+        profile.run("replace-files-ignore", "-nosession", str(project / DIRTY))
+        assert (project / DIRTY).read_bytes() == replaced(DISK_ORIGINAL)
+        assert (project / READONLY).read_bytes() == READONLY_ORIGINAL
+        print(f"PASS {language}: confirmation, safe Cancel default, dirty shared buffer, UTF-16 BOM/CRLF, read-only skip, history and disk-only mode", flush=True)
+
+    slow = Profile(root / "cancel", env)
+    folder = slow.directory / "ЗадержкаЗамены"
+    folder.mkdir()
+    for name in ("первый.txt", "второй.txt"):
+        (folder / name).write_text("ОБЩИЙ_ТЕКСТ\n", encoding="utf-8")
+    slow.run("replace-files-cancel", "-nosession")
+    changed = sum(REPLACEMENT.encode() in (folder / name).read_bytes() for name in ("первый.txt", "второй.txt"))
+    unchanged = sum("ОБЩИЙ_ТЕКСТ".encode() in (folder / name).read_bytes() for name in ("первый.txt", "второй.txt"))
+    assert changed == 1 and unchanged == 1, (changed, unchanged)
+    print("PASS Cancel during replacement keeps the completed file and leaves the pending file unchanged", flush=True)
+
+
+if __name__ == "__main__":
+    main(exercise, Path(__file__).with_suffix(".cpp"), work / "replace-files-check")

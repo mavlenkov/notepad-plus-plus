@@ -1,0 +1,286 @@
+#include "ScintillaEditBase.h"
+#include "menuCmdID.h"
+
+#include <QAction>
+#include <QApplication>
+#include <QCheckBox>
+#include <QComboBox>
+#include <QDialog>
+#include <QDir>
+#include <QElapsedTimer>
+#include <QEventLoop>
+#include <QFile>
+#include <QKeyEvent>
+#include <QLabel>
+#include <QLineEdit>
+#include <QMainWindow>
+#include <QMenuBar>
+#include <QMessageBox>
+#include <QProgressDialog>
+#include <QPushButton>
+#include <QSemaphore>
+#include <QSettings>
+#include <QTabBar>
+#include <QTabWidget>
+#include <QThread>
+#include <QTimer>
+#include <atomic>
+#include <fcntl.h>
+
+namespace {
+const QString project = QStringLiteral("Проект замены #1");
+const QString dirtyFile = project + QStringLiteral("/открытый.rs");
+const QString word = QStringLiteral("МЕТКА"), replacement = QStringLiteral("ЗАМЕНА🌨");
+QByteArray slowDirectory, waitingFile;
+std::atomic<int> readsUntilHold{0};
+QSemaphore reading, releaseRead;
+
+QString absolute(const QString &name) { return QDir::current().absoluteFilePath(name); }
+QString label(const char *en, const char *ru) { return QString::fromUtf8(qgetenv("NPP_UI_LANGUAGE") == "russian" ? ru : en); }
+
+void check(bool condition, const QString &reason)
+{
+	if (!condition)
+		qFatal("Replace in Files [%s]: %s", qgetenv("NPP_SESSION_TEST_STAGE").constData(), qPrintable(reason));
+}
+
+template <typename T>
+T &control(QObject &owner, const char *name)
+{
+	auto *item = owner.findChild<T *>(name);
+	check(item, "missing control " + QString::fromLatin1(name));
+	return *item;
+}
+
+template <typename Condition>
+void waitUntil(Condition done, const QString &reason)
+{
+	QElapsedTimer clock;
+	clock.start();
+	while (!done())
+	{
+		check(clock.elapsed() < 7000, reason);
+		QEventLoop turn;
+		QTimer::singleShot(10, &turn, &QEventLoop::quit);
+		turn.exec();
+	}
+}
+
+void key(QWidget &w, Qt::Key k, Qt::KeyboardModifiers mods = {})
+{
+	QKeyEvent down(QEvent::KeyPress, k, mods), up(QEvent::KeyRelease, k, mods);
+	QApplication::sendEvent(&w, &down);
+	QApplication::sendEvent(&w, &up);
+}
+
+QAction &command(QMainWindow &w, int id)
+{
+	for (auto *item : w.menuBar()->findChildren<QAction *>())
+		if (item->data().toInt() == id)
+			return *item;
+	qFatal("Replace in Files: missing menu item %d", id);
+}
+
+QDialog &dialog(QMainWindow &w)
+{
+	auto &find = control<QDialog>(w, "findDialog");
+	waitUntil([&] { return find.isVisible(); }, "find dialog is visible");
+	auto *tabs = find.findChild<QTabBar *>();
+	check(tabs && tabs->currentIndex() == 2 && tabs->tabText(2).remove('&') == label("Find in Files", "Найти в файлах"),
+		"the localized Find in Files tab is active");
+	return find;
+}
+
+QDialog &shortcut(QMainWindow &w, QWidget &page)
+{
+	w.activateWindow();
+	page.setFocus();
+	QApplication::processEvents();
+	key(page, Qt::Key_F, Qt::ControlModifier | Qt::ShiftModifier);
+	return dialog(w);
+}
+
+QByteArray contents(ScintillaEditBase &editor)
+{
+	return {reinterpret_cast<const char *>(editor.send(SCI_GETCHARACTERPOINTER)), editor.send(SCI_GETLENGTH)};
+}
+
+QByteArray disk(const QString &name)
+{
+	QFile file(absolute(name));
+	check(file.open(QIODevice::ReadOnly), "read fixture " + name);
+	return file.readAll();
+}
+
+struct Replace
+{
+	QDialog &find;
+	QComboBox &what = control<QComboBox>(find, "findWhat");
+	QComboBox &with = control<QComboBox>(find, "replaceWith");
+	QComboBox &dir = control<QComboBox>(find, "findDirectory");
+	QComboBox &patterns = control<QComboBox>(find, "findFilters");
+	QPushButton &replace = control<QPushButton>(find, "replaceInFiles");
+	QLabel &status = control<QLabel>(find, "findStatus");
+
+	explicit Replace(QDialog &dialog) : find(dialog) {}
+
+	void fill(const QString &needle, const QString &insert, const QString &mask, const QString &folder)
+	{
+		what.setEditText(needle);
+		with.setEditText(insert);
+		patterns.setEditText(mask);
+		dir.setEditText(folder);
+	}
+
+	void answer(QMessageBox::StandardButton choice, const QString &folder, const QString &mask)
+	{
+		bool answered = false;
+		QTimer::singleShot(30, qApp, [this, choice, folder, mask, &answered] {
+			auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+			check(box && box->objectName() == "replaceInFilesConfirm", "replacement confirmation is modal");
+			check(box->windowTitle() == label("Are you sure?", "Вы уверены?"), "localized confirmation title");
+			check(box->text().contains(label("Are you sure you want to replace all occurrences in:", "Вы точно хотите заменить все совпадения в директории:")) &&
+				box->text().contains(folder) && box->text().contains(label("For file type:", "Для типа файла(ов):")) && box->text().contains(mask),
+				"confirmation names the directory and file type");
+			check(box->standardButtons() == (QMessageBox::Ok | QMessageBox::Cancel) && box->defaultButton() == box->button(QMessageBox::Cancel) &&
+				box->escapeButton() == box->button(QMessageBox::Cancel), "OK/Cancel with Cancel as the safe default");
+			answered = true;
+			box->button(choice)->click();
+		});
+		replace.click();
+		check(answered, "confirmation answer was delivered");
+		waitUntil([&] { return !QApplication::activeModalWidget(); }, "confirmation and replacement finished");
+	}
+};
+
+void mainReplacement(QMainWindow &w, QTabWidget &main, QTabWidget &sub)
+{
+	auto &editor = *static_cast<ScintillaEditBase *>(main.widget(0));
+	auto &clone = *static_cast<ScintillaEditBase *>(sub.widget(0));
+	check(editor.send(SCI_GETDOCPOINTER) == clone.send(SCI_GETDOCPOINTER), "two panes share the named source");
+	const auto original = contents(editor);
+	const auto extra = QStringLiteral("память МЕТКА\r\nчерновик\r\n").toUtf8();
+	editor.sends(SCI_APPENDTEXT, extra.size(), extra.constData());
+	const auto dirty = original + extra;
+	auto &action = command(w, IDM_SEARCH_FINDINFILES);
+	check(action.isEnabled() && action.shortcuts().contains(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_F)), "standard Ctrl+Shift+F binding");
+	Replace r(shortcut(w, editor));
+	check(r.replace.isEnabled() && r.replace.text().remove('&') == label("Replace in Files", "Заменить в Файлах"), "localized Replace in Files button");
+	const auto folder = absolute(project), mask = QStringLiteral("*.rs *.txt");
+	r.fill(word, QStringLiteral("НЕ_ЗАПОМНИТЬ"), mask, folder);
+	r.answer(QMessageBox::Cancel, folder, mask);
+	check(contents(editor) == dirty && editor.send(SCI_GETMODIFY) && disk(dirtyFile) == original,
+		"Cancel leaves the buffer and every file untouched");
+	r.fill(word, replacement, mask, folder);
+	r.answer(QMessageBox::Ok, folder, mask);
+	auto expected = dirty;
+	expected.replace(word.toUtf8(), replacement.toUtf8());
+	check(contents(editor) == expected && contents(clone) == expected && !editor.send(SCI_GETMODIFY) && !clone.send(SCI_GETMODIFY),
+		"replacement uses and saves the dirty shared buffer");
+	check(disk(dirtyFile) == expected, "the saved file includes unrelated unsaved edits, as in Notepad++");
+	check(main.count() == 2 && sub.count() == 1, "closed replacement targets do not open editor tabs");
+	check(r.status.text().contains('4') && r.status.text().startsWith(label("Replace in Files", "Замена в файлах")),
+		"localized status counts four saved replacements: " + r.status.text());
+	check(editor.send(SCI_CANUNDO), "the batch replacement is a single undoable edit");
+	editor.send(SCI_UNDO);
+	check(contents(editor) == dirty && editor.send(SCI_GETMODIFY), "Undo restores the pre-replacement dirty buffer");
+	editor.send(SCI_REDO);
+	check(contents(editor) == expected && !editor.send(SCI_GETMODIFY), "Redo returns exactly to the saved state");
+}
+
+void ignoreUnsaved(QMainWindow &w, ScintillaEditBase &editor)
+{
+	Replace r(shortcut(w, editor));
+	check(r.with.count() > 0 && r.with.itemText(0) == replacement && r.with.findText(QStringLiteral("НЕ_ЗАПОМНИТЬ")) < 0,
+		"only the confirmed replacement enters the history");
+	QSettings prefs(QSettings::IniFormat, QSettings::UserScope, "notepad-plus-plus", "linux-preview");
+	prefs.setValue("Search/FiF_ignoreunsavedChangesInOpenedFiles", true);
+	prefs.sync();
+	const auto before = disk(dirtyFile);
+	const auto memory = QStringLiteral("ТОЛЬКО_В_ПАМЯТИ МЕТКА\r\n").toUtf8();
+	editor.send(SCI_SELECTALL);
+	editor.sends(SCI_REPLACESEL, 0, memory.constData());
+	const auto folder = absolute(project), mask = QStringLiteral("открытый.rs");
+	r.fill(word, replacement, mask, folder);
+	r.answer(QMessageBox::Ok, folder, mask);
+	auto expected = before;
+	expected.replace(word.toUtf8(), replacement.toUtf8());
+	check(disk(dirtyFile) == expected, "disk-only replacement writes the disk version");
+	check(contents(editor) == memory && editor.send(SCI_GETMODIFY), "the divergent open buffer remains untouched and dirty");
+	check(r.status.text().contains('1'), "disk-only replacement counts one file occurrence");
+	editor.send(SCI_EMPTYUNDOBUFFER);
+	editor.send(SCI_SETSAVEPOINT);
+}
+
+void cancelReplacement(QMainWindow &w, ScintillaEditBase &editor)
+{
+	Replace r(shortcut(w, editor));
+	const auto folder = absolute(QStringLiteral("ЗадержкаЗамены"));
+	r.fill(QStringLiteral("ОБЩИЙ_ТЕКСТ"), replacement, "*.txt", folder);
+	slowDirectory = QFile::encodeName(folder + '/');
+	readsUntilHold = 2;
+	bool clicked = false;
+	QTimer cancelWhenReading;
+	QObject::connect(&cancelWhenReading, &QTimer::timeout, [&] {
+		auto *progress = w.findChild<QProgressDialog *>("findFilesProgress");
+		if (clicked || !progress || !progress->isVisible() || !reading.tryAcquire())
+			return;
+		auto *button = progress->findChild<QPushButton *>();
+		check(button && button->isEnabled(), "visible cancellation action during replacement");
+		clicked = true;
+		button->click();
+	});
+	cancelWhenReading.start(10);
+	r.answer(QMessageBox::Ok, folder, "*.txt");
+	check(clicked, "cancellation returns while a replacement file read is pending");
+	releaseRead.release();
+	check(!editor.send(SCI_GETMODIFY), "an unrelated empty editor is not modified");
+}
+
+void schedule()
+{
+	const auto stage = qgetenv("NPP_SESSION_TEST_STAGE");
+	if (!stage.startsWith("replace-files-"))
+		return;
+	QTimer::singleShot(0, [stage] {
+		auto *ready = new QTimer(qApp);
+		QObject::connect(ready, &QTimer::timeout, [stage, ready] {
+			for (auto *widget : QApplication::topLevelWidgets())
+				if (auto *window = qobject_cast<QMainWindow *>(widget); window && window->isVisible())
+				{
+					auto &main = control<QTabWidget>(*window, "mainDocumentTabs");
+					auto &sub = control<QTabWidget>(*window, "subDocumentTabs");
+					const bool first = stage == "replace-files-main";
+					if (main.count() != (first ? 2 : 1) || sub.count() != (first ? 1 : 0))
+						return;
+					ready->stop();
+					if (first)
+						mainReplacement(*window, main, sub);
+					else if (stage == "replace-files-ignore")
+						ignoreUnsaved(*window, *static_cast<ScintillaEditBase *>(main.currentWidget()));
+					else if (stage == "replace-files-cancel")
+						cancelReplacement(*window, *static_cast<ScintillaEditBase *>(main.currentWidget()));
+					else
+						qFatal("Replace in Files: unknown stage %s", stage.constData());
+					check(window->close(), "normal exit after replacement checks");
+					return;
+				}
+		});
+		ready->start(30);
+	});
+}
+}
+
+extern "C" int open_read_nonblocking(const char *path)
+{
+	const int fd = ::open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+	if (fd >= 0 && readsUntilHold.load() > 0 && QByteArrayView(path).startsWith(slowDirectory) && readsUntilHold.fetch_sub(1) == 1)
+	{
+		check(QThread::currentThread() != qApp->thread(), "replacement file read runs off the GUI thread");
+		waitingFile = path;
+		reading.release();
+		check(releaseRead.tryAcquire(1, 7000), "editor responds to cancellation during pending replacement I/O");
+	}
+	return fd;
+}
+Q_COREAPP_STARTUP_FUNCTION(schedule)
