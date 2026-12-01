@@ -1,4 +1,5 @@
 #include "ScintillaEditBase.h"
+#include "../../lexilla/include/SciLexer.h"
 #include "menuCmdID.h"
 #include <QAbstractButton>
 #include <QAction>
@@ -261,6 +262,92 @@ void encodingSession(QMainWindow &window, QTabWidget &tabs, const QByteArray &st
 	require(window.isWindowModified() && !page.send(SCI_GETMODIFY), "only the save encoding changed");
 }
 
+void existingFileDefaults(QMainWindow &window, QTabWidget &tabs, const QByteArray &stage)
+{
+	require(tabs.count() == 1, "one named file opens with the new document preferences configured");
+	auto &page = pageAt(tabs, 0);
+	auto *charset = window.findChild<QLabel *>("statusCharset");
+	const bool ansi = stage == "defaults-ansi";
+	const auto before = bytes("input.txt");
+	require(charset && charset->text() == (ansi ? "ANSI" : "UTF-8"), "the system ANSI preference controls unmarked ASCII");
+	require(text(page) == before && page.send(SCI_GETEOLMODE) == SC_EOL_CR, "a file without a line ending uses the configured input EOL");
+	page.send(SCI_DOCUMENTEND);
+	page.send(SCI_NEWLINE);
+	append(page, u8"Я");
+	command(window, IDM_FILE_SAVE);
+	const auto expected = before + '\r' + (ansi ? QByteArray::fromHex("df") : QByteArray(u8"Я"));
+	require(bytes("input.txt") == expected, "save uses the actual decoder and configured input EOL, including after an embedded NUL");
+	command(window, IDM_FILE_RELOAD);
+	require(text(page) == before + u8"\rЯ" && !window.isWindowModified(), "reload retains the saved characters");
+}
+
+void draftTitles(QMainWindow &window, QTabWidget &main, const QByteArray &stage)
+{
+	auto *sub = window.findChild<QTabWidget *>("subDocumentTabs");
+	require(sub, "second tab strip exists");
+	if (stage == "draft-no-session")
+	{
+		require(main.count() == 2 && main.tabText(0) == cleanName && main.currentIndex() == 1 && main.tabText(1) == draftName
+			&& sub->count() == 0, "-nosession loads the requested file and honors the extra startup tab");
+		return;
+	}
+	if (stage == "draft-no-remember")
+	{
+		require(main.count() == 1 && main.tabText(0) == cleanName && sub->count() == 0,
+			"disabled session memory also disables the extra startup tab");
+		return;
+	}
+	const QString title = QStringLiteral("План & сроки.rs");
+	auto shown = title;
+	shown.replace('&', "&&");
+	if (stage == "draft-restored")
+	{
+		require(main.count() == 2 && main.tabText(1) == shown + '*', "content title restored from the saved session");
+		require(sub->count() == 3 && sub->tabText(0) == shown + '*' && sub->tabText(1) == QStringLiteral("Задачи*")
+			&& sub->currentIndex() == 2 && sub->tabText(2) == draftName, "add one fresh tab after restoring the active pane");
+		require(pageAt(main, 1).send(SCI_GETDOCPOINTER) == pageAt(*sub, 0).send(SCI_GETDOCPOINTER), "clones share the restored title and text");
+		auto &second = pageAt(*sub, 1);
+		second.send(SCI_GOTOPOS, 0);
+		second.sends(SCI_REPLACESEL, 0, "More ");
+		require(sub->tabText(1) == QStringLiteral("Задачи*"), "turning automatic titles off preserves the last title while editing");
+		return;
+	}
+
+	require(main.count() == 2 && main.tabText(0) == cleanName && main.tabText(1) == draftName && main.currentIndex() == 1,
+		"new untitled tab is selected after the named command-line file loaded");
+	auto &first = pageAt(main, 1);
+	append(first, u8"  Пл/ан :& ср*ок|и.rs  \nвторая строка");
+	require(main.tabText(1) == shown + '*' && window.windowTitle().contains(title), "first line supplies a sanitized, literal title");
+	require(first.send(SCI_GETLEXER) == SCLEX_RUST, "extension in the content title selects the Rust lexer");
+	command(window, IDM_VIEW_CLONE_TO_ANOTHER_VIEW);
+	require(sub->count() == 1 && sub->tabText(0) == shown + '*', "content title appears in both panes");
+	command(window, IDM_FILE_NEW);
+	auto &second = pageAt(*sub, 1);
+	require(sub->tabText(1) == draftName, "a renamed draft frees its new-document number");
+	append(second, title.toUpper().toUtf8());
+	require(sub->tabText(1) == draftName + '*', "duplicate first line is refused across both panes ignoring case");
+	auto replace = [&](const QByteArray &value) {
+		second.send(SCI_SETSEL, 0, second.send(SCI_GETLENGTH));
+		second.sends(SCI_REPLACESEL, 0, value.constData());
+	};
+	const QString longName(62, QChar('a'));
+	replace(longName.toUtf8() + u8"🌍x");
+	require(sub->tabText(1) == longName + '*', "63 UTF-16 units do not leave a split surrogate in a title");
+	replace(QByteArray(255, '/') + u8"т🌍");
+	require(sub->tabText(1) == QStringLiteral("т🌍*"), "stripping invalid characters preserves UTF-8 split across read chunks");
+	replace(u8"Задачи\nвторая");
+	require(sub->tabText(1) == QStringLiteral("Задачи*"), "first line supplies the new title");
+	append(second, u8" строка");
+	require(sub->tabText(1) == QStringLiteral("Задачи*"), "changes on later lines keep the title");
+	replace("<>/?*");
+	require(sub->tabText(1) == QStringLiteral("Задачи*"), "an empty sanitized first line keeps the previous title");
+	second.send(SCI_UNDO);
+	require(sub->tabText(1) == QStringLiteral("Задачи*") && text(second).startsWith(u8"Задачи"), "Undo recomputes the first line");
+	replace(u8"Убрать");
+	second.send(SCI_UNDO);
+	require(sub->tabText(1) == QStringLiteral("Задачи*"), "Undo restores a different first-line title");
+}
+
 void ambiguousBytesSession(QMainWindow &window, QTabWidget &tabs, bool restart)
 {
 	require(tabs.count() == 1, "one Windows-932 file");
@@ -433,7 +520,11 @@ void verify()
 	auto *tabs = window->findChild<QTabWidget *>("mainDocumentTabs");
 	require(tabs, "document tabs exist");
 	const auto stage = qgetenv("NPP_SESSION_TEST_STAGE");
-	if (stage.startsWith("alias-"))
+	if (stage.startsWith("defaults-"))
+		existingFileDefaults(*window, *tabs, stage);
+	else if (stage.startsWith("draft-"))
+		draftTitles(*window, *tabs, stage);
+	else if (stage.startsWith("alias-"))
 		ambiguousBytesSession(*window, *tabs, stage == "alias-recovered");
 	else if (stage.startsWith("encoding-"))
 		encodingSession(*window, *tabs, stage);

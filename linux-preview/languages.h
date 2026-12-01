@@ -44,7 +44,7 @@ struct Detection { const char *pattern; int command; };
 
 struct Definition
 {
-	int command;
+	int command, langType;
 	const char *label, *name, *description, *lexer, *extensions, *wordChars;
 	Range lightStyles, darkStyles, keywords, substyles, settings, eol;
 };
@@ -94,6 +94,26 @@ inline const QList<int> &commands()
 		return result;
 	}();
 	return list;
+}
+
+inline int fromLangType(int type)
+{
+	for (const auto &entry : Detail::definitions)
+		if (entry.langType == type)
+			return entry.command;
+	return IDM_LANG_TEXT;
+}
+
+inline int langType(int command)
+{
+	const auto *entry = Detail::definition(command);
+	return entry ? entry->langType : 0;
+}
+
+inline QString defaultExtension(int command)
+{
+	const auto *entry = Detail::definition(command);
+	return entry ? QString::fromLatin1(entry->extensions).section(' ', 0, 0, QString::SectionSkipEmpty) : QString();
 }
 
 inline QString label(int command)

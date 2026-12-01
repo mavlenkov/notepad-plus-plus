@@ -10,7 +10,7 @@ export TMPDIR="$case_dir" XDG_RUNTIME_DIR="$case_dir" XDG_CONFIG_HOME="$case_dir
 export QT_QPA_PLATFORM=offscreen QT_QPA_PLATFORMTHEME=generic
 unset DISPLAY WAYLAND_DISPLAY SESSION_MANAGER DBUS_SESSION_BUS_ADDRESS NPP_PREVIEW_SNAPSHOT
 probe_flags=()
-if [[ $probe == document-list || $probe == windows-dialog || $probe == window-order-session || $probe == file-status || $probe == monitoring ]]; then
+if [[ $probe == document-list || $probe == windows-dialog || $probe == window-order-session || $probe == file-status || $probe == monitoring || $probe == new-document ]]; then
     pkg-config --cflags --libs Qt6Test > "$case_dir/qt-test.flags"
     probe_flags+=("@$case_dir/qt-test.flags")
 fi
@@ -54,6 +54,21 @@ if [[ $probe == platform-language ]]; then
         timeout 20s env HOME="$case_dir/home" dbus-run-session -- "${probe_env[@]}" LC_ALL="$desktop.UTF-8" LANGUAGE="$desktop" \
             NPP_UI_LANGUAGE="$language" "$preview/work/npp-linux-preview" -nosession second.txt
     done
+    exit 0
+fi
+if [[ $probe == new-document ]]; then
+    for language in english russian german; do
+        export NPP_UI_LANGUAGE="$language" XDG_CONFIG_HOME="$case_dir/$language"
+        mkdir -m 700 "$XDG_CONFIG_HOME"
+        for stage in setup restart; do
+            timeout 30s "${probe_env[@]}" LC_ALL=C.UTF-8 PREVIEW_NEW_DOCUMENT_STAGE="$stage" "$preview/work/npp-linux-preview" -nosession
+        done
+    done
+    if [[ $(LC_ALL=ru_RU.cp1251 locale charmap 2>/dev/null) == CP1251 ]]; then
+        mkdir -m 700 "$case_dir/ansi"
+        timeout 30s "${probe_env[@]}" LC_ALL=ru_RU.cp1251 NPP_UI_LANGUAGE=russian XDG_CONFIG_HOME="$case_dir/ansi" \
+            PREVIEW_NEW_DOCUMENT_STAGE=ansi "$preview/work/npp-linux-preview" -nosession
+    fi
     exit 0
 fi
 if [[ $probe == preferences-language || $probe == file-language || $probe == editor-context || $probe == document-list || $probe == windows-dialog || $probe == clipboard-history || $probe == encodings || $probe == file-status || $probe == monitoring ]]; then

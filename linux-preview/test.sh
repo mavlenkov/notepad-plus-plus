@@ -27,6 +27,7 @@ python3 "$preview/tests/startup.py"
 "$preview/tests/documents.sh" column-editor
 "$preview/tests/documents.sh" ui-language
 "$preview/tests/documents.sh" preferences-language
+"$preview/tests/documents.sh" new-document
 "$preview/tests/documents.sh" file-language
 "$preview/tests/documents.sh" encodings
 "$preview/tests/documents.sh" file-status

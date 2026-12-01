@@ -11,6 +11,7 @@
 
 #include <QAction>
 #include <QActionGroup>
+#include <QStringDecoder>
 #include <QApplication>
 #include <QCheckBox>
 #include <QClipboard>
@@ -68,6 +69,7 @@
 #include "edit-commands.h"
 #include "editor-status.h"
 #include "encodings.h"
+#include "new-document-preferences.h"
 #include "editor-toolbar.h"
 #include "find-dialog.h"
 #include "file-status.h"
@@ -106,6 +108,7 @@ struct DocumentInfo
 	Encoding encoding;
 	unsigned char digest[32];
 	unsigned nonRoundtripEncoding;
+	bool detectedAnsi;
 };
 
 struct DocumentStats
@@ -113,10 +116,21 @@ struct DocumentStats
 	size_t bytes, lines, characters, words, selectedBytes, selectedCharacters, selectedRanges;
 };
 using CollectStats = bool (*)(void *, DocumentStats *);
-using Load = const char *(*)(void *, const char *, int, DocumentInfo *);
+struct FileReadOptions
+{
+	int32_t requested;
+	uint32_t defaultEol;
+	int32_t ansiCodepage;
+	bool openAnsiAsUtf8;
+};
+FileReadOptions readOptions(int requested, const NppNewDocument::Values &defaults)
+{
+	return {requested, static_cast<uint32_t>(defaults.eolMode), NppEncodings::systemAnsi(), defaults.openAnsiAsUtf8};
+}
+using Load = const char *(*)(void *, const char *, FileReadOptions, DocumentInfo *);
 struct MonitorLoader
 {
-	const char *(*prepare)(const char *path, uint64_t device, uint64_t inode, int requested, void **data);
+	const char *(*prepare)(const char *path, uint64_t device, uint64_t inode, FileReadOptions options, void **data);
 	const char *(*install)(void *view, const void *data, DocumentInfo *info);
 	void (*release)(void *data);
 };
@@ -273,6 +287,7 @@ struct DocumentState
 {
 	Source source = Source::Untitled;
 	int number = 0;
+	QString contentTitle;
 	QString path;
 	DocumentInfo info{};
 	Encoding savedEncoding = Encoding::Utf8;
@@ -322,7 +337,8 @@ public:
 			case Source::Example:
 				return NppUiLanguage::port("document.example");
 			case Source::Untitled:
-				return NppUiLanguage::misc("tab-untitled-string") + QString::number(doc->number);
+				return doc->contentTitle.isEmpty() ? NppUiLanguage::misc("tab-untitled-string") + QString::number(doc->number)
+					: doc->contentTitle;
 		}
 		return {};
 	}
@@ -333,7 +349,11 @@ public:
 			return doc->path;
 		if (doc->source == Source::Example)
 			return NppUiLanguage::port("document.example-copy");
-		return name() + ".txt";
+		const QString title = name();
+		if (!doc->contentTitle.isEmpty() && !QFileInfo(title).suffix().isEmpty())
+			return title;
+		const auto extension = Languages::defaultExtension(doc->language);
+		return extension.isEmpty() ? title : title + '.' + extension;
 	}
 
 	bool isUnchangedEmptyDraft() const
@@ -539,6 +559,7 @@ public:
 	PreviewWindow(Load load, Restore restore, Save save, Search search, FindMatches matches, CollectStats stats, NppLineSort::Sort sort, MonitorLoader monitorLoader);
 	bool addDocument(Source source, const QString &path = {}, DocumentPage *replaced = nullptr, const SessionStore::Entry *entry = nullptr, int requested = -1);
 	void openPaths(const QStringList &paths, bool monitorExisting = false);
+	void finishStartup();
 	bool startSession(bool bypass, bool demo, bool monitorOnOpen);
 	void loadSessionFile(const QString &path);
 
@@ -615,6 +636,8 @@ private:
 	DocumentPage *findFile(const QString &path, const DocumentPage *except = nullptr) const;
 	void updatePosition(const DocumentPage *page);
 	void updateCaption(DocumentPage *page, bool dirty);
+	void updateWindowTitle(DocumentPage *page);
+	void updateContentTitle(DocumentPage *page);
 	void updateActiveInfo(DocumentPage *page);
 	void showFileError(const QString &title, const QString &reason, const QString &path);
 	void openFiles();
@@ -823,14 +846,13 @@ void PreviewWindow::setDocumentWrap(DocumentPage *page, bool enabled)
 
 int PreviewWindow::freeNumber(const DocumentPage *replaced) const
 {
-	QSet<int> used;
+	const QString prefix = NppUiLanguage::misc("tab-untitled-string").toCaseFolded();
+	QSet<QString> used;
 	for (const auto *page : allPages())
-	{
 		if (page != replaced && page->doc->source == Source::Untitled)
-			used.insert(page->doc->number);
-	}
+			used.insert(page->name().toCaseFolded());
 	int number = 1;
-	while (used.contains(number))
+	while (used.contains(prefix + QString::number(number)))
 		++number;
 	return number;
 }
@@ -872,15 +894,86 @@ void PreviewWindow::updateCaption(DocumentPage *page, bool dirty)
 		setWindowModified(dirty);
 }
 
-void PreviewWindow::updateActiveInfo(DocumentPage *page)
+QString firstLineTitle(ScintillaEditBase &page)
 {
-	queueDocumentListRefresh();
-	_sessionChanged = true;
+	const auto end = page.send(SCI_GETLINEENDPOSITION, 0);
+	QStringDecoder decode(QStringDecoder::Utf8);
+	QString name;
+	const auto invalid = QStringLiteral("\\/:*?\"<>|");
+	bool leading = true;
+	// Stop after the visible name is full, even on a multi-megabyte first line.
+	for (sptr_t pos = 0; pos < end && name.size() < SessionStore::maxContentTitleLength;)
+	{
+		const auto size = std::min<sptr_t>(256, end - pos);
+		const auto *data = reinterpret_cast<const char *>(page.send(SCI_GETRANGEPOINTER, pos, size));
+		if (!data)
+			return {};
+		const QByteArrayView bytes(data, size);
+		const auto nul = bytes.indexOf('\0');
+		const QString part = decode(nul < 0 ? bytes : bytes.first(nul));
+		for (const QChar ch : part)
+		{
+			if (leading && ch == ' ')
+				continue;
+			leading = false;
+			if (ch.unicode() < 0x20 || ch.unicode() >= 0xfffe || invalid.contains(ch))
+				continue;
+			name += ch;
+			if (name.size() == SessionStore::maxContentTitleLength)
+				break;
+		}
+		if (nul >= 0)
+			break;
+		pos += size;
+	}
+	if (!name.isEmpty() && name.back().isHighSurrogate())
+		name.chop(1);
+	// Notepad++ trims ASCII spaces again after removing invalid filename characters.
+	while (name.endsWith(' '))
+		name.chop(1);
+	qsizetype start = 0;
+	while (start < name.size() && name[start] == ' ')
+		++start;
+	return name.mid(start);
+}
+
+void PreviewWindow::updateContentTitle(DocumentPage *page)
+{
+	const auto title = firstLineTitle(*page);
+	if (title.isEmpty() || page->name() == title)
+		return;
+	// The original compares full paths, so two untitled documents cannot share a name.
+	for (const auto *other : allPages())
+		if (other->doc->source == Source::Untitled && title.compare(other->name(), Qt::CaseInsensitive) == 0)
+			return;
+	const int oldLanguage = page->doc->language;
+	page->doc->contentTitle = title;
+	if (!page->doc->manualLanguage)
+		setDocumentLanguage(page, Languages::detect(title));
+	updateCaption(page, page->isDirty());
+	if (auto *active = currentDocument(); active && active->doc == page->doc)
+	{
+		if (oldLanguage == page->doc->language)
+			updateWindowTitle(active);
+		else
+			updateActiveInfo(active);
+	}
+}
+
+void PreviewWindow::updateWindowTitle(DocumentPage *page)
+{
 	setWindowFilePath(page->doc->path);
 	auto title = page->doc->source == Source::File ? QDir::toNativeSeparators(page->doc->path) : page->name();
 	title.replace("[*]", "[*][*]"); // Escape literal Qt modification markers in file names.
 	setWindowTitle("[*]" + title + " — " + NppUiLanguage::port("app.title"));
 	setWindowModified(page->isDirty());
+}
+
+void PreviewWindow::updateActiveInfo(DocumentPage *page)
+{
+	queueDocumentListRefresh();
+	_sessionChanged = true;
+	updateWindowTitle(page);
 	for (int id : Languages::commands())
 		_menus.command(id)->setChecked(id == page->doc->language);
 	_editorStatus->setDocument(*page, Languages::description(page->doc->language), static_cast<unsigned>(page->doc->info.encoding),
@@ -971,6 +1064,7 @@ bool PreviewWindow::snapshot(bool includeChanges, QString &error)
 			item.id = page->doc->sessionId;
 			item.kind = page->doc->source;
 			item.number = page->doc->number;
+			item.contentNamed = !page->doc->contentTitle.isEmpty() && item.kind == Source::Untitled;
 			item.diskStamp = page->doc->diskStamp;
 			if (includeChanges)
 				item.acknowledgedChange = page->doc->acknowledgedChange;
@@ -1231,6 +1325,12 @@ void PreviewWindow::loadSessionFile(const QString &path)
 		showFileError(NppUiLanguage::message("FileInaccessibleUserSession", "title"), NppUiLanguage::port("session.files-missing"), missing.join('\n'));
 }
 
+void PreviewWindow::finishStartup()
+{
+	if (_preferences.value(rememberSession, true).toBool() && NppNewDocument::settings(_preferences).addOnStartup)
+		addDocument(Source::Untitled);
+}
+
 void PreviewWindow::preparePage(DocumentPage &page)
 {
 	styleEditor(page);
@@ -1278,6 +1378,7 @@ bool PreviewWindow::addDocument(Source source, const QString &path, DocumentPage
 		page->doc->number = entry && entry->number > 0 ? entry->number : freeNumber(replaced);
 	preparePage(*page);
 
+	const auto defaults = NppNewDocument::settings(_preferences);
 	const auto filename = source == Source::File ? QFile::encodeName(path) : QByteArray("");
 	const auto *input = source == Source::Example ? nullptr : filename.constData();
 	const bool recovered = entry && entry->dirty && entry->contents.has_value();
@@ -1289,10 +1390,12 @@ bool PreviewWindow::addDocument(Source source, const QString &path, DocumentPage
 	}
 	if (entry)
 		requested = entry->diskEncoding;
+	else if (source == Source::Untitled)
+		requested = defaults.encoding;
 	const char *error = recovered
 		? _restore(page.get(), entry->contents->constData(), entry->contents->size(), static_cast<Encoding>(entry->currentEncoding),
 			entry->eolMode, &page->doc->info)
-		: _load(page.get(), input, requested, &page->doc->info);
+		: _load(page.get(), input, readOptions(requested, defaults), &page->doc->info);
 	if (error)
 	{
 		showFileError(NppUiLanguage::message("OpenFileNoFolderError", "title"), NppUiLanguage::port(error), path);
@@ -1304,13 +1407,19 @@ bool PreviewWindow::addDocument(Source source, const QString &path, DocumentPage
 		page->doc->rememberDecoder(requested);
 		page->doc->recordDiskRevision(disk);
 	}
-	if (!page->setLanguage(source == Source::Example ? IDM_LANG_RUST : page->detectLanguage(path)))
+	page->doc->ansiMode = source == Source::Untitled && !entry ? defaults.ansiMode : page->doc->info.detectedAnsi;
+	const int language = source == Source::Untitled ? (entry ? entry->language : defaults.language)
+		: source == Source::Example ? IDM_LANG_RUST : page->detectLanguage(path);
+	if (!page->setLanguage(language))
 		page->setLanguage(IDM_LANG_TEXT);
 	page->doc->savedEncoding = recovered ? static_cast<Encoding>(entry->savedEncoding) : page->doc->info.encoding;
 	if (entry)
 	{
 		page->doc->sessionId = entry->id;
-		page->doc->ansiMode = entry->ansiMode && static_cast<int>(page->doc->info.encoding) == NppEncodings::systemAnsi();
+		if (entry->contentNamed)
+			page->doc->contentTitle = entry->filename;
+		if (entry->ansiMode)
+			page->doc->ansiMode = static_cast<int>(page->doc->info.encoding) == NppEncodings::systemAnsi();
 		if (recovered)
 		{
 			page->doc->info.nonRoundtripEncoding = entry->nonRoundtripEncoding;
@@ -1349,6 +1458,9 @@ DocumentPage *PreviewWindow::attachPage(std::unique_ptr<DocumentPage> page, Docu
 		{
 			editor->doc->needsBackup = true;
 			_sessionChanged = true;
+			if (editor->doc->source == Source::Untitled && editor->send(SCI_LINEFROMPOSITION, position) == 0
+				&& NppNewDocument::useContentAsTabName(_preferences))
+				updateContentTitle(editor);
 			for (size_t i = 0; i < _views.size(); ++i)
 				if (_beginEnd[i].command && _views[i]->currentWidget() == editor)
 					_beginEnd[i].modified(static_cast<int>(flags) & SC_MOD_INSERTTEXT, position, length);
@@ -1514,7 +1626,7 @@ struct MonitorUpdate
 	const char *error = nullptr;
 };
 
-MonitorUpdate readMonitoredFile(MonitorLoader loader, const QString &path, QString knownStamp, const QString &failedStamp, bool visible, int requested)
+MonitorUpdate readMonitoredFile(MonitorLoader loader, const QString &path, QString knownStamp, const QString &failedStamp, bool visible, FileReadOptions options)
 {
 	using namespace NppFileStatus;
 	MonitorUpdate update{inspect(path), std::move(knownStamp), {}, nullptr};
@@ -1523,7 +1635,7 @@ MonitorUpdate readMonitoredFile(MonitorLoader loader, const QString &path, QStri
 		return update;
 	void *data = nullptr;
 	update.error = loader.prepare(QFile::encodeName(path).constData(), disk.stamp.section(':', 0, 0).toULongLong(),
-		disk.stamp.section(':', 1, 1).toULongLong(), requested, &data);
+		disk.stamp.section(':', 1, 1).toULongLong(), options, &data);
 	if (data)
 		update.prepared = std::shared_ptr<void>(data, loader.release);
 	auto after = inspect(path);
@@ -1582,7 +1694,8 @@ void PreviewWindow::pollMonitor(DocumentPage *page)
 			monitor->failedStamp.clear();
 	});
 	const int requested = page->doc->diskEncoding < 0 ? -2 : page->doc->diskEncoding;
-	job->setFuture(QtConcurrent::run(readMonitoredFile, _monitorLoader, path, baseline, monitor->failedStamp, visibleInView(page), requested));
+	job->setFuture(QtConcurrent::run(readMonitoredFile, _monitorLoader, path, baseline, monitor->failedStamp, visibleInView(page),
+		readOptions(requested, NppNewDocument::settings(_preferences))));
 }
 
 bool PreviewWindow::reloadDocument(DocumentPage *page, const NppFileStatus::Observation &disk, ReloadMode mode, const void *prepared, std::optional<int> requested)
@@ -1596,7 +1709,7 @@ bool PreviewWindow::reloadDocument(DocumentPage *page, const NppFileStatus::Obse
 	const auto path = QFile::encodeName(page->doc->path);
 	const int decoder = requested.value_or(page->doc->diskEncoding);
 	const char *error = prepared ? _monitorLoader.install(page, prepared, &page->doc->info)
-		: _load(page, path.constData(), decoder, &page->doc->info);
+		: _load(page, path.constData(), readOptions(decoder, NppNewDocument::settings(_preferences)), &page->doc->info);
 	if (error)
 	{
 		if (mode != ReloadMode::Monitor)
@@ -1607,8 +1720,8 @@ bool PreviewWindow::reloadDocument(DocumentPage *page, const NppFileStatus::Obse
 	}
 	page->doc->savedEncoding = page->doc->info.encoding;
 	page->doc->rememberDecoder(decoder);
-	if (static_cast<int>(page->doc->info.encoding) != NppEncodings::systemAnsi())
-		page->doc->ansiMode = false;
+	page->doc->ansiMode = page->doc->info.detectedAnsi
+		|| (page->doc->ansiMode && static_cast<int>(page->doc->info.encoding) == NppEncodings::systemAnsi());
 	page->doc->recordDiskRevision(disk);
 	const auto newDocument = page->send(SCI_GETDOCPOINTER);
 	const bool replaced = newDocument != oldDocument;
@@ -1802,7 +1915,7 @@ void PreviewWindow::addPreferencesMenu()
 		dialog.setWindowTitle(NppUiLanguage::attribute("Preference", "title", "Preferences"));
 		auto *layout = new QGridLayout(&dialog);
 		auto *categories = new QListWidget(&dialog);
-		for (const char *section : {"Preference/Global", "Preference/Tabbar", "Preference/Scintillas2", "Preference/Highlighting",
+		for (const char *section : {"Preference/Global", "Preference/Tabbar", "Preference/Scintillas2", "Preference/NewDoc", "Preference/Highlighting",
 			"Preference/Backup", "Preference/MultiInstance", "Preference/MISC"})
 			categories->addItem(NppUiLanguage::attribute(section, "title"));
 		categories->setMaximumWidth(190);
@@ -1834,6 +1947,7 @@ void PreviewWindow::addPreferencesMenu()
 		pages->addWidget(general);
 		pages->addWidget(_tabPreferences->page(pages));
 		pages->addWidget(multiEditingPage(pages));
+		pages->addWidget(NppNewDocument::page(pages, _preferences));
 		pages->addWidget(NppMarkStyles::preferencesPage(pages, _preferences));
 		const auto backupLabel = [](int id) { return NppUiLanguage::dialog("Preference/Backup", id); };
 		auto *backup = new QGroupBox(backupLabel(IDC_BACKUPDIR_RESTORESESSION_GRP_STATIC), pages);
@@ -3242,6 +3356,8 @@ extern "C" int open_window(int argc, char **argv, Load load, Restore restore, Sa
 	}
 	else
 		window.openPaths(paths, monitor);
+	if (!demo)
+		window.finishStartup();
 	const auto snapshot = qEnvironmentVariable("NPP_PREVIEW_SNAPSHOT");
 	if (!snapshot.isEmpty())
 		QTimer::singleShot(350, &window, [&window, snapshot] { window.grab().save(snapshot); });

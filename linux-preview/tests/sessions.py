@@ -73,6 +73,42 @@ class Profile:
 
 
 def exercise(root, env):
+    # A regional default for new tabs must not reinterpret a valid UTF-8 file containing NUL.
+    for stage, locale, option, page, contents in (
+        ("defaults-nul", "C.UTF-8", "false", 1251, b"abc\0def"),
+        ("defaults-ansi", "ru_RU.cp1251", "false", -1, b"plain"),
+        ("defaults-utf8", "ru_RU.cp1251", "true", -1, b"plain"),
+    ):
+        profile = Profile(root / stage, env)
+        profile.env["LC_ALL"] = locale
+        if locale == "ru_RU.cp1251" and subprocess.run(
+                ["locale", "charmap"], env=dict(os.environ, LC_ALL=locale), check=False,
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout.strip() != b"CP1251":
+            print(f"SKIP {stage} requires the ru_RU.cp1251 locale")
+            continue
+        ini = Path(profile.env["XDG_CONFIG_HOME"]) / "notepad-plus-plus" / "linux-preview.ini"
+        ini.parent.mkdir()
+        ini.write_text(f"[NewDocDefaultSettings]\nformat=1\nencoding=4\ncodepage={page}\nopenAnsiAsUTF8={option}\n")
+        (profile.directory / "input.txt").write_bytes(contents)
+        profile.run(stage, "-nosession", "input.txt")
+        print(f"PASS {stage} on named files, EOL for single-line input, actual saved bytes and reload")
+
+    titles = Profile(root / "draft-titles", env)
+    ini = Path(titles.env["XDG_CONFIG_HOME"]) / "notepad-plus-plus" / "linux-preview.ini"
+    ini.parent.mkdir()
+    options = "[NewDocDefaultSettings]\naddNewDocumentOnStartup=true\nuseContentAsTabName="
+    ini.write_text(options + "true\n")
+    titles.run("draft-create", clean)
+    entries = ElementTree.parse(titles.session / "session.xml").findall("./Session/*/File")
+    assert [e.get("filename") for e in entries if e.get("linuxContentNamed") == "yes"] == [
+        "План & сроки.rs", "План & сроки.rs", "Задачи"]
+    ini.write_text(options + "false\n")
+    titles.run("draft-restored")
+    titles.run("draft-no-session", "-nosession", clean)
+    ini.write_text(options + "true\n[Backup]\nRememberSession=false\n")
+    titles.run("draft-no-remember", clean)
+    print("PASS startup drafts, first-line titles, collisions across views, Undo and content names after restart")
+
     codes = Profile(root / "encodings", env)
     file = codes.directory / "ambiguous.txt"
     file.write_bytes(bytes.fromhex("c3a9"))

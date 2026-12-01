@@ -208,6 +208,8 @@ def generate():
     dark, dark_base = theme(SRC.parent / "installer/themes/DarkModeDefault.xml")
     stylers = parse_rows(styles_path, "LexerStyles")
     labels, commands, setups, cpp = language_sources()
+    lang_enum = find_body((SRC / "MISC/PluginsManager/Notepad_plus_msgs.h").read_text(), "enum LangType")
+    lang_types = {name: i for i, name in enumerate(re.findall(r"\bL_\w+\b", re.sub(r"//[^\n]*", "", lang_enum)))}
     canonical, session_aliases = session_names(labels, commands)
     by_key = {labels[lang][0]: (lang, cmd) for lang, cmd in commands.items()}
     texts = {}
@@ -250,7 +252,7 @@ def generate():
             for offset in range(size):
                 if item := get_words(source, f"substyle{first+offset}"):
                     words.append((first_style+offset, item))
-        definitions.append((command, literal(canonical[command]), literal(key), literal(description), literal(lexer),
+        definitions.append((command, lang_types[lang], literal(canonical[command]), literal(key), literal(description), literal(lexer),
                             literal(language.get("ext","")), literal(chars),
                             styles.add(merge_styles(light,names)), styles.add(merge_styles(dark,names)),
                             keywords.add(words), substyles.add(alloc),

@@ -33,6 +33,7 @@
 class SessionStore final
 {
 public:
+	static constexpr int maxContentTitleLength = 63;
 	enum class Kind { Example, Untitled, File };
 	enum class Status { Empty, Loaded, Recovered, Busy, Error };
 	struct Entry : NppSession::File
@@ -41,7 +42,7 @@ public:
 		Kind kind = Kind::File;
 		int number = 0, language = 0, currentEncoding = 0, savedEncoding = 0, eolMode = 2;
 		int diskEncoding = -1, nonRoundtripEncoding = 0;
-		bool ansiMode = false, manualLanguage = false, dirty = false, textDirty = false;
+		bool contentNamed = false, ansiMode = false, manualLanguage = false, dirty = false, textDirty = false;
 		// Absent on an unchanged dirty tab reuses its last committed generation.
 		// An engaged, zero-size value represents an edit deleting the entire text.
 		std::optional<QByteArray> contents;
@@ -284,6 +285,8 @@ public:
 				a["linuxId"] = entry.id;
 				a["linuxKind"] = QString::number(static_cast<int>(entry.kind));
 				a["linuxNumber"] = QString::number(entry.number);
+				if (entry.contentNamed)
+					a["linuxContentNamed"] = "yes";
 				a["linuxLanguage"] = QString::number(entry.language);
 				a["linuxCurrentEncoding"] = QString::number(entry.currentEncoding);
 				a["linuxSavedEncoding"] = QString::number(entry.savedEncoding);
@@ -410,7 +413,7 @@ private:
 		// These fields describe one logical buffer; caret, scroll and folds belong to each view.
 		const auto fields = [](const Entry &e) {
 			return std::tie(e.filename, e.kind, e.number, e.language, e.currentEncoding, e.savedEncoding,
-				e.diskEncoding, e.nonRoundtripEncoding, e.ansiMode, e.eolMode, e.endings, e.manualLanguage, e.dirty, e.textDirty, e.diskStamp, e.acknowledgedChange);
+				e.diskEncoding, e.nonRoundtripEncoding, e.contentNamed, e.ansiMode, e.eolMode, e.endings, e.manualLanguage, e.dirty, e.textDirty, e.diskStamp, e.acknowledgedChange);
 		};
 		return fields(a) == fields(b);
 	}
@@ -420,6 +423,8 @@ private:
 		const int kind = static_cast<int>(e.kind);
 		return kind >= 0 && kind <= 2 && !e.id.isEmpty() && !e.filename.isEmpty() &&
 			(e.kind != Kind::File || QDir::isAbsolutePath(e.filename)) && e.number >= 0 &&
+			(!e.contentNamed || (e.kind == Kind::Untitled && e.filename.size() <= maxContentTitleLength &&
+				!e.filename.contains('/') && !e.filename.contains('\\'))) &&
 			NppEncodings::supported(e.currentEncoding) && NppEncodings::supported(e.savedEncoding) &&
 			(e.diskEncoding == -1 || NppEncodings::supported(e.diskEncoding)) &&
 			(e.nonRoundtripEncoding == 0 || (e.nonRoundtripEncoding > 3 && NppEncodings::supported(e.nonRoundtripEncoding))) &&
@@ -772,6 +777,8 @@ inline bool SessionStore::decode(const QByteArray &xml, Snapshot &out, QMap<QStr
 			entry.id = a.take("linuxId");
 			entry.kind = static_cast<Kind>(integer("linuxKind"));
 			entry.number = integer("linuxNumber");
+			if (a.contains("linuxContentNamed"))
+				entry.contentNamed = flag("linuxContentNamed");
 			entry.language = integer("linuxLanguage");
 			entry.currentEncoding = integer("linuxCurrentEncoding");
 			entry.savedEncoding = integer("linuxSavedEncoding");

@@ -17,6 +17,7 @@
 #include <QListWidget>
 #include <QMainWindow>
 #include <QPushButton>
+#include <QRadioButton>
 #include <QSettings>
 #include <QStackedWidget>
 #include <QTimer>
@@ -125,6 +126,8 @@ QStringList visibleCaptions(QWidget *page)
 			captions.append(group->title());
 		else if (auto *box = qobject_cast<QCheckBox *>(widget))
 			captions.append(box->text());
+		else if (auto *radio = qobject_cast<QRadioButton *>(widget); radio && !radio->text().isEmpty())
+			captions.append(radio->text());
 		else if (auto *label = qobject_cast<QLabel *>(widget))
 			captions.append(label->text());
 	}
@@ -215,6 +218,7 @@ void verify(QDialog &dialog)
 		{"Global", {6123}},
 		{"Tabbar", {6125, 6108, 6126, 6109, 6110, 6112, 6115, 6135, 6111}},
 		{"Scintillas2", {6521, 6522, 6523}},
+		{"NewDoc", {6419, 6401, 6402, 6403, 6404, 6405, 6406, 6407, 6420, 6408, 6409, 6410, 6411, 6432, 6433}},
 		{"Highlighting", {6351, 6352, 6353}},
 		{"Backup", {6817, 6309, 6818, 6819, 6821, 6822}},
 		{"MultiInstance", {6181, 6182, 6183, 6184}},

@@ -110,8 +110,10 @@ void preferences(QMainWindow &window, bool restart)
 		const auto items = list->findItems("Подсветка", Qt::MatchExactly);
 		check(items.size() == 1, "native highlighting category");
 		const int row = list->row(items.first());
-		check(row > 0 && row + 1 < list->count() && list->item(row - 1)->text() == "Правка 2"
-			&& list->item(row + 1)->text() == "Резервное Копирование", "native category order");
+		const auto newDocument = list->findItems("Новый Документ", Qt::MatchExactly);
+		const auto backup = list->findItems("Резервное Копирование", Qt::MatchExactly);
+		check(newDocument.size() == 1 && backup.size() == 1 && list->row(newDocument.first()) < row
+			&& row < list->row(backup.first()), "highlighting follows new document preferences and precedes backup");
 		list->setCurrentItem(items.first());
 		auto *match = dialog->findChild<QCheckBox *>("markAllMatchCase");
 		auto *word = dialog->findChild<QCheckBox *>("markAllWholeWordOnly");
