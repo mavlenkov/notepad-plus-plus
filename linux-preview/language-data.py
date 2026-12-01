@@ -250,7 +250,7 @@ def generate():
             for offset in range(size):
                 if item := get_words(source, f"substyle{first+offset}"):
                     words.append((first_style+offset, item))
-        definitions.append((command, literal(canonical[command]), literal(description), literal(lexer),
+        definitions.append((command, literal(canonical[command]), literal(key), literal(description), literal(lexer),
                             literal(language.get("ext","")), literal(chars),
                             styles.add(merge_styles(light,names)), styles.add(merge_styles(dark,names)),
                             keywords.add(words), substyles.add(alloc),

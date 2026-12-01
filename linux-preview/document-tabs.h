@@ -106,6 +106,12 @@ public:
 		moveTab(from, std::clamp(target, pinned ? 0 : boundary, pinned ? boundary - 1 : count() - 1));
 	}
 
+	void reorder(const QList<QWidget *> &pages)
+	{
+		for (int to = 0; to < pages.size(); ++to)
+			moveTab(indexOf(pages[to]), to);
+	}
+
 	bool pinEnabled() const { return _pinEnabled; }
 
 	void setButtonOptions(bool close, bool pin, bool onlyPinned, bool inactive)

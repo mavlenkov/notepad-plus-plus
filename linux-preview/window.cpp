@@ -2,6 +2,7 @@
 #include <array>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <sys/stat.h>
@@ -75,6 +76,7 @@
 #include "tab-context.h"
 #include "tab-preferences.h"
 #include "view-options.h"
+#include "windows-dialog.h"
 #include "upstream-menu.h"
 #include "ScintillaEditBase.h"
 #include "BoostRegexSearch.h"
@@ -190,6 +192,17 @@ QString diskStamp(const QString &path)
 		return {};
 	return QStringLiteral("%1:%2:%3:%4:%5:%6:%7").arg(info.st_dev).arg(info.st_ino).arg(info.st_size)
 		.arg(info.st_mtim.tv_sec).arg(info.st_mtim.tv_nsec).arg(info.st_ctim.tv_sec).arg(info.st_ctim.tv_nsec);
+}
+
+std::optional<timespec> modifiedFromStamp(const QString &stamp)
+{
+	// diskStamp records the original mtime at open/save, including for recovered buffers.
+	bool secondsOk = false, nanosOk = false;
+	const auto seconds = stamp.section(':', 3, 3).toLongLong(&secondsOk);
+	const auto nanos = stamp.section(':', 4, 4).toLong(&nanosOk);
+	if (!secondsOk || !nanosOk || nanos < 0 || nanos >= 1000000000)
+		return std::nullopt;
+	return timespec{static_cast<time_t>(seconds), nanos};
 }
 
 struct DocumentState
@@ -488,6 +501,9 @@ private:
 	QString findAll(const QByteArray &needle, unsigned mode, unsigned flags, bool allDocuments);
 	QString markAll(const QByteArray &needle, unsigned mode, unsigned flags, QString &hint, bool &succeeded);
 	void addTabMenu();
+	QList<NppWindowOrder::Entry> windowEntries(DocumentTabs *view) const;
+	bool applyWindowOrder(DocumentTabs *view, const QList<QWidget *> &pages);
+	void showWindowsDialog();
 	void setTabColour(DocumentPage *page, int colour);
 	void addDocumentList(QMenu *menu, bool numbered);
 	void addDocumentListPanel();
@@ -520,7 +536,7 @@ private:
 	std::array<int, 2> _zoom{};
 	bool _syncZoom = false;
 	void setViewZoom(DocumentTabs *view, int zoom);
-	void closeTab(int index);
+	bool closeTab(int index);
 	void removePage(DocumentPage *page);
 	QString sessionDirectory() const { return QFileInfo(_preferences.fileName()).dir().filePath(QStringLiteral("session")); }
 	void confirmRecoveredSession(const QString &diagnostic);
@@ -1471,6 +1487,13 @@ bool PreviewWindow::saveDocument(DocumentPage *page)
 {
 	if (!page->isDirty())
 		return false;
+	if (page->send(SCI_GETREADONLY))
+	{
+		const auto name = page->doc->source == Source::File ? page->doc->path : page->name();
+		showFileError(NppUiLanguage::message("ReadOnlyFileCannotBeSaved", "title"),
+			NppUiLanguage::message("ReadOnlyFileCannotBeSaved", "message").replace("$STR_REPLACE$", name), {});
+		return false;
+	}
 	return page->doc->source == Source::File ? writeFile(page, page->doc->path) : saveAs(page);
 }
 
@@ -1614,17 +1637,21 @@ void PreviewWindow::removePage(DocumentPage *page)
 	queueSnapshot();
 }
 
-void PreviewWindow::closeTab(int index)
+bool PreviewWindow::closeTab(int index)
 {
 	auto *page = documentAt(index);
-	if (!page || (allPages().size() == 1 && page->isUnchangedEmptyDraft()))
-		return;
+	if (!page)
+		return false;
+	// Closing the last empty draft dismisses the Windows dialog but leaves the editor's blank page.
+	if (allPages().size() == 1 && page->isUnchangedEmptyDraft())
+		return true;
 	if (!peerIn(page, otherView(_tabs)) && !mayClose(page))
-		return;
+		return false;
 	removePage(page);
 	normalizeViews();
 	activatePage(currentDocument());
 	periodicSnapshot();
+	return true;
 }
 
 void PreviewWindow::closeGroup(int command)
@@ -2261,8 +2288,95 @@ void PreviewWindow::setTabColour(DocumentPage *page, int colour)
 		}
 }
 
+QList<NppWindowOrder::Entry> PreviewWindow::windowEntries(DocumentTabs *view) const
+{
+	QList<NppWindowOrder::Entry> entries;
+	for (int i = 0; i < view->count(); ++i)
+	{
+		auto *page = static_cast<DocumentPage *>(view->widget(i));
+		const auto &doc = *page->doc;
+		auto modified = _session && page->isDirty() ? _session->backupModified(doc.sessionId) : std::nullopt;
+		if (!modified)
+			modified = modifiedFromStamp(doc.diskStamp);
+		QDateTime date;
+		int ticks = 0;
+		if (modified)
+		{
+			date = QDateTime::fromSecsSinceEpoch(modified->tv_sec).addMSecs(modified->tv_nsec / 1000000);
+			ticks = (modified->tv_nsec % 1000000) / 100;
+		}
+		entries.append({page, page->name(), doc.path, Languages::internalName(doc.language),
+			page->send(SCI_GETLENGTH), date, page->isDirty(), bool(page->send(SCI_GETREADONLY)), ticks});
+	}
+	return entries;
+}
+
+bool PreviewWindow::applyWindowOrder(DocumentTabs *view, const QList<QWidget *> &pages)
+{
+	const QSet<QWidget *> requested(pages.cbegin(), pages.cend());
+	if (view->count() != pages.size() || requested.size() != pages.size())
+		return false;
+	for (int i = 0; i < view->count(); ++i)
+		if (!requested.contains(view->widget(i)))
+			return false;
+	if (view->pinnedCount())
+	{
+		auto *dialog = QApplication::activeModalWidget();
+		if (QMessageBox::question(dialog ? dialog : this, NppUiLanguage::message("UnPin2Sort", "title"),
+			NppUiLanguage::message("UnPin2Sort", "message"), QMessageBox::Yes | QMessageBox::No, QMessageBox::Yes) != QMessageBox::Yes)
+			return false;
+		// Start in the other view so shared pins leave its pinned group in their original order.
+		auto *other = otherView(view);
+		for (int i = other->pinnedCount() - 1; i >= 0; --i)
+		{
+			auto *peer = static_cast<DocumentPage *>(other->widget(i));
+			if (peerIn(peer, view))
+				other->setPinned(peer, false);
+		}
+		for (int i = view->pinnedCount() - 1; i >= 0; --i)
+			view->setPinned(view->widget(i), false);
+	}
+	view->reorder(pages);
+	return true;
+}
+
+void PreviewWindow::showWindowsDialog()
+{
+	auto *view = _tabs;
+	WindowsDialog dialog(this, [this, view] { return windowEntries(view); }, view->currentWidget(),
+		[this](QWidget *page) { activatePage(static_cast<DocumentPage *>(page)); },
+		[this](QWidget *page) { saveDocument(static_cast<DocumentPage *>(page)); },
+		[this, view](QWidget *page) {
+			const int index = view->indexOf(page);
+			if (index < 0)
+				return false;
+			selectView(view);
+			return closeTab(index);
+		},
+		[this, view](const QList<QWidget *> &pages) {
+			const int index = view->currentIndex();
+			if (!applyWindowOrder(view, pages))
+				return false;
+			view->setCurrentIndex(index);
+			return true;
+		});
+	dialog.exec();
+}
+
 void PreviewWindow::addTabMenu()
 {
+	onCommand(IDM_WINDOW_WINDOWS, &PreviewWindow::showWindowsDialog);
+	for (int id = IDM_WINDOW_SORT_FN_ASC; id <= IDM_WINDOW_SORT_FD_DSC; ++id)
+		onCommand(id, [this, id] {
+			auto *view = _tabs;
+			auto entries = windowEntries(view);
+			const int offset = id - IDM_WINDOW_SORT_FN_ASC;
+			NppWindowOrder::sort(entries, offset / 2, (offset % 2) != 0);
+			QList<QWidget *> pages;
+			for (const auto &entry : entries)
+				pages.append(entry.page);
+			applyWindowOrder(view, pages);
+		});
 	onCommand(IDM_VIEW_GOTO_ANOTHER_VIEW, [this] { transferPage(currentDocument(), false); });
 	onCommand(IDM_VIEW_CLONE_TO_ANOTHER_VIEW, [this] { transferPage(currentDocument(), true); });
 	onCommand(IDM_VIEW_SWITCHTO_OTHER_VIEW, [this] {

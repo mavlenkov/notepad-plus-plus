@@ -59,6 +59,16 @@ public:
 	}
 	bool writable() const { return _writable; }
 
+	std::optional<timespec> backupModified(const QString &documentId) const
+	{
+		const auto ref = _refs.constFind(documentId);
+		struct stat info{};
+		if (ref == _refs.cend() || ::fstatat(_dir, ref.value().constData(), &info, AT_SYMLINK_NOFOLLOW) != 0 ||
+			!S_ISREG(info.st_mode))
+			return std::nullopt;
+		return info.st_mtim;
+	}
+
 	Status open(Snapshot &out, QString &message)
 	{
 		message.clear();

@@ -91,7 +91,8 @@ def port_strings(language):
     for identifier, value in json.loads(extra.read_text(encoding="utf-8")).items():
         if not isinstance(value, str) or not value:
             raise ValueError(f"Invalid translation {identifier} in {extra}")
-        result["port/" + identifier] = value
+        key = identifier if identifier.startswith("message/") else "port/" + identifier
+        result[key] = value
     return result
 
 
@@ -104,8 +105,7 @@ def generate(output):
     codes = language_codes()
     output.mkdir(exist_ok=True, parents=True)
     directory = upstream / "installer/nativeLang"
-    english = catalog(native_language(directory / "english.xml"))
-    english.update(port_strings("english"))
+    english = port_strings("english") | catalog(native_language(directory / "english.xml"))
     placeholders = re.compile(r"\$[A-Z][A-Z0-9_]*\$|%[1-9][0-9]?")
     expected_tokens = {key: set(placeholders.findall(value)) for key, value in english.items() if placeholders.search(value)}
     for path in sorted(directory.glob("*.xml")):
@@ -115,8 +115,8 @@ def generate(output):
         key = path.stem
         languages[key] = {"name": names.get(key, root.attrib["name"]), "rtl": root.get("RTL") == "yes",
                           "locale": next((tag for tag, value in codes.items() if value == key), "")}
-        data = catalog(root)
-        data.update(port_strings(key))
+        # The project's supplements fill missing messages. Prefer nativeLang when it supplies one.
+        data = port_strings(key) | catalog(root)
         # Some upstream translations break the tokens used for counts and user input.
         # Omitting just this entry lets the normal English fallback format it correctly.
         for identifier, expected in expected_tokens.items():

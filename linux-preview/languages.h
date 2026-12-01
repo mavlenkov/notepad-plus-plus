@@ -45,7 +45,7 @@ struct Detection { const char *pattern; int command; };
 struct Definition
 {
 	int command;
-	const char *label, *description, *lexer, *extensions, *wordChars;
+	const char *label, *name, *description, *lexer, *extensions, *wordChars;
 	Range lightStyles, darkStyles, keywords, substyles, settings, eol;
 };
 
@@ -100,6 +100,12 @@ inline QString label(int command)
 {
 	const auto *language = Detail::definition(command);
 	return language ? QString::fromUtf8(language->label) : QString();
+}
+
+inline QString internalName(int command)
+{
+	const auto *language = Detail::definition(command);
+	return language ? QString::fromUtf8(language->name) : QString();
 }
 
 inline int fromSessionName(const QString &name)

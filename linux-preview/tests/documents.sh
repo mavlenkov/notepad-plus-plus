@@ -10,7 +10,7 @@ export TMPDIR="$case_dir" XDG_RUNTIME_DIR="$case_dir" XDG_CONFIG_HOME="$case_dir
 export QT_QPA_PLATFORM=offscreen QT_QPA_PLATFORMTHEME=generic
 unset DISPLAY WAYLAND_DISPLAY SESSION_MANAGER DBUS_SESSION_BUS_ADDRESS NPP_PREVIEW_SNAPSHOT
 probe_flags=()
-if [[ $probe == document-list ]]; then
+if [[ $probe == document-list || $probe == windows-dialog || $probe == window-order-session ]]; then
     pkg-config --cflags --libs Qt6Test > "$case_dir/qt-test.flags"
     probe_flags+=("@$case_dir/qt-test.flags")
 fi
@@ -22,6 +22,15 @@ printf '\xFF\xFE\x2F\x04\x3C\xD8\x0D\xDF\x0D\x00\x0A\x00' > unicode.txt
 touch second.txt
 # ld.so treats spaces in LD_PRELOAD as separators even when the shell quotes the path.
 probe_env=(env LD_LIBRARY_PATH="$case_dir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" LD_PRELOAD=test.so)
+if [[ $probe == window-order-session ]]; then
+    mkdir -p notepad-plus-plus
+    printf '[Backup]\nIntervalSeconds=1\n' > notepad-plus-plus/linux-preview.ini
+    touch -d '@1700000000.123456800' second.txt
+    touch -d '@1700000000.123456700' unicode.txt
+    timeout 30s "${probe_env[@]}" NPP_UI_LANGUAGE=english "$preview/work/npp-linux-preview" second.txt unicode.txt
+    timeout 30s "${probe_env[@]}" NPP_UI_LANGUAGE=english PREVIEW_TEST_RESTART=1 "$preview/work/npp-linux-preview"
+    exit 0
+fi
 if [[ $probe == dock-layout ]]; then
     for stage in save isolated keep-document keep-clipboard restore closed; do
         args=()
@@ -47,7 +56,7 @@ if [[ $probe == platform-language ]]; then
     done
     exit 0
 fi
-if [[ $probe == preferences-language || $probe == file-language || $probe == editor-context || $probe == document-list || $probe == clipboard-history ]]; then
+if [[ $probe == preferences-language || $probe == file-language || $probe == editor-context || $probe == document-list || $probe == windows-dialog || $probe == clipboard-history ]]; then
     languages=(english russian)
     if [[ $probe == preferences-language ]]; then
         languages+=(german welsh)

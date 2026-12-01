@@ -7,6 +7,8 @@ export NPP_UI_CATALOGS="$work/ui-languages.rcc" NPP_UI_LANGUAGE=russian
 export TMPDIR="$work/tmp"
 PREVIEW_BUILD_DIR="$work" rustc --edition=2024 --test "$preview/main.rs" -o "$work/core-tests"
 "$work/core-tests"
+c++ -std=c++17 -fPIC -Wall -Wextra "$preview/tests/window-order.cpp" "@$work/qt-widgets.flags" -o "$work/window-order-tests"
+"$work/window-order-tests"
 python3 "$preview/tests/startup.py"
 "$preview/tests/documents.sh"
 "$preview/tests/documents.sh" line-sort
@@ -23,6 +25,8 @@ python3 "$preview/tests/startup.py"
 "$preview/tests/documents.sh" find-in-tabs
 "$preview/tests/documents.sh" file-history
 "$preview/tests/documents.sh" document-list
+"$preview/tests/documents.sh" windows-dialog
+"$preview/tests/documents.sh" window-order-session
 "$preview/tests/documents.sh" clipboard-history
 "$preview/tests/documents.sh" dock-layout
 "$preview/tests/documents.sh" tab-context
