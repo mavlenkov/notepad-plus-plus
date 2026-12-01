@@ -5,10 +5,12 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <ctime>
 
 #include <QAction>
+#include <QActionGroup>
 #include <QApplication>
 #include <QCheckBox>
 #include <QClipboard>
@@ -65,6 +67,7 @@
 #include "editor-splitter.h"
 #include "edit-commands.h"
 #include "editor-status.h"
+#include "encodings.h"
 #include "editor-toolbar.h"
 #include "find-dialog.h"
 #include "file-status.h"
@@ -102,6 +105,7 @@ struct DocumentInfo
 	const char *endings;
 	Encoding encoding;
 	unsigned char digest[32];
+	unsigned nonRoundtripEncoding;
 };
 
 struct DocumentStats
@@ -109,10 +113,10 @@ struct DocumentStats
 	size_t bytes, lines, characters, words, selectedBytes, selectedCharacters, selectedRanges;
 };
 using CollectStats = bool (*)(void *, DocumentStats *);
-using Load = const char *(*)(void *, const char *, DocumentInfo *);
+using Load = const char *(*)(void *, const char *, int, DocumentInfo *);
 struct MonitorLoader
 {
-	const char *(*prepare)(const char *path, uint64_t device, uint64_t inode, void **data);
+	const char *(*prepare)(const char *path, uint64_t device, uint64_t inode, int requested, void **data);
 	const char *(*install)(void *view, const void *data, DocumentInfo *info);
 	void (*release)(void *data);
 };
@@ -272,6 +276,14 @@ struct DocumentState
 	QString path;
 	DocumentInfo info{};
 	Encoding savedEncoding = Encoding::Utf8;
+	// The disk decoder can differ from the pending save format after conversion.
+	int diskEncoding = -1;
+	bool ansiMode = false;
+	void rememberDecoder(int requested)
+	{
+		const int encoding = static_cast<int>(info.encoding);
+		diskEncoding = encoding > 3 || requested == encoding ? encoding : -1;
+	}
 	int language = 0;
 	bool manualLanguage = false;
 	bool userReadOnly = false;
@@ -525,7 +537,7 @@ class PreviewWindow final : public QMainWindow
 {
 public:
 	PreviewWindow(Load load, Restore restore, Save save, Search search, FindMatches matches, CollectStats stats, NppLineSort::Sort sort, MonitorLoader monitorLoader);
-	bool addDocument(Source source, const QString &path = {}, DocumentPage *replaced = nullptr, const SessionStore::Entry *entry = nullptr);
+	bool addDocument(Source source, const QString &path = {}, DocumentPage *replaced = nullptr, const SessionStore::Entry *entry = nullptr, int requested = -1);
 	void openPaths(const QStringList &paths, bool monitorExisting = false);
 	bool startSession(bool bypass, bool demo, bool monitorOnOpen);
 	void loadSessionFile(const QString &path);
@@ -548,6 +560,9 @@ private:
 	QTimer _documentListRefresh;
 	ViewOptions *_viewOptions;
 	UpstreamMenu _menus;
+	QList<std::pair<QAction *, Encoding>> _encodingChoices;
+	void addEncodingMenu();
+	void changeEncoding(Encoding target, bool convert, bool ansi);
 	RecentFiles *_recentFiles;
 	DocumentTabs *_tabs;
 	std::array<DocumentTabs *, 2> _views{};
@@ -636,7 +651,7 @@ private:
 	void closeGroup(int command);
 	void closePages(const QList<DocumentPage *> &targets, bool allOrCancel);
 	void reloadFile();
-	bool reloadDocument(DocumentPage *page, const NppFileStatus::Observation &disk, ReloadMode mode, const void *prepared = nullptr);
+	bool reloadDocument(DocumentPage *page, const NppFileStatus::Observation &disk, ReloadMode mode, const void *prepared = nullptr, std::optional<int> requested = std::nullopt);
 	void toggleMonitoring();
 	void startMonitoring(DocumentPage *page);
 	void setMonitoring(DocumentPage *page, bool enabled);
@@ -868,7 +883,8 @@ void PreviewWindow::updateActiveInfo(DocumentPage *page)
 	setWindowModified(page->isDirty());
 	for (int id : Languages::commands())
 		_menus.command(id)->setChecked(id == page->doc->language);
-	_editorStatus->setDocument(*page, Languages::description(page->doc->language), static_cast<unsigned>(page->doc->info.encoding), page->doc->info.endings);
+	_editorStatus->setDocument(*page, Languages::description(page->doc->language), static_cast<unsigned>(page->doc->info.encoding),
+		page->doc->info.endings, page->doc->ansiMode);
 	_menus.command(IDM_VIEW_WRAP)->setChecked(page->send(SCI_GETWRAPMODE) != SC_WRAP_NONE);
 	_navigation->refresh();
 	updateSaveActions();
@@ -889,6 +905,8 @@ NppSession::File PreviewWindow::sessionFileInfo(DocumentPage *page) const
 	NppSession::File file;
 	file.filename = page->doc->source == Source::File ? page->doc->path : page->name();
 	file.lang = Languages::label(page->doc->language);
+	const int encoding = static_cast<int>(page->doc->info.encoding);
+	file.encoding = encoding > 3 && !page->doc->ansiMode ? encoding : -1;
 	file.userReadOnly = page->doc->userReadOnly;
 	auto *view = tabsFor(page);
 	file.tabPinned = view->isPinned(page);
@@ -960,6 +978,9 @@ bool PreviewWindow::snapshot(bool includeChanges, QString &error)
 			item.manualLanguage = page->doc->manualLanguage;
 			item.currentEncoding = static_cast<int>(page->doc->info.encoding);
 			item.savedEncoding = static_cast<int>(page->doc->savedEncoding);
+			item.diskEncoding = page->doc->diskEncoding;
+			item.nonRoundtripEncoding = page->doc->info.nonRoundtripEncoding;
+			item.ansiMode = page->doc->ansiMode;
 			item.eolMode = page->send(SCI_GETEOLMODE);
 			item.endings = QString::fromUtf8(page->doc->info.endings);
 			item.dirty = includeChanges && page->isDirty();
@@ -1156,7 +1177,8 @@ void PreviewWindow::loadSessionFile(const QString &path)
 					missing.append(item.filename);
 					continue;
 				}
-				if (addDocument(Source::File, filename, singleEmptyDraft(tabs)))
+				const int encoding = item.encoding > 3 && NppEncodings::supported(item.encoding) ? item.encoding : -1;
+				if (addDocument(Source::File, filename, singleEmptyDraft(tabs), nullptr, encoding))
 					page = currentDocument();
 			}
 			if (!page)
@@ -1247,7 +1269,7 @@ DocumentPage *PreviewWindow::clonePage(DocumentPage *source, DocumentTabs *targe
 	return page;
 }
 
-bool PreviewWindow::addDocument(Source source, const QString &path, DocumentPage *replaced, const SessionStore::Entry *entry)
+bool PreviewWindow::addDocument(Source source, const QString &path, DocumentPage *replaced, const SessionStore::Entry *entry, int requested)
 {
 	auto page = std::make_unique<DocumentPage>(_tabs);
 	page->doc->source = source;
@@ -1265,10 +1287,12 @@ bool PreviewWindow::addDocument(Source source, const QString &path, DocumentPage
 		page->doc->diskStamp = entry->diskStamp;
 		page->doc->acknowledgedChange = entry->acknowledgedChange;
 	}
+	if (entry)
+		requested = entry->diskEncoding;
 	const char *error = recovered
 		? _restore(page.get(), entry->contents->constData(), entry->contents->size(), static_cast<Encoding>(entry->currentEncoding),
 			entry->eolMode, &page->doc->info)
-		: _load(page.get(), input, &page->doc->info);
+		: _load(page.get(), input, requested, &page->doc->info);
 	if (error)
 	{
 		showFileError(NppUiLanguage::message("OpenFileNoFolderError", "title"), NppUiLanguage::port(error), path);
@@ -1276,15 +1300,21 @@ bool PreviewWindow::addDocument(Source source, const QString &path, DocumentPage
 	}
 
 	if (!recovered && source == Source::File)
+	{
+		page->doc->rememberDecoder(requested);
 		page->doc->recordDiskRevision(disk);
+	}
 	if (!page->setLanguage(source == Source::Example ? IDM_LANG_RUST : page->detectLanguage(path)))
 		page->setLanguage(IDM_LANG_TEXT);
 	page->doc->savedEncoding = recovered ? static_cast<Encoding>(entry->savedEncoding) : page->doc->info.encoding;
 	if (entry)
 	{
 		page->doc->sessionId = entry->id;
+		page->doc->ansiMode = entry->ansiMode && static_cast<int>(page->doc->info.encoding) == NppEncodings::systemAnsi();
 		if (recovered)
 		{
+			page->doc->info.nonRoundtripEncoding = entry->nonRoundtripEncoding;
+			page->doc->diskEncoding = requested;
 			page->send(SCI_SETEOLMODE, entry->eolMode);
 			if (entry->textDirty)
 				page->send(SCI_SETUNDOSAVEPOINT, static_cast<uintptr_t>(-1));
@@ -1484,7 +1514,7 @@ struct MonitorUpdate
 	const char *error = nullptr;
 };
 
-MonitorUpdate readMonitoredFile(MonitorLoader loader, const QString &path, QString knownStamp, const QString &failedStamp, bool visible)
+MonitorUpdate readMonitoredFile(MonitorLoader loader, const QString &path, QString knownStamp, const QString &failedStamp, bool visible, int requested)
 {
 	using namespace NppFileStatus;
 	MonitorUpdate update{inspect(path), std::move(knownStamp), {}, nullptr};
@@ -1493,7 +1523,7 @@ MonitorUpdate readMonitoredFile(MonitorLoader loader, const QString &path, QStri
 		return update;
 	void *data = nullptr;
 	update.error = loader.prepare(QFile::encodeName(path).constData(), disk.stamp.section(':', 0, 0).toULongLong(),
-		disk.stamp.section(':', 1, 1).toULongLong(), &data);
+		disk.stamp.section(':', 1, 1).toULongLong(), requested, &data);
 	if (data)
 		update.prepared = std::shared_ptr<void>(data, loader.release);
 	auto after = inspect(path);
@@ -1543,17 +1573,19 @@ void PreviewWindow::pollMonitor(DocumentPage *page)
 		if (update.error)
 		{
 			// An incomplete character can become decodable on the next write.
-			if (qstrcmp(update.error, "io.invalid-utf8") == 0 || qstrcmp(update.error, "io.invalid-utf16") == 0)
+			if (qstrcmp(update.error, "io.invalid-utf8") == 0 || qstrcmp(update.error, "io.invalid-utf16") == 0
+				|| qstrcmp(update.error, "io.invalid-codepage") == 0)
 				monitor->failedStamp = disk.stamp;
 			showMonitorError(page, update.error);
 		}
 		else if (update.prepared && reloadDocument(page, disk, ReloadMode::Monitor, update.prepared.get()))
 			monitor->failedStamp.clear();
 	});
-	job->setFuture(QtConcurrent::run(readMonitoredFile, _monitorLoader, path, baseline, monitor->failedStamp, visibleInView(page)));
+	const int requested = page->doc->diskEncoding < 0 ? -2 : page->doc->diskEncoding;
+	job->setFuture(QtConcurrent::run(readMonitoredFile, _monitorLoader, path, baseline, monitor->failedStamp, visibleInView(page), requested));
 }
 
-bool PreviewWindow::reloadDocument(DocumentPage *page, const NppFileStatus::Observation &disk, ReloadMode mode, const void *prepared)
+bool PreviewWindow::reloadDocument(DocumentPage *page, const NppFileStatus::Observation &disk, ReloadMode mode, const void *prepared, std::optional<int> requested)
 {
 	const QScopedValueRollback updating(page->doc->refreshingMonitor, mode == ReloadMode::Monitor);
 	const auto oldDocument = page->send(SCI_GETDOCPOINTER);
@@ -1562,7 +1594,9 @@ bool PreviewWindow::reloadDocument(DocumentPage *page, const NppFileStatus::Obse
 		if (auto *peer = peerIn(page, view))
 			positions.append({peer, sessionFileInfo(peer)});
 	const auto path = QFile::encodeName(page->doc->path);
-	const char *error = prepared ? _monitorLoader.install(page, prepared, &page->doc->info) : _load(page, path.constData(), &page->doc->info);
+	const int decoder = requested.value_or(page->doc->diskEncoding);
+	const char *error = prepared ? _monitorLoader.install(page, prepared, &page->doc->info)
+		: _load(page, path.constData(), decoder, &page->doc->info);
 	if (error)
 	{
 		if (mode != ReloadMode::Monitor)
@@ -1572,6 +1606,9 @@ bool PreviewWindow::reloadDocument(DocumentPage *page, const NppFileStatus::Obse
 		return false;
 	}
 	page->doc->savedEncoding = page->doc->info.encoding;
+	page->doc->rememberDecoder(decoder);
+	if (static_cast<int>(page->doc->info.encoding) != NppEncodings::systemAnsi())
+		page->doc->ansiMode = false;
 	page->doc->recordDiskRevision(disk);
 	const auto newDocument = page->send(SCI_GETDOCPOINTER);
 	const bool replaced = newDocument != oldDocument;
@@ -2023,6 +2060,7 @@ bool PreviewWindow::writeFile(DocumentPage *page, const QString &path, bool copy
 	if (page->doc->monitoring && page->doc->path != path)
 		page->doc->monitoring->setPath(path);
 	page->doc->path = path;
+	page->doc->rememberDecoder(-1);
 	page->doc->recordDiskRevision(destination.written);
 	setDiskReadOnly(page, NppFileStatus::inspect(path).readOnly);
 	_retirePrevious = true;
@@ -2352,10 +2390,85 @@ void PreviewWindow::setDiskReadOnly(DocumentPage *page, bool enabled)
 	applyReadOnly(page);
 }
 
+void PreviewWindow::addEncodingMenu()
+{
+	auto *choices = new QActionGroup(this);
+	auto bind = [this, choices](int id, int value, bool convert) {
+		if (value < 0)
+			return;
+		const auto encoding = static_cast<Encoding>(value);
+		const bool ansi = id == IDM_FORMAT_ANSI || id == IDM_FORMAT_CONV2_ANSI;
+		auto *item = onCommand(id, [this, encoding, convert, ansi] {
+			changeEncoding(encoding, convert, ansi);
+			if (auto *page = currentDocument())
+				updateActiveInfo(page);
+		});
+		if (!convert)
+		{
+			item->setCheckable(true);
+			choices->addAction(item);
+			_encodingChoices.append({item, encoding});
+		}
+	};
+	for (auto [select, convert, value] : {std::tuple{IDM_FORMAT_ANSI, IDM_FORMAT_CONV2_ANSI, NppEncodings::systemAnsi()},
+		std::tuple{IDM_FORMAT_AS_UTF_8, IDM_FORMAT_CONV2_AS_UTF_8, 0}, std::tuple{IDM_FORMAT_UTF_8, IDM_FORMAT_CONV2_UTF_8, 1},
+		std::tuple{IDM_FORMAT_UTF_16LE, IDM_FORMAT_CONV2_UTF_16LE, 2}, std::tuple{IDM_FORMAT_UTF_16BE, IDM_FORMAT_CONV2_UTF_16BE, 3}})
+	{
+		bind(select, value, false);
+		bind(convert, value, true);
+	}
+	for (const auto &entry : NppEncodings::entries)
+		bind(entry.command, entry.page, false);
+}
+
+void PreviewWindow::changeEncoding(Encoding target, bool convert, bool ansi)
+{
+	auto *page = currentDocument();
+	auto &doc = *page->doc;
+	const bool same = doc.info.encoding == target && doc.ansiMode == ansi;
+	const bool regional = static_cast<unsigned>(target) > 3 || static_cast<unsigned>(doc.info.encoding) > 3;
+	const bool empty = page->isUnchangedEmptyDraft();
+	if (!convert && regional && !empty)
+	{
+		const bool dirty = page->isDirty();
+		if (dirty || page->send(SCI_CANUNDO))
+		{
+			const char *key = dirty ? "SaveCurrentModifWarning" : "LoseUndoAbilityWarning";
+			QMessageBox warning(QMessageBox::Warning, NppUiLanguage::message(key, "title"), NppUiLanguage::message(key, "message"),
+				QMessageBox::Yes | QMessageBox::No, this);
+			warning.setInformativeText(page->name());
+			if (!confirmFileChange(warning) || (dirty && !saveDocument(page)))
+				return;
+		}
+		if (doc.source != Source::File && !saveAs(page))
+			return;
+		if (reloadDocument(page, NppFileStatus::inspect(doc.path), ReloadMode::KeepPosition, nullptr, static_cast<int>(target)))
+			doc.ansiMode = ansi && doc.info.encoding == target;
+		return;
+	}
+	if (same)
+		return;
+	doc.info.encoding = target;
+	doc.ansiMode = ansi;
+	if (empty && !convert)
+		doc.savedEncoding = target;
+	updateCaption(page, page->isDirty());
+	queueSnapshot();
+}
+
 void PreviewWindow::updateReadOnlyActions(DocumentPage *page)
 {
 	const bool writable = !page->send(SCI_GETREADONLY);
 	const bool monitored = page->doc->monitoring;
+	for (const auto &[action, encoding] : _encodingChoices)
+	{
+		const bool ansi = action->data().toInt() == IDM_FORMAT_ANSI;
+		action->setChecked(page->doc->info.encoding == encoding && page->doc->ansiMode == ansi);
+		const bool rereads = static_cast<unsigned>(page->doc->info.encoding) > 3 || static_cast<unsigned>(encoding) > 3;
+		action->setEnabled(!monitored && (writable || (rereads && !page->isDirty() && page->doc->source == Source::File)));
+	}
+	_menus.command(IDM_FORMAT_CONV2_ANSI)->setEnabled(writable && NppEncodings::systemAnsi() >= 0
+		&& static_cast<unsigned>(page->doc->info.encoding) <= 3);
 	auto *monitor = _menus.command(IDM_VIEW_MONITORING);
 	monitor->setEnabled(page->doc->source == Source::File);
 	monitor->setChecked(monitored);
@@ -2968,17 +3081,7 @@ PreviewWindow::PreviewWindow(Load load, Restore restore, Save save, Search searc
 		if (!path.isEmpty())
 			writeFile(page, path, true);
 	});
-	for (auto [id, encoding] : {std::pair{IDM_FORMAT_CONV2_AS_UTF_8, Encoding::Utf8},
-		std::pair{IDM_FORMAT_CONV2_UTF_8, Encoding::Utf8Bom}, std::pair{IDM_FORMAT_CONV2_UTF_16LE, Encoding::Utf16Le},
-		std::pair{IDM_FORMAT_CONV2_UTF_16BE, Encoding::Utf16Be}})
-	{
-		onCommand(id, [this, encoding] {
-			auto *page = currentDocument();
-			page->doc->info.encoding = encoding;
-			updateCaption(page, page->isDirty());
-			updateActiveInfo(page);
-		});
-	}
+	addEncodingMenu();
 	for (auto [id, mode] : {std::pair{IDM_FORMAT_TODOS, SC_EOL_CRLF}, std::pair{IDM_FORMAT_TOUNIX, SC_EOL_LF},
 		std::pair{IDM_FORMAT_TOMAC, SC_EOL_CR}})
 	{

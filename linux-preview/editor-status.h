@@ -16,6 +16,7 @@
 
 #include "ScintillaEditBase.h"
 #include "ui-language.h"
+#include "encodings.h"
 
 class EditorStatus final : public QStatusBar
 {
@@ -53,7 +54,7 @@ public:
 		});
 	}
 
-	void setDocument(ScintillaEditBase &page, const QString &description, unsigned encoding, const char *endings)
+	void setDocument(ScintillaEditBase &page, const QString &description, unsigned encoding, const char *endings, bool ansiMode = false)
 	{
 		if (_page != &page)
 		{
@@ -76,8 +77,7 @@ public:
 			format->setToolTip(NppUiLanguage::port("status.input-ending-tip").arg(eol));
 		else
 			format->setToolTip(eol);
-		static constexpr std::array<const char *, 4> charsets{"UTF-8", "UTF-8-BOM", "UTF-16 LE BOM", "UTF-16 BE BOM"};
-		field(Part::Charset)->setText(encoding < charsets.size() ? QString::fromLatin1(charsets[encoding]) : QString());
+		field(Part::Charset)->setText(ansiMode ? QStringLiteral("ANSI") : NppEncodings::name(encoding));
 		refresh(page);
 	}
 

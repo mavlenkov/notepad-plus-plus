@@ -5,6 +5,9 @@
 #include <QApplication>
 #include <QDir>
 #include <QEventLoop>
+#include <QElapsedTimer>
+#include <QLabel>
+#include <QThread>
 #include <QFile>
 #include <QFileDialog>
 #include <QKeyEvent>
@@ -211,6 +214,73 @@ void monitoringSession(QMainWindow &window, QTabWidget &main, const QByteArray &
 	command(window, IDM_FILE_SAVESESSION);
 }
 
+void encodingSession(QMainWindow &window, QTabWidget &tabs, const QByteArray &stage)
+{
+	const auto displayed = QByteArray(u8"Ã©");
+	auto *charset = window.findChild<QLabel *>("statusCharset");
+	auto *sub = window.findChild<QTabWidget *>("subDocumentTabs");
+	require(tabs.count() == 1 && sub && sub->count() == 1 && charset, "shared encoded file in both views");
+	auto &page = pageAt(tabs, 0);
+	require(page.send(SCI_GETDOCPOINTER) == pageAt(*sub, 0).send(SCI_GETDOCPOINTER), "one decoded document for both views");
+	if (stage == "encoding-recovered")
+	{
+		require(charset->text() == "UTF-8" && window.isWindowModified() && !page.send(SCI_GETMODIFY),
+			"a pending conversion survives restart with a clean text save point");
+		require(text(page) == displayed + u8"€", "backup contains the visible characters");
+		command(window, IDM_FILE_SAVE);
+		require(bytes("ambiguous.txt") == text(page) && !window.isWindowModified(), "recovered conversion writes actual UTF-8");
+		return;
+	}
+	require(charset->text() == "Windows-1252" && text(page) == displayed && !window.isWindowModified(),
+		"explicit Windows code page overrides valid UTF-8 in both session formats");
+	if (stage == "encoding-import")
+	{
+		QTimer::singleShot(0, [] {
+			auto *chooser = qobject_cast<QFileDialog *>(QApplication::activeModalWidget());
+			require(chooser, "Save Session As file chooser");
+			chooser->selectFile(QDir::current().absoluteFilePath("exported.xml"));
+			QMetaObject::invokeMethod(chooser, "accept", Qt::DirectConnection);
+		});
+		command(window, IDM_FILE_SAVESESSION);
+		return;
+	}
+	command(window, IDM_VIEW_MONITORING);
+	QFile file("ambiguous.txt");
+	require(file.open(QIODevice::Append) && file.write("\x80", 1) == 1, "append a single Windows-1252 euro sign");
+	file.close();
+	QElapsedTimer clock;
+	clock.start();
+	while (text(page) != displayed + u8"€" && clock.elapsed() < 5000)
+	{
+		QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+		QThread::msleep(5);
+	}
+	require(text(page) == displayed + u8"€" && charset->text() == "Windows-1252", "monitor retains the selected decoder");
+	command(window, IDM_VIEW_MONITORING);
+	command(window, IDM_FORMAT_CONV2_AS_UTF_8);
+	require(window.isWindowModified() && !page.send(SCI_GETMODIFY), "only the save encoding changed");
+}
+
+void ambiguousBytesSession(QMainWindow &window, QTabWidget &tabs, bool restart)
+{
+	require(tabs.count() == 1, "one Windows-932 file");
+	auto &page = pageAt(tabs, 0);
+	if (!restart)
+	{
+		command(window, IDM_FORMAT_SHIFT_JIS);
+		require(text(page) == u8"ⅰ" && !window.isWindowModified(), "display the noncanonical CP932 input");
+		append(page, "!");
+		return;
+	}
+	require(text(page) == u8"ⅰ!" && window.isWindowModified(), "recover the edit and its source encoding");
+	answerCommand(window, IDM_FILE_SAVE, {QMessageBox::AcceptRole});
+	require(bytes("alias.txt") == QByteArray::fromHex("eeef") && window.isWindowModified(),
+		"the restored byte-roundtrip guard protects the original after restart");
+	command(window, IDM_FORMAT_CONV2_AS_UTF_8);
+	command(window, IDM_FILE_SAVE);
+	require(bytes("alias.txt") == u8"ⅰ!" && !window.isWindowModified(), "explicit conversion saves the recovered text");
+}
+
 void paint(ScintillaEditBase &page)
 {
 	require(page.isVisible(), "can paint the active editor");
@@ -363,7 +433,11 @@ void verify()
 	auto *tabs = window->findChild<QTabWidget *>("mainDocumentTabs");
 	require(tabs, "document tabs exist");
 	const auto stage = qgetenv("NPP_SESSION_TEST_STAGE");
-	if (stage.startsWith("monitor-"))
+	if (stage.startsWith("alias-"))
+		ambiguousBytesSession(*window, *tabs, stage == "alias-recovered");
+	else if (stage.startsWith("encoding-"))
+		encodingSession(*window, *tabs, stage);
+	else if (stage.startsWith("monitor-"))
 		monitoringSession(*window, *tabs, stage);
 	else if (stage == "retain-external-change" || stage == "recover-external-change")
 		divergenceStage(*window, *tabs, stage == "recover-external-change");

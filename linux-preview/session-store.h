@@ -26,6 +26,7 @@
 #include <QXmlStreamWriter>
 
 #include "session-file.h"
+#include "encodings.h"
 
 // Owns a private directory, for one editor process. The original documents are
 // never opened here. File positions and unsaved text use the editor's UTF-8.
@@ -39,7 +40,8 @@ public:
 		QString id, endings, diskStamp, acknowledgedChange;
 		Kind kind = Kind::File;
 		int number = 0, language = 0, currentEncoding = 0, savedEncoding = 0, eolMode = 2;
-		bool manualLanguage = false, dirty = false, textDirty = false;
+		int diskEncoding = -1, nonRoundtripEncoding = 0;
+		bool ansiMode = false, manualLanguage = false, dirty = false, textDirty = false;
 		// Absent on an unchanged dirty tab reuses its last committed generation.
 		// An engaged, zero-size value represents an edit deleting the entire text.
 		std::optional<QByteArray> contents;
@@ -285,6 +287,12 @@ public:
 				a["linuxLanguage"] = QString::number(entry.language);
 				a["linuxCurrentEncoding"] = QString::number(entry.currentEncoding);
 				a["linuxSavedEncoding"] = QString::number(entry.savedEncoding);
+				if (entry.diskEncoding >= 0)
+					a["linuxDiskEncoding"] = QString::number(entry.diskEncoding);
+				if (entry.nonRoundtripEncoding)
+					a["linuxNonRoundtripEncoding"] = QString::number(entry.nonRoundtripEncoding);
+				if (entry.ansiMode)
+					a["linuxAnsiMode"] = "yes";
 				a["linuxEolMode"] = QString::number(entry.eolMode);
 				a["linuxEndings"] = entry.endings;
 				a["linuxManualLanguage"] = entry.manualLanguage ? "yes" : "no";
@@ -402,7 +410,7 @@ private:
 		// These fields describe one logical buffer; caret, scroll and folds belong to each view.
 		const auto fields = [](const Entry &e) {
 			return std::tie(e.filename, e.kind, e.number, e.language, e.currentEncoding, e.savedEncoding,
-				e.eolMode, e.endings, e.manualLanguage, e.dirty, e.textDirty, e.diskStamp, e.acknowledgedChange);
+				e.diskEncoding, e.nonRoundtripEncoding, e.ansiMode, e.eolMode, e.endings, e.manualLanguage, e.dirty, e.textDirty, e.diskStamp, e.acknowledgedChange);
 		};
 		return fields(a) == fields(b);
 	}
@@ -412,7 +420,9 @@ private:
 		const int kind = static_cast<int>(e.kind);
 		return kind >= 0 && kind <= 2 && !e.id.isEmpty() && !e.filename.isEmpty() &&
 			(e.kind != Kind::File || QDir::isAbsolutePath(e.filename)) && e.number >= 0 &&
-			e.currentEncoding >= 0 && e.currentEncoding <= 3 && e.savedEncoding >= 0 && e.savedEncoding <= 3 &&
+			NppEncodings::supported(e.currentEncoding) && NppEncodings::supported(e.savedEncoding) &&
+			(e.diskEncoding == -1 || NppEncodings::supported(e.diskEncoding)) &&
+			(e.nonRoundtripEncoding == 0 || (e.nonRoundtripEncoding > 3 && NppEncodings::supported(e.nonRoundtripEncoding))) &&
 			e.eolMode >= 0 && e.eolMode <= 2 && e.startPos >= 0 && e.endPos >= 0 && (!e.textDirty || e.dirty);
 	}
 	static QByteArray backupName(const QByteArray &bytes)
@@ -765,6 +775,12 @@ inline bool SessionStore::decode(const QByteArray &xml, Snapshot &out, QMap<QStr
 			entry.language = integer("linuxLanguage");
 			entry.currentEncoding = integer("linuxCurrentEncoding");
 			entry.savedEncoding = integer("linuxSavedEncoding");
+			if (a.contains("linuxDiskEncoding"))
+				entry.diskEncoding = integer("linuxDiskEncoding");
+			if (a.contains("linuxNonRoundtripEncoding"))
+				entry.nonRoundtripEncoding = integer("linuxNonRoundtripEncoding");
+			if (a.contains("linuxAnsiMode"))
+				entry.ansiMode = flag("linuxAnsiMode");
 			entry.eolMode = integer("linuxEolMode");
 			entry.endings = a.take("linuxEndings");
 			entry.diskStamp = a.take("linuxDiskStamp");

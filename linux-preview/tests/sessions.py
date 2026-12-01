@@ -73,6 +73,38 @@ class Profile:
 
 
 def exercise(root, env):
+    codes = Profile(root / "encodings", env)
+    file = codes.directory / "ambiguous.txt"
+    file.write_bytes(bytes.fromhex("c3a9"))
+    session = ElementTree.Element("NotepadPlus")
+    views = ElementTree.SubElement(session, "Session", activeView="0")
+    for group in ("mainView", "subView"):
+        view = ElementTree.SubElement(views, group, activeIndex="0")
+        ElementTree.SubElement(view, "File", filename=str(file), encoding="1252")
+    ElementTree.ElementTree(session).write(codes.directory / "input.xml", encoding="utf-8")
+    codes.run("encoding-import", "-openSession", "input.xml")
+    for path in (codes.directory / "exported.xml", codes.session / "session.xml"):
+        entries = ElementTree.parse(path).findall("./Session/*/File")
+        assert len(entries) == 2 and all(entry.get("encoding") == "1252" for entry in entries)
+    codes.run("encoding-convert")
+    entries = ElementTree.parse(codes.session / "session.xml").findall("./Session/*/File")
+    assert len(entries) == 2 and all(e.get("linuxCurrentEncoding") == "0" and e.get("linuxSavedEncoding") == "1252"
+                                     and e.get("linuxDirty") == "yes" for e in entries)
+    assert file.read_bytes() == bytes.fromhex("c3a980")
+    codes.run("encoding-recovered")
+    assert file.read_bytes() == "Ã©€".encode()
+    print("PASS manual and automatic session encoding, shared CP1252 monitor, recovery and save of pending UTF-8 conversion")
+
+    alias = Profile(root / "duplicate-bytes", env)
+    alias_file = alias.directory / "alias.txt"
+    alias_file.write_bytes(bytes.fromhex("eeef"))
+    alias.run("alias-edit", "alias.txt")
+    entry = ElementTree.parse(alias.session / "session.xml").find("./Session/mainView/File")
+    assert entry.get("linuxNonRoundtripEncoding") == "932" and alias_file.read_bytes() == bytes.fromhex("eeef")
+    alias.run("alias-recovered")
+    assert alias_file.read_bytes() == "ⅰ!".encode()
+    print("PASS CP932 duplicate-byte protection survives restart and permits explicit UTF-8 conversion")
+
     viewport = Profile(root / "viewport", env)
     wide, wrapped = "wide.txt", "folds.rs"
     (viewport.directory / wide).write_text(("abcdefghij" * 40 + "\n") * 1800)

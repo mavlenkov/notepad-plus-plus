@@ -56,7 +56,7 @@ if [[ $probe == platform-language ]]; then
     done
     exit 0
 fi
-if [[ $probe == preferences-language || $probe == file-language || $probe == editor-context || $probe == document-list || $probe == windows-dialog || $probe == clipboard-history || $probe == file-status || $probe == monitoring ]]; then
+if [[ $probe == preferences-language || $probe == file-language || $probe == editor-context || $probe == document-list || $probe == windows-dialog || $probe == clipboard-history || $probe == encodings || $probe == file-status || $probe == monitoring ]]; then
     languages=(english russian)
     if [[ $probe == preferences-language ]]; then
         languages+=(german welsh)
@@ -65,6 +65,10 @@ if [[ $probe == preferences-language || $probe == file-language || $probe == edi
         timeout 30s "${probe_env[@]}" NPP_UI_LANGUAGE="${languages[index]}" PREVIEW_FILE_DETECTION_STAGE="$((index + 1))" \
             "$preview/work/npp-linux-preview" -nosession second.txt unicode.txt
     done
+    if [[ $probe == encodings && $(LC_ALL=ru_RU.cp1251 locale charmap 2>/dev/null) == CP1251 ]]; then
+        timeout 30s "${probe_env[@]}" LC_ALL=ru_RU.cp1251 NPP_UI_LANGUAGE=russian PREVIEW_TEST_SYSTEM_ANSI=1 \
+            "$preview/work/npp-linux-preview" -nosession second.txt
+    fi
     exit 0
 fi
 if [[ $probe == ui-language ]]; then

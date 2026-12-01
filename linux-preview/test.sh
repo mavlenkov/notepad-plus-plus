@@ -5,8 +5,18 @@ work="$preview/work"
 export NPP_UI_CATALOGS="$work/ui-languages.rcc" NPP_UI_LANGUAGE=russian
 "$preview/run.sh" --build-only
 export TMPDIR="$work/tmp"
-PREVIEW_BUILD_DIR="$work" rustc --edition=2024 --test "$preview/main.rs" -o "$work/core-tests"
+PREVIEW_BUILD_DIR="$work" rustc --edition=2024 --test "$preview/main.rs" \
+    -L "native=$work" -L "native=$work/engines" -l dylib=preview-window \
+    -C "link-arg=-Wl,--enable-new-dtags,-rpath,\$ORIGIN:\$ORIGIN/engines" -o "$work/core-tests"
 "$work/core-tests"
+c++ -std=c++17 -fPIC -Wall -Wextra "$preview/tests/encoding-detector.cpp" -L"$work" -lpreview-window \
+    "@$work/qt-widgets.flags" "-Wl,-rpath,\$ORIGIN" -o "$work/encoding-detector-tests"
+for language in english russian; do
+    LC_ALL=C NPP_UI_LANGUAGE="$language" "$work/encoding-detector-tests" -1
+done
+if [[ $(LC_ALL=ru_RU.cp1251 locale charmap 2>/dev/null) == CP1251 ]]; then
+    LC_ALL=ru_RU.cp1251 "$work/encoding-detector-tests" 1251
+fi
 c++ -std=c++17 -fPIC -Wall -Wextra "$preview/tests/window-order.cpp" "@$work/qt-widgets.flags" -o "$work/window-order-tests"
 "$work/window-order-tests"
 c++ -std=c++17 -fPIC -Wall -Wextra "$preview/tests/log-monitor.cpp" "@$work/qt-widgets.flags" -o "$work/log-monitor-tests"
@@ -18,6 +28,7 @@ python3 "$preview/tests/startup.py"
 "$preview/tests/documents.sh" ui-language
 "$preview/tests/documents.sh" preferences-language
 "$preview/tests/documents.sh" file-language
+"$preview/tests/documents.sh" encodings
 "$preview/tests/documents.sh" file-status
 "$preview/tests/documents.sh" monitoring
 "$preview/tests/documents.sh" monitor-async

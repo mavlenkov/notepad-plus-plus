@@ -15,6 +15,7 @@ mod messages {
 }
 use messages::*;
 mod encoding;
+mod legacy;
 mod search;
 mod search_results;
 mod sort_lines;
@@ -24,7 +25,7 @@ use encoding::Encoding;
 type View = *mut c_void;
 type Search =
     extern "C" fn(View, u32, u32, u32, *const c_char, *const c_char, *mut isize) -> *const c_char;
-type Load = extern "C" fn(View, *const c_char, *mut DocumentInfo) -> *const c_char;
+type Load = extern "C" fn(View, *const c_char, i32, *mut DocumentInfo) -> *const c_char;
 type Restore =
     extern "C" fn(View, *const u8, usize, Encoding, u32, *mut DocumentInfo) -> *const c_char;
 type Save = extern "C" fn(View, *mut c_void, *mut DocumentInfo, bool) -> *const c_char;
@@ -44,13 +45,14 @@ struct DocumentInfo {
     endings: *const c_char,
     encoding: Encoding,
     digest: [u8; 32],
+    non_roundtrip_encoding: u32,
 }
 
 // prepare transfers one owned snapshot to C++. install borrows it on the GUI
 // thread. A discarded or installed snapshot can be released on any thread.
 #[repr(C)]
 struct MonitorLoader {
-    prepare: extern "C" fn(*const c_char, u64, u64, *mut *mut c_void) -> *const c_char,
+    prepare: extern "C" fn(*const c_char, u64, u64, i32, *mut *mut c_void) -> *const c_char,
     install: extern "C" fn(View, *const c_void, *mut DocumentInfo) -> *const c_char,
     release: extern "C" fn(*mut c_void),
 }
@@ -69,6 +71,8 @@ unsafe extern "C" {
         monitor: MonitorLoader,
     ) -> i32;
     fn open_read_nonblocking(path: *const c_char) -> i32;
+    fn declared_legacy_encoding(path: *const c_char, bytes: *const u8, length: usize) -> i32;
+    fn detect_legacy_encoding(bytes: *const u8, length: usize) -> i32;
     fn send_message(view: View, id: u32, value: usize, data: isize) -> isize;
     fn install_document(view: View, bytes: *const u8, length: usize) -> bool;
     fn commit_bytes(
@@ -196,15 +200,33 @@ struct PreparedDocument {
     encoding: Encoding,
     eol: (u32, &'static CStr),
     digest: [u8; 32],
+    non_roundtrip_encoding: u32,
 }
 
 impl PreparedDocument {
     fn decode(data: Vec<u8>, digest: [u8; 32]) -> Result<Self, &'static CStr> {
-        let (encoding, text) = Encoding::decode(&data)?;
+        Self::decode_requested(data, digest, encoding::STRICT_UNICODE, |_| -1, |_| -1)
+    }
+
+    fn decode_requested(
+        data: Vec<u8>,
+        digest: [u8; 32],
+        requested: i32,
+        declaration: impl FnOnce(&[u8]) -> i32,
+        detect: impl FnOnce(&[u8]) -> i32,
+    ) -> Result<Self, &'static CStr> {
+        let encoding::Decoded {
+            encoding,
+            text,
+            ambiguous,
+        } = Encoding::decode(&data, requested, declaration, detect)?;
         let eol = line_endings(text.as_bytes(), SC_EOL_LF);
         // Keep the original UTF-8 allocation, including any BOM before start.
         let (data, start) = match text {
-            Cow::Borrowed(_) => (data, encoding.prefix().len()),
+            Cow::Borrowed(text) => {
+                let start = data.len() - text.len();
+                (data, start)
+            }
             Cow::Owned(text) => (text.into_bytes(), 0),
         };
         Ok(Self {
@@ -213,13 +235,24 @@ impl PreparedDocument {
             encoding,
             eol,
             digest,
+            non_roundtrip_encoding: if ambiguous { encoding.0 } else { 0 },
         })
     }
 
-    fn from_file((file, size): (fs::File, u64)) -> Result<Self, &'static CStr> {
+    fn from_file(
+        (file, size): (fs::File, u64),
+        path: &CStr,
+        requested: i32,
+    ) -> Result<Self, &'static CStr> {
         let data = read_snapshot(file, size)?;
         let digest = file_digest(&[], &data);
-        Self::decode(data, digest)
+        Self::decode_requested(
+            data,
+            digest,
+            requested,
+            |raw| unsafe { declared_legacy_encoding(path.as_ptr(), raw.as_ptr(), raw.len()) },
+            |raw| unsafe { detect_legacy_encoding(raw.as_ptr(), raw.len()) },
+        )
     }
 
     fn install(&self, view: View, info: *mut DocumentInfo) -> *const c_char {
@@ -229,6 +262,7 @@ impl PreparedDocument {
             self.encoding,
             self.eol,
             self.digest,
+            self.non_roundtrip_encoding,
             info,
         )
     }
@@ -238,6 +272,7 @@ extern "C" fn prepare_monitor(
     path: *const c_char,
     device: u64,
     inode: u64,
+    requested: i32,
     out: *mut *mut c_void,
 ) -> *const c_char {
     if out.is_null() {
@@ -248,8 +283,10 @@ extern "C" fn prepare_monitor(
         return c"io.read-file".as_ptr();
     }
     let path = unsafe { CStr::from_ptr(path) };
-    let prepared = open_file(path, Some((device, inode)))
-        .and_then(|file| file.map(PreparedDocument::from_file).transpose());
+    let prepared = open_file(path, Some((device, inode))).and_then(|file| {
+        file.map(|f| PreparedDocument::from_file(f, path, requested))
+            .transpose()
+    });
     match prepared {
         Ok(Some(document)) => {
             unsafe { *out = Box::into_raw(Box::new(document)).cast() };
@@ -272,7 +309,14 @@ extern "C" fn install_monitor(
         && !info.is_null()
         && append_monitored_text(view, &document.data[document.start..])
     {
-        finish_install(view, document.encoding, document.eol, document.digest, info);
+        finish_install(
+            view,
+            document.encoding,
+            document.eol,
+            document.digest,
+            document.non_roundtrip_encoding,
+            info,
+        );
         ptr::null()
     } else {
         document.install(view, info)
@@ -331,6 +375,7 @@ extern "C" fn release_monitor(prepared: *mut c_void) {
 extern "C" fn load_document(
     view: View,
     path: *const c_char,
+    requested: i32,
     info: *mut DocumentInfo,
 ) -> *const c_char {
     let prepared = if path.is_null() {
@@ -343,8 +388,9 @@ extern "C" fn load_document(
         if path.is_empty() {
             PreparedDocument::decode(Vec::new(), [0; 32])
         } else {
-            open_file(path, None)
-                .and_then(|file| PreparedDocument::from_file(file.ok_or(c"io.read-file")?))
+            open_file(path, None).and_then(|file| {
+                PreparedDocument::from_file(file.ok_or(c"io.read-file")?, path, requested)
+            })
         }
     };
     match prepared {
@@ -361,6 +407,9 @@ extern "C" fn restore_document(
     mode: u32,
     info: *mut DocumentInfo,
 ) -> *const c_char {
+    if !encoding.supported() {
+        return c"io.unknown-encoding".as_ptr();
+    }
     let text = if length == 0 {
         &[]
     } else {
@@ -375,6 +424,7 @@ extern "C" fn restore_document(
         encoding,
         line_endings(text, mode),
         [0; 32],
+        0,
         info,
     )
 }
@@ -385,6 +435,7 @@ fn install_text(
     encoding: Encoding,
     eol: (u32, &'static CStr),
     digest: [u8; 32],
+    non_roundtrip_encoding: u32,
     info: *mut DocumentInfo,
 ) -> *const c_char {
     if view.is_null()
@@ -394,7 +445,7 @@ fn install_text(
         return c"io.create-document".as_ptr();
     }
 
-    finish_install(view, encoding, eol, digest, info);
+    finish_install(view, encoding, eol, digest, non_roundtrip_encoding, info);
     unsafe { send_message(view, SCI_GOTOPOS, 0, 0) };
     ptr::null()
 }
@@ -404,6 +455,7 @@ fn finish_install(
     encoding: Encoding,
     (eol, endings): (u32, &'static CStr),
     digest: [u8; 32],
+    non_roundtrip_encoding: u32,
     info: *mut DocumentInfo,
 ) {
     let send = |id, value, data| unsafe { send_message(view, id, value, data) };
@@ -416,6 +468,7 @@ fn finish_install(
             endings: endings.as_ptr(),
             encoding,
             digest,
+            non_roundtrip_encoding,
         }
     };
 }
@@ -445,7 +498,13 @@ extern "C" fn save_document(
         return c"io.buffer-utf8".as_ptr();
     };
     let info = unsafe { &mut *info };
-    let bytes = info.encoding.encode(source);
+    if info.non_roundtrip_encoding != 0 && info.non_roundtrip_encoding == info.encoding.0 {
+        return c"io.non-roundtrip-source".as_ptr();
+    }
+    let bytes = match info.encoding.encode(source) {
+        Ok(bytes) => bytes,
+        Err(error) => return error.as_ptr(),
+    };
     let prefix = info.encoding.prefix();
     if !unsafe {
         commit_bytes(
@@ -459,6 +518,7 @@ extern "C" fn save_document(
         return c"io.write-document".as_ptr();
     }
     if mark_saved {
+        info.non_roundtrip_encoding = 0;
         info.digest = file_digest(prefix, &bytes);
         let (eol, endings) = line_endings(text, default_mode);
         info.endings = endings.as_ptr();
@@ -545,7 +605,7 @@ mod tests {
 
     #[test]
     fn preparing_utf8_reuses_the_file_bytes_with_or_without_a_bom() {
-        for encoding in [Encoding::Utf8, Encoding::Utf8Bom] {
+        for encoding in [Encoding::UTF8, Encoding::UTF8_BOM] {
             let data = [encoding.prefix(), "текст\0\r\n".as_bytes()].concat();
             let allocation = data.as_ptr();
             let document = PreparedDocument::decode(data, [42; 32]).unwrap();
@@ -559,9 +619,9 @@ mod tests {
 
     #[test]
     fn preparing_utf16_checks_complete_characters_before_installation() {
-        for encoding in [Encoding::Utf16Be, Encoding::Utf16Le] {
+        for encoding in [Encoding::UTF16_BE, Encoding::UTF16_LE] {
             let text = "🌍\r\nЯ\n";
-            let bytes = [encoding.prefix(), &encoding.encode(text)].concat();
+            let bytes = [encoding.prefix(), &encoding.encode(text).unwrap()].concat();
             assert!(PreparedDocument::decode(bytes[..bytes.len() - 1].to_vec(), [0; 32]).is_err());
             let document = PreparedDocument::decode(bytes, [0; 32]).unwrap();
             assert_eq!(&document.data[document.start..], text.as_bytes());

@@ -44,6 +44,25 @@ mkdir -p -- "$work/tmp"
     generate_table "$preview/view-data.py" "$work/view-data.inc"
     generate_table "$preview/view-data.py" "$work/tab-colours.inc" --tab-colours
     generate_table "$preview/view-data.py" "$work/mark-colours.inc" --mark-colours
+    generate_table "$preview/legacy-codec-data.py" "$work/legacy-tables.rs"
+    detector_sources="$repo/PowerEditor/src/uchardet"
+    detector="$work/libpreview-uchardet.a"
+    for input in "$detector_sources"/*.{cpp,h,tab} "$preview/run.sh"; do
+        if [[ ! -s "$detector" || "$input" -nt "$detector" ]]; then
+            (
+                objects=$(mktemp -d -- "$work/tmp/uchardet.XXXXXX")
+                trap 'rm -rf -- "$objects"' EXIT
+                cd -- "$objects"
+                touch started
+                # nsCharSetProber.cpp uses the global uintptr_t supplied by the Windows build.
+                c++ -std=c++17 -O2 -fPIC -include stdint.h -c "$detector_sources"/*.cpp
+                ar rcs uchardet.a ./*.o
+                touch -r started uchardet.a
+                mv -- uchardet.a "$detector"
+            )
+            break
+        fi
+    done
     scih="$repo/scintilla/include/Scintilla.h"
     boosth="$repo/scintilla/include/BoostRegexSearch.h"
     lexh="$repo/lexilla/include/SciLexer.h"
@@ -54,7 +73,8 @@ mkdir -p -- "$work/tmp"
         "$preview/document-list.h" -nt "$bridge" || "$preview/clipboard-history.h" -nt "$bridge" ||
         "$preview/windows-dialog.h" -nt "$bridge" || "$preview/window-order.h" -nt "$bridge" ||
         "$preview/file-status.h" -nt "$bridge" || "$preview/file-status-preferences.h" -nt "$bridge" ||
-        "$preview/log-monitor.h" -nt "$bridge" ||
+        "$preview/log-monitor.h" -nt "$bridge" || "$preview/encodings.h" -nt "$bridge" ||
+        "$preview/encoding-detect.cpp" -nt "$bridge" || "$detector" -nt "$bridge" ||
         "$preview/session-store.h" -nt "$bridge" || "$preview/session-file.h" -nt "$bridge" || "$preview/session-view.h" -nt "$bridge" ||
         "$preview/search-results.h" -nt "$bridge" || "$preview/view-options.h" -nt "$bridge" || "$work/view-data.inc" -nt "$bridge" ||
         "$preview/bookmarks.h" -nt "$bridge" || "$preview/editor-status.h" -nt "$bridge" || "$preview/folding.h" -nt "$bridge" || "$preview/recent-files.h" -nt "$bridge" || "$repo/PowerEditor/src/rgba_icons.h" -nt "$bridge" ||
@@ -70,7 +90,7 @@ mkdir -p -- "$work/tmp"
         pkg-config --cflags --libs Qt6Widgets Qt6Concurrent > "$work/qt-widgets.flags"
         c++ -std=c++17 -O1 -fPIC -shared -Wl,-z,defs -DSCINTILLA_QT=1 -DSCI_OWNREGEX \
             -I"$repo/scintilla/qt/ScintillaEditBase" -I"$repo/scintilla/include" \
-            -I"$repo/scintilla/src" -I"$repo/lexilla/include" -I"$work" "$preview/window.cpp" "$tab_icons" \
+            -I"$repo/scintilla/src" -I"$repo/lexilla/include" -I"$work" "$preview/window.cpp" "$preview/encoding-detect.cpp" "$tab_icons" "$detector" \
             -L"$engines" -lScintillaEditBase -llexilla "@$work/qt-widgets.flags" \
             "-Wl,--enable-new-dtags,-rpath,\$ORIGIN/engines" -o "$bridge.new"
         touch -r "$started" -- "$bridge.new"
@@ -79,6 +99,7 @@ mkdir -p -- "$work/tmp"
 
     binary="$work/npp-linux-preview"
     if [[ ! -x "$binary" || "$preview/main.rs" -nt "$binary" || "$preview/sort_lines.rs" -nt "$binary" || "$preview/summary.rs" -nt "$binary" || "$preview/search_results.rs" -nt "$binary" || "$preview/encoding.rs" -nt "$binary" || "$preview/search.rs" -nt "$binary" || "$preview/пример.rs" -nt "$binary" ||
+        "$preview/legacy.rs" -nt "$binary" || "$work/legacy-tables.rs" -nt "$binary" ||
         "$scih" -nt "$binary" || "$boosth" -nt "$binary" || "$bridge" -nt "$binary" ]]; then
         touch -- "$started"
         sed -nE 's/^#define ((SCI_|SCFIND_|SC_CP_|SC_EOL_)[A-Z0-9_]+)[[:blank:]]+(0x[[:xdigit:]]+|[0-9]+)[[:space:]]*$/pub const \1: u32 = \3;/p' \
