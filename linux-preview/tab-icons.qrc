@@ -24,6 +24,26 @@
         <file alias="folder-closed.ico">../PowerEditor/src/icons/dark/panels/treeview/project_folder_close.ico</file>
         <file alias="file.ico">../PowerEditor/src/icons/dark/panels/treeview/project_file.ico</file>
     </qresource>
+    <qresource prefix="/project/light">
+        <file alias="panel.ico">../PowerEditor/src/icons/light/panels/tabbar/projectPanel.ico</file>
+        <file alias="workspace.ico">../PowerEditor/src/icons/light/panels/treeview/project_work_space.ico</file>
+        <file alias="workspace-dirty.ico">../PowerEditor/src/icons/light/panels/treeview/project_work_space_dirty.ico</file>
+        <file alias="root.ico">../PowerEditor/src/icons/light/panels/treeview/project_root.ico</file>
+        <file alias="folder-open.ico">../PowerEditor/src/icons/light/panels/treeview/project_folder_open.ico</file>
+        <file alias="folder-closed.ico">../PowerEditor/src/icons/light/panels/treeview/project_folder_close.ico</file>
+        <file alias="file.ico">../PowerEditor/src/icons/light/panels/treeview/project_file.ico</file>
+        <file alias="file-invalid.ico">../PowerEditor/src/icons/light/panels/treeview/project_file_invalid.ico</file>
+    </qresource>
+    <qresource prefix="/project/dark">
+        <file alias="panel.ico">../PowerEditor/src/icons/dark/panels/tabbar/projectPanel.ico</file>
+        <file alias="workspace.ico">../PowerEditor/src/icons/dark/panels/treeview/project_work_space.ico</file>
+        <file alias="workspace-dirty.ico">../PowerEditor/src/icons/dark/panels/treeview/project_work_space_dirty.ico</file>
+        <file alias="root.ico">../PowerEditor/src/icons/dark/panels/treeview/project_root.ico</file>
+        <file alias="folder-open.ico">../PowerEditor/src/icons/dark/panels/treeview/project_folder_open.ico</file>
+        <file alias="folder-closed.ico">../PowerEditor/src/icons/dark/panels/treeview/project_folder_close.ico</file>
+        <file alias="file.ico">../PowerEditor/src/icons/dark/panels/treeview/project_file.ico</file>
+        <file alias="file-invalid.ico">../PowerEditor/src/icons/dark/panels/treeview/project_file_invalid.ico</file>
+    </qresource>
     <qresource prefix="/tabs">
         <file alias="saved.ico">../PowerEditor/src/icons/standard/tabbar/saved.ico</file>
         <file alias="unsaved.ico">../PowerEditor/src/icons/standard/tabbar/unsaved.ico</file>

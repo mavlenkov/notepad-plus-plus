@@ -68,11 +68,21 @@ def catalog(root):
 
     for node in root.findall("Dialog/*"):
         read_dialog(node, node.tag)
-    for section in ("ClipboardHistory", "DocList", "WindowsDlg", "FolderAsWorkspace"):
+    for section in ("ClipboardHistory", "DocList", "WindowsDlg", "FolderAsWorkspace", "ProjectManager"):
         for node in root.findall(section + "/*"):
             put(f"panel/{section}/{node.tag}", node.get("name"))
             if node.tag == "Menu":
                 read_dialog(node, section + "/Menu")
+        if section == "ProjectManager":
+            entries = root.find("ProjectManager/Menus/Entries")
+            if entries is not None:
+                for item in entries.findall("Item"):
+                    put(f"panel/ProjectManager/Entries/{item.get('id')}", item.get("name"))
+            for menu in root.findall("ProjectManager/Menus/*"):
+                if menu.tag == "Entries":
+                    continue
+                for item in menu.findall("Item"):
+                    put(f"panel/ProjectManager/{menu.tag}/{item.get('id')}", item.get("name"))
     for node in root.findall("MiscStrings/*"):
         put("misc/" + node.tag, node.get("value"))
     for node in root.findall("MessageBox/*"):

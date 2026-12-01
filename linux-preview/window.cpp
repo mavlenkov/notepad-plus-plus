@@ -81,6 +81,7 @@
 #include "editor-status.h"
 #include "encodings.h"
 #include "new-document-preferences.h"
+#include "project-panel.h"
 #include "editor-toolbar.h"
 #include "find-dialog.h"
 #include "find-file-paths.h"
@@ -293,6 +294,7 @@ constexpr auto dockLayout = "Panels/Layout";
 constexpr auto keepDocumentList = "Panels/KeepDocumentList";
 constexpr auto keepClipboardHistory = "Panels/KeepClipboardHistory";
 constexpr auto keepFolderWorkspace = "Panels/KeepFolderWorkspace";
+constexpr auto keepProjectPanels = "Panels/KeepProjectPanels";
 constexpr auto workspaceState = "Panels/FolderWorkspace";
 constexpr auto keepFindDialog = "Search/findDlgAlwaysVisible";
 constexpr auto preferSearchDisk = "Search/FiF_ignoreunsavedChangesInOpenedFiles";
@@ -625,6 +627,8 @@ bool confirmFileChange(QMessageBox &dialog, QMessageBox::StandardButton defaultB
 	return dialog.result() == QMessageBox::Yes || dialog.result() == QMessageBox::Ok;
 }
 
+QString textForFind(ScintillaEditBase &editor, bool limitToFindField = true);
+
 class PreviewWindow final : public QMainWindow
 {
 public:
@@ -655,6 +659,7 @@ private:
 	FindDialog *_findDialog = nullptr;
 	DocumentList *_documentList = nullptr;
 	WorkspacePanel *_workspace = nullptr;
+	std::array<ProjectPanel *, 3> _projects{};
 	bool _workspaceLoaded = false;
 	QTimer _documentListRefresh;
 	ViewOptions *_viewOptions;
@@ -730,6 +735,7 @@ private:
 		const std::shared_ptr<std::atomic_bool> &cancelled);
 	QString findFiles(const FindDialog::FileRequest &request);
 	QString replaceFiles(const FindDialog::FileRequest &request);
+	QList<ProjectPanel::FileEntry> projectFiles(unsigned panels) const;
 	bool saveReplacedFile(ScintillaEditBase &editor, DocumentPage *page, const QString &path, DocumentInfo &info);
 	QString finishFindAll(qsizetype filesSearched);
 	void showFindFiles(const QString &directory = {});
@@ -742,8 +748,11 @@ private:
 	void addDocumentList(QMenu *menu, bool numbered);
 	void addDocumentListPanel();
 	void addWorkspacePanel();
+	void addProjectPanels();
 	void loadWorkspaceState();
 	void saveDockLayout();
+	void saveProjectPanelSettings();
+	bool checkProjectPanels();
 	void dropPaths(const QStringList &paths);
 	void showWithDockLayout(bool noSession);
 	void refreshDocumentList();
@@ -2446,7 +2455,7 @@ void PreviewWindow::addPreferencesMenu()
 		description->setWordWrap(true);
 		panelLayout->addWidget(description);
 		for (const auto &[id, key] : {std::pair{IDC_CHECK_CLIPBOARDHISTORY, keepClipboardHistory}, std::pair{IDC_CHECK_DOCLIST, keepDocumentList},
-			std::pair{IDC_CHECK_FILEBROWSER, keepFolderWorkspace}})
+			std::pair{IDC_CHECK_FILEBROWSER, keepFolderWorkspace}, std::pair{IDC_CHECK_PROJECTPANEL, keepProjectPanels}})
 		{
 			auto *box = new QCheckBox(panelLabel(id), panels);
 			box->setChecked(_preferences.value(key, false).toBool());
@@ -2952,8 +2961,14 @@ void PreviewWindow::closeEvent(QCloseEvent *event)
 	{
 		if (snapshot(true, error))
 		{
+			if (!checkProjectPanels())
+			{
+				event->ignore();
+				return;
+			}
 			_backupTimer.stop();
 			saveDockLayout();
+			saveProjectPanelSettings();
 			event->accept();
 			return;
 		}
@@ -2975,6 +2990,11 @@ void PreviewWindow::closeEvent(QCloseEvent *event)
 			return;
 		}
 	}
+	if (!checkProjectPanels())
+	{
+		event->ignore();
+		return;
+	}
 	if (remember)
 	{
 		_retirePrevious = true;
@@ -2991,6 +3011,7 @@ void PreviewWindow::closeEvent(QCloseEvent *event)
 	_backupTimer.stop();
 	if (ownsSession)
 		saveDockLayout();
+	saveProjectPanelSettings();
 	event->accept();
 }
 
@@ -3361,6 +3382,52 @@ void PreviewWindow::addWorkspacePanel()
 	});
 }
 
+void PreviewWindow::addProjectPanels()
+{
+	for (int i = 0; i < 3; ++i)
+	{
+		auto *panel = new ProjectPanel(this, i, [this](const QString &path) { openPaths({path}); }, [this](unsigned panels) {
+			if (_findDialog && currentDocument())
+				_findDialog->showProjects(panels, textForFind(*currentDocument()));
+		});
+		_projects[i] = panel;
+		addDockWidget(Qt::LeftDockWidgetArea, panel);
+		panel->hide();
+		const auto path = _preferences.value(QStringLiteral("Panels/Project%1/Workspace").arg(i + 1)).toString();
+		if (!path.isEmpty())
+			panel->openWorkspace(path, true);
+		const int command = IDM_VIEW_PROJECT_PANEL_1 + i;
+		auto *toggle = onCommand(command, [this, i, command](bool checked) {
+			auto *panel = _projects[i];
+			if (checked)
+				panel->focusTree();
+			else if (panel->checkIfNeedSave())
+				panel->hide();
+			else if (auto *action = _menus.command(command))
+			{
+				QSignalBlocker blocker(action);
+				action->setChecked(true);
+			}
+		});
+		toggle->setCheckable(true);
+		connect(panel, &QDockWidget::visibilityChanged, this, [this, toggle](bool shown) {
+			QSignalBlocker blocker(toggle);
+			toggle->setChecked(shown);
+			if (_findDialog)
+				_findDialog->projectPanelsChanged();
+		});
+		connect(panel->toggleViewAction(), &QAction::toggled, toggle, &QAction::setChecked);
+		auto *focus = new QAction(NppUiLanguage::dialog("ShortcutMapper/MainCommandNames", IDM_VIEW_SWITCHTO_PROJECT_PANEL_1 + i), this);
+		focus->setData(IDM_VIEW_SWITCHTO_PROJECT_PANEL_1 + i);
+		addAction(focus);
+		connect(focus, &QAction::triggered, panel, &ProjectPanel::focusTree);
+	}
+	if (_findDialog)
+		_findDialog->setProjectPanels([this](int index) {
+			return index >= 0 && index < 3 && _projects[index] && !_projects[index]->isHidden();
+		});
+}
+
 void PreviewWindow::openWorkspace(const QStringList &directories, bool replace)
 {
 	if (replace)
@@ -3392,6 +3459,21 @@ void PreviewWindow::loadWorkspaceState()
 	}
 }
 
+void PreviewWindow::saveProjectPanelSettings()
+{
+	for (int i = 0; i < 3; ++i)
+		if (_projects[i])
+			_preferences.setValue(QStringLiteral("Panels/Project%1/Workspace").arg(i + 1), _projects[i]->workspaceFilePath());
+}
+
+bool PreviewWindow::checkProjectPanels()
+{
+	for (auto *panel : _projects)
+		if (panel && !panel->checkIfNeedSave())
+			return false;
+	return true;
+}
+
 void PreviewWindow::saveDockLayout()
 {
 	_preferences.setValue(dockLayout, saveState());
@@ -3420,6 +3502,10 @@ void PreviewWindow::showWithDockLayout(bool noSession)
 				_clipboardHistory->hide();
 			if (!_preferences.value(keepFolderWorkspace, false).toBool())
 				_workspace->hide();
+			if (!_preferences.value(keepProjectPanels, false).toBool())
+				for (auto *panel : _projects)
+					if (panel)
+						panel->hide();
 		}
 	}
 	show();
@@ -3487,7 +3573,7 @@ void PreviewWindow::showSummary()
 	dialog.exec();
 }
 
-QString textForFind(ScintillaEditBase &editor, bool limitToFindField = true)
+QString textForFind(ScintillaEditBase &editor, bool limitToFindField)
 {
 	const auto [start, end] = NppEdit::selectionOrWord(editor, true);
 	// The Find field limits the main selection to 1024 characters. A temporary search takes any length.
@@ -3558,18 +3644,37 @@ std::optional<T> awaitSearchJob(QFuture<T> future, QProgressDialog &progress)
 	return job.result();
 }
 
+QList<ProjectPanel::FileEntry> PreviewWindow::projectFiles(unsigned panels) const
+{
+	QList<ProjectPanel::FileEntry> paths;
+	for (int i = 0; i < 3; ++i)
+		if ((panels & (1u << i)) && _projects[i] && !_projects[i]->isHidden())
+			paths += _projects[i]->fileEntries();
+	return paths;
+}
+
 std::optional<NppFindFiles::Result> PreviewWindow::discoverFiles(const FindDialog::FileRequest &request,
 	QProgressDialog &progress, const std::shared_ptr<std::atomic_bool> &cancelled)
 {
-	const NppFindFiles::Request scope{request.directory, request.filters, request.recursive, request.hidden};
 	progress.setObjectName("findFilesProgress");
 	progress.setWindowModality(Qt::ApplicationModal);
 	progress.setAutoClose(false);
 	progress.setAutoReset(false);
+	connect(&progress, &QProgressDialog::canceled, &progress, [cancelled] { cancelled->store(true); });
+	if (request.project)
+	{
+		NppFindFiles::Result result;
+		result.validDirectory = true;
+		const NppFindFiles::detail::Masks masks(request.filters);
+		for (const auto &entry : projectFiles(request.panels))
+			if (masks.file(entry.first))
+				result.files.append(entry.second);
+		return result;
+	}
+	const NppFindFiles::Request scope{request.directory, request.filters, request.recursive, request.hidden};
 	progress.setWindowTitle(NppUiLanguage::misc("discover-file-candidates-title"));
 	progress.setRange(0, 0);
 	progress.setLabelText(request.directory);
-	connect(&progress, &QProgressDialog::canceled, &progress, [cancelled] { cancelled->store(true); });
 	progress.show();
 	return awaitSearchJob(QtConcurrent::run([scope, cancelled] {
 		return NppFindFiles::candidates(scope, *cancelled);
@@ -3888,6 +3993,10 @@ void PreviewWindow::addSearchMenu()
 			return QString();
 		return QFileInfo(page->doc->path).absolutePath();
 	}, [this] { return Languages::fileFilters(currentDocument()->doc->language); });
+	if (_projects[0])
+		dialog->setProjectPanels([this](int index) {
+			return index >= 0 && index < 3 && _projects[index] && !_projects[index]->isHidden();
+		});
 	onCommand(IDM_SEARCH_FINDINFILES, [this] { showFindFiles(); });
 	auto *next = onCommand(IDM_SEARCH_FINDNEXT, [dialog] { dialog->repeat(false, FindDialog::Query::Last); });
 	auto *previous = onCommand(IDM_SEARCH_FINDPREV, [dialog] { dialog->repeat(true, FindDialog::Query::Last); });
@@ -4204,6 +4313,7 @@ PreviewWindow::PreviewWindow(Load load, Restore restore, Save save, Search searc
 		connect(new TabContext(*view, _menus), &QMenu::aboutToShow, this, refreshFileMenu);
 	addDocumentListPanel();
 	addWorkspacePanel();
+	addProjectPanels();
 	setAcceptDrops(true);
 	_recentFiles = new RecentFiles(_menus, _preferences, [this](const QStringList &paths) { openPaths(paths); });
 	addLanguageActions();

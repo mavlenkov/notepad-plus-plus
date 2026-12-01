@@ -113,5 +113,7 @@
   "status.input-ending-tip": "New lines use %1.",
   "status.mixed-endings": "Mixed",
   "status.mixed-endings-tip": "Mixed line endings. New lines use %1.",
-  "summary.read-error": "Could not read the text from the editor."
+  "summary.read-error": "Could not read the text from the editor.",
+  "project.workspace-filter": "Notepad++ workspace (*.xml)",
+  "project.all-files-filter": "All files (*)"
 }
