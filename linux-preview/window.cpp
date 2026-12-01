@@ -27,6 +27,7 @@
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QDir>
+#include <QDropEvent>
 #include <QEventLoop>
 #include <QFile>
 #include <QFileDialog>
@@ -45,6 +46,7 @@
 #include <QMainWindow>
 #include <QMenuBar>
 #include <QMessageBox>
+#include <QMimeData>
 #include <QPointer>
 #include <QProcess>
 #include <QPushButton>
@@ -100,6 +102,7 @@
 #include "tab-preferences.h"
 #include "view-options.h"
 #include "windows-dialog.h"
+#include "workspace-panel.h"
 #include "upstream-menu.h"
 #include "ScintillaEditBase.h"
 #include "BoostRegexSearch.h"
@@ -280,6 +283,10 @@ constexpr auto backupInterval = "Backup/IntervalSeconds";
 constexpr auto dockLayout = "Panels/Layout";
 constexpr auto keepDocumentList = "Panels/KeepDocumentList";
 constexpr auto keepClipboardHistory = "Panels/KeepClipboardHistory";
+constexpr auto keepFolderWorkspace = "Panels/KeepFolderWorkspace";
+constexpr auto workspaceState = "Panels/FolderWorkspace";
+constexpr auto workspaceSymlinks = "File/isFawSymlinkAllowed";
+constexpr auto dropOpenFiles = "File/isFolderDroppedOpenFiles";
 
 std::optional<timespec> modifiedFromStamp(const QString &stamp)
 {
@@ -330,6 +337,20 @@ struct DocumentState
 	bool needsBackup = true;
 };
 
+QStringList acceptDroppedFiles(QDropEvent *event)
+{
+	QStringList paths;
+	for (const auto &url : event->mimeData()->urls())
+		if (url.isLocalFile())
+			paths.append(url.toLocalFile());
+	if (!paths.isEmpty())
+	{
+		event->setDropAction(Qt::CopyAction);
+		event->accept();
+	}
+	return paths;
+}
+
 class DocumentPage final : public ScintillaEditBase
 {
 public:
@@ -340,6 +361,7 @@ public:
 	}
 	const std::shared_ptr<DocumentState> doc;
 	QPointer<QAction> volatileFindNext;
+	std::function<void(const QStringList &)> filesDropped;
 	// An empty document cannot represent positions, folds or bookmarks from the session.
 	std::optional<NppSession::File> deferredView;
 
@@ -428,6 +450,15 @@ public:
 	}
 
 protected:
+	void dropEvent(QDropEvent *event) override
+	{
+		if (!event->mimeData()->hasUrls())
+			return ScintillaEditBase::dropEvent(event);
+		const auto paths = acceptDroppedFiles(event);
+		if (!paths.isEmpty())
+			filesDropped(paths);
+	}
+
 	void contextMenuEvent(QContextMenuEvent *event) override
 	{
 		const bool mouse = event->reason() == QContextMenuEvent::Mouse;
@@ -589,6 +620,7 @@ public:
 	PreviewWindow(Load load, Restore restore, Save save, Search search, FindMatches matches, CollectStats stats, NppLineSort::Sort sort, MonitorLoader monitorLoader);
 	bool addDocument(Source source, const QString &path = {}, DocumentPage *replaced = nullptr, const SessionStore::Entry *entry = nullptr, int requested = -1, bool unavailable = false);
 	void openPaths(const QStringList &paths, bool monitorExisting = false);
+	void openWorkspace(const QStringList &directories, bool replace);
 	void finishStartup();
 	bool startSession(bool bypass, bool demo, bool monitorOnOpen);
 	void loadSessionFile(const QString &path);
@@ -596,6 +628,8 @@ public:
 protected:
 	void closeEvent(QCloseEvent *event) override;
 	void changeEvent(QEvent *event) override;
+	void dragEnterEvent(QDragEnterEvent *event) override { acceptDroppedFiles(event); }
+	void dropEvent(QDropEvent *event) override;
 
 private:
 	Load _load;
@@ -608,6 +642,8 @@ private:
 	NppLineSort::Sort _sort;
 	SearchResults *_results;
 	DocumentList *_documentList = nullptr;
+	WorkspacePanel *_workspace = nullptr;
+	bool _workspaceLoaded = false;
 	QTimer _documentListRefresh;
 	ViewOptions *_viewOptions;
 	UpstreamMenu _menus;
@@ -686,6 +722,10 @@ private:
 	void setTabColour(DocumentPage *page, int colour);
 	void addDocumentList(QMenu *menu, bool numbered);
 	void addDocumentListPanel();
+	void addWorkspacePanel();
+	void loadWorkspaceState();
+	void saveDockLayout();
+	void dropPaths(const QStringList &paths);
 	void showWithDockLayout(bool noSession);
 	void refreshDocumentList();
 	void queueDocumentListRefresh();
@@ -1389,10 +1429,24 @@ bool PreviewWindow::startSession(bool bypass, bool demo, bool monitorOnOpen)
 
 void PreviewWindow::saveSessionFile()
 {
-	const auto path = QFileDialog::getSaveFileName(this, NppUiLanguage::commandCaption(IDM_FILE_SAVESESSION));
-	if (path.isEmpty())
+	QFileDialog dialog(this, NppUiLanguage::commandCaption(IDM_FILE_SAVESESSION));
+	dialog.setOption(QFileDialog::DontUseNativeDialog);
+	dialog.setAcceptMode(QFileDialog::AcceptSave);
+	dialog.setFileMode(QFileDialog::AnyFile);
+	auto *includeWorkspace = new QCheckBox(NppUiLanguage::misc("session-save-folder-as-workspace"), &dialog);
+	includeWorkspace->setObjectName(QStringLiteral("sessionIncludeWorkspace"));
+	includeWorkspace->setEnabled(!_workspace->isHidden());
+	auto *grid = qobject_cast<QGridLayout *>(dialog.layout());
+	grid->addWidget(includeWorkspace, grid->rowCount(), 0, 1, grid->columnCount());
+	if (dialog.exec() != QDialog::Accepted || dialog.selectedFiles().isEmpty())
 		return;
+	const auto path = dialog.selectedFiles().first();
 	NppSession::Document session;
+	if (includeWorkspace->isChecked())
+	{
+		loadWorkspaceState();
+		session.fileBrowser = _workspace->tree()->state();
+	}
 	session.activeView = _tabs == _views[1] ? 1 : 0;
 	for (int group = 0; group < 2; ++group)
 	{
@@ -1505,6 +1559,21 @@ void PreviewWindow::loadSessionFile(const QString &path)
 	else if (focus->count())
 		activatePage(static_cast<DocumentPage *>(focus->currentWidget()));
 	_restoring = wasRestoring;
+	if (session.fileBrowser && !session.fileBrowser->roots.isEmpty())
+	{
+		auto &browser = *session.fileBrowser;
+		browser.selected = NppSession::localPath(browser.selected, path);
+		for (auto &root : browser.roots)
+		{
+			root.name = NppSession::localPath(root.name, path);
+			for (auto &directory : root.expanded)
+				directory = NppSession::localPath(directory, path);
+		}
+		_workspaceLoaded = true;
+		_workspace->tree()->restore(browser);
+		_workspace->show();
+		_workspace->raise();
+	}
 	queueSnapshot();
 	if (!unsupported.isEmpty())
 		showFileError(NppUiLanguage::message("FileInaccessibleUserSession", "title"), NppUiLanguage::port("session.files-missing"), unsupported.join('\n'));
@@ -1697,11 +1766,10 @@ DocumentPage *PreviewWindow::attachPage(std::unique_ptr<DocumentPage> page, Docu
 				setViewZoom(otherView(_tabs), zoom);
 		}
 	});
-	connect(editor, &ScintillaEditBase::uriDropped, this, [this](const QString &uri) {
-		const QUrl url(uri);
-		if (url.isLocalFile())
-			openPaths({url.toLocalFile()});
-	});
+	editor->filesDropped = [this, editor](const QStringList &paths) {
+		activatePage(editor);
+		dropPaths(paths);
+	};
 	normalizeViews();
 	activatePage(editor);
 	updateCaption(editor, editor->isDirty());
@@ -1716,11 +1784,67 @@ void PreviewWindow::openFiles()
 	openPaths(paths);
 }
 
+void PreviewWindow::dropEvent(QDropEvent *event)
+{
+	const auto paths = acceptDroppedFiles(event);
+	if (paths.isEmpty())
+		return;
+	for (auto *view : _views)
+		if (view->isVisible() && view->rect().contains(view->mapFrom(this, event->position().toPoint())))
+			selectView(view);
+	dropPaths(paths);
+}
+
+void PreviewWindow::dropPaths(const QStringList &paths)
+{
+	QStringList directories;
+	for (const auto &path : paths)
+		if (QFileInfo(path).isDir())
+			directories.append(path);
+	if (directories.isEmpty() || _preferences.value(dropOpenFiles, false).toBool())
+		openPaths(paths);
+	else if (directories.size() == paths.size())
+		openWorkspace(directories, false);
+	else
+	{
+		QMessageBox warning(QMessageBox::Warning, NppUiLanguage::message("DroppingFolderAsProjectModeWarning", "title"),
+			NppUiLanguage::message("DroppingFolderAsProjectModeWarning", "message"), QMessageBox::Ok, this);
+		warning.setTextFormat(Qt::PlainText);
+		warning.exec();
+	}
+}
+
 void PreviewWindow::openPaths(const QStringList &paths, bool monitorExisting)
 {
 	for (const auto &argument : paths)
 	{
 		const auto path = QFileInfo(argument).absoluteFilePath();
+		if (QFileInfo(path).isDir())
+		{
+			QStringList pending{path}, files;
+			while (!pending.isEmpty())
+			{
+				const QDir directory(pending.takeLast());
+				const auto entries = directory.entryInfoList(QDir::Dirs | QDir::Files | QDir::Hidden | QDir::NoDotAndDotDot);
+				for (const auto &entry : entries)
+				{
+					if (entry.isFile())
+						files.append(entry.absoluteFilePath());
+					else if (entry.isDir() && !entry.isHidden() && !entry.isSymLink())
+						pending.append(entry.absoluteFilePath());
+				}
+			}
+			if (files.size() > 200)
+			{
+				auto message = NppUiLanguage::message("NbFileToOpenImportantWarning", "message");
+				QMessageBox question(QMessageBox::Question, NppUiLanguage::message("NbFileToOpenImportantWarning", "title"),
+					message.replace("$INT_REPLACE$", QString::number(files.size())), QMessageBox::Yes | QMessageBox::No, this);
+				if (!confirmFileChange(question, QMessageBox::Yes))
+					continue;
+			}
+			openPaths(files, monitorExisting);
+			continue;
+		}
 		_recentFiles->opened(path);
 		if (auto *existing = findFile(path))
 		{
@@ -1976,7 +2100,7 @@ void PreviewWindow::refreshDiskActions()
 	const QFileInfo file(path);
 	const bool exists = !path.isEmpty() && file.isFile();
 	_menus.command(IDM_FILE_DELETE)->setEnabled(exists || (!path.isEmpty() && file.isSymLink() && !file.isDir()));
-	for (int command : {IDM_FILE_OPEN_FOLDER, IDM_FILE_OPEN_CMD})
+	for (int command : {IDM_FILE_OPEN_FOLDER, IDM_FILE_OPEN_CMD, IDM_FILE_CONTAININGFOLDERASWORKSPACE})
 		_menus.command(command)->setEnabled(exists);
 	const QString previous = _absentDirectory.directories().value(0);
 	QString directory;
@@ -2183,7 +2307,7 @@ void PreviewWindow::addPreferencesMenu()
 		dialog.setWindowTitle(NppUiLanguage::attribute("Preference", "title", "Preferences"));
 		auto *layout = new QGridLayout(&dialog);
 		auto *categories = new QListWidget(&dialog);
-		for (const char *section : {"Preference/Global", "Preference/Tabbar", "Preference/Scintillas2", "Preference/NewDoc", "Preference/Highlighting",
+		for (const char *section : {"Preference/Global", "Preference/Tabbar", "Preference/Scintillas2", "Preference/NewDoc", "Preference/DefaultDir", "Preference/Highlighting",
 			"Preference/Backup", "Preference/MultiInstance", "Preference/MISC"})
 			categories->addItem(NppUiLanguage::attribute(section, "title"));
 		categories->setMaximumWidth(190);
@@ -2216,6 +2340,14 @@ void PreviewWindow::addPreferencesMenu()
 		pages->addWidget(_tabPreferences->page(pages));
 		pages->addWidget(multiEditingPage(pages));
 		pages->addWidget(NppNewDocument::page(pages, _preferences));
+		auto *directory = new QWidget(pages);
+		auto *directoryLayout = new QVBoxLayout(directory);
+		auto *openDropped = new QCheckBox(NppUiLanguage::dialog("Preference/DefaultDir", IDC_OPENSAVEDIR_CHECK_DROPFOLDEROPENFILES), directory);
+		openDropped->setChecked(_preferences.value(dropOpenFiles, false).toBool());
+		connect(openDropped, &QCheckBox::toggled, &dialog, [this](bool checked) { _preferences.setValue(dropOpenFiles, checked); });
+		directoryLayout->addWidget(openDropped);
+		directoryLayout->addStretch();
+		pages->addWidget(directory);
 		pages->addWidget(NppMarkStyles::preferencesPage(pages, _preferences));
 		const auto backupLabel = [](int id) { return NppUiLanguage::dialog("Preference/Backup", id); };
 		auto *backup = new QGroupBox(backupLabel(IDC_BACKUPDIR_RESTORESESSION_GRP_STATIC), pages);
@@ -2274,7 +2406,8 @@ void PreviewWindow::addPreferencesMenu()
 		auto *description = new QLabel(panelLabel(IDD_STATIC_PANELSTATE_DESCRIPTION), panels);
 		description->setWordWrap(true);
 		panelLayout->addWidget(description);
-		for (const auto &[id, key] : {std::pair{IDC_CHECK_CLIPBOARDHISTORY, keepClipboardHistory}, std::pair{IDC_CHECK_DOCLIST, keepDocumentList}})
+		for (const auto &[id, key] : {std::pair{IDC_CHECK_CLIPBOARDHISTORY, keepClipboardHistory}, std::pair{IDC_CHECK_DOCLIST, keepDocumentList},
+			std::pair{IDC_CHECK_FILEBROWSER, keepFolderWorkspace}})
 		{
 			auto *box = new QCheckBox(panelLabel(id), panels);
 			box->setChecked(_preferences.value(key, false).toBool());
@@ -2293,6 +2426,13 @@ void PreviewWindow::addPreferencesMenu()
 			_preferences.setValue(saveAllConfirmation, checked);
 		});
 		miscLayout->addWidget(confirm);
+		auto *symlinks = new QCheckBox(NppUiLanguage::dialog("Preference/MISC", IDC_CHECK_ALOOWSIMLINKFAW), misc);
+		symlinks->setChecked(_preferences.value(workspaceSymlinks, false).toBool());
+		connect(symlinks, &QCheckBox::toggled, &dialog, [this](bool checked) {
+			_preferences.setValue(workspaceSymlinks, checked);
+			_workspace->tree()->setAllowSymlinks(checked);
+		});
+		miscLayout->addWidget(symlinks);
 		miscLayout->addStretch();
 		pages->addWidget(misc);
 		connect(categories, &QListWidget::currentRowChanged, pages, &QStackedWidget::setCurrentIndex);
@@ -2772,7 +2912,7 @@ void PreviewWindow::closeEvent(QCloseEvent *event)
 		if (snapshot(true, error))
 		{
 			_backupTimer.stop();
-			_preferences.setValue(dockLayout, saveState());
+			saveDockLayout();
 			event->accept();
 			return;
 		}
@@ -2809,7 +2949,7 @@ void PreviewWindow::closeEvent(QCloseEvent *event)
 	}
 	_backupTimer.stop();
 	if (ownsSession)
-		_preferences.setValue(dockLayout, saveState());
+		saveDockLayout();
 	event->accept();
 }
 
@@ -3141,6 +3281,89 @@ void PreviewWindow::addDocumentListPanel()
 	connect(focus, &QAction::triggered, _documentList, &DocumentList::focusList);
 }
 
+void PreviewWindow::addWorkspacePanel()
+{
+	_workspace = new WorkspacePanel(this, [this](const QString &path) { openPaths({path}); }, [this] {
+		const auto *page = currentDocument();
+		return page && page->doc->source == Source::File ? page->doc->path : QString();
+	});
+	_workspace->tree()->setAllowSymlinks(_preferences.value(workspaceSymlinks, false).toBool());
+	addDockWidget(Qt::LeftDockWidgetArea, _workspace);
+	_workspace->hide();
+	connect(_workspace, &QDockWidget::visibilityChanged, this, [this](bool shown) {
+		if (shown)
+			loadWorkspaceState();
+	});
+	auto *toggle = onCommand(IDM_VIEW_FILEBROWSER, [this](bool checked) {
+		if (checked)
+			_workspace->focusTree();
+		else
+			_workspace->hide();
+	});
+	toggle->setCheckable(true);
+	connect(_workspace->toggleViewAction(), &QAction::toggled, toggle, &QAction::setChecked);
+	auto *focus = new QAction(NppUiLanguage::dialog("ShortcutMapper/MainCommandNames", IDM_VIEW_SWITCHTO_FILEBROWSER), this);
+	focus->setData(IDM_VIEW_SWITCHTO_FILEBROWSER);
+	addAction(focus);
+	connect(focus, &QAction::triggered, _workspace, &WorkspacePanel::focusTree);
+	onCommand(IDM_FILE_OPENFOLDERASWORKSPACE, [this] {
+		loadWorkspaceState();
+		_workspace->chooseRoot();
+	});
+	onCommand(IDM_FILE_CONTAININGFOLDERASWORKSPACE, [this] {
+		const auto *page = currentDocument();
+		if (!page || page->doc->source != Source::File || !QFileInfo(page->doc->path).isFile())
+			return;
+		const QString path = page->doc->path;
+		openWorkspace({QFileInfo(path).absolutePath()}, false);
+		_workspace->tree()->selectPath(path);
+	});
+}
+
+void PreviewWindow::openWorkspace(const QStringList &directories, bool replace)
+{
+	if (replace)
+	{
+		_workspaceLoaded = true;
+		_workspace->tree()->clearRoots();
+	}
+	else
+		loadWorkspaceState();
+	_workspace->focusTree();
+	for (const auto &directory : directories)
+	{
+		const QFileInfo folder(directory);
+		if (folder.isDir())
+			_workspace->addRoot(folder.absoluteFilePath());
+	}
+}
+
+void PreviewWindow::loadWorkspaceState()
+{
+	if (std::exchange(_workspaceLoaded, true))
+		return;
+	QXmlStreamReader xml(_preferences.value(workspaceState).toByteArray());
+	if (xml.readNextStartElement() && xml.qualifiedName() == QLatin1String("FileBrowser"))
+	{
+		const auto browser = NppSession::readBrowser(xml);
+		if (!xml.hasError())
+			_workspace->tree()->restore(browser);
+	}
+}
+
+void PreviewWindow::saveDockLayout()
+{
+	_preferences.setValue(dockLayout, saveState());
+	if (_workspaceLoaded)
+	{
+		QByteArray data;
+		QXmlStreamWriter xml(&data);
+		NppSession::writeBrowser(xml, _workspace->tree()->state());
+		if (!xml.hasError())
+			_preferences.setValue(workspaceState, data);
+	}
+}
+
 void PreviewWindow::showWithDockLayout(bool noSession)
 {
 	const auto state = _preferences.value(dockLayout).toByteArray();
@@ -3154,6 +3377,8 @@ void PreviewWindow::showWithDockLayout(bool noSession)
 				_documentList->hide();
 			if (!_preferences.value(keepClipboardHistory, false).toBool())
 				_clipboardHistory->hide();
+			if (!_preferences.value(keepFolderWorkspace, false).toBool())
+				_workspace->hide();
 		}
 	}
 	show();
@@ -3686,6 +3911,8 @@ PreviewWindow::PreviewWindow(Load load, Restore restore, Save save, Search searc
 	for (auto *view : _views)
 		connect(new TabContext(*view, _menus), &QMenu::aboutToShow, this, &PreviewWindow::refreshDiskActions);
 	addDocumentListPanel();
+	addWorkspacePanel();
+	setAcceptDrops(true);
 	_recentFiles = new RecentFiles(_menus, _preferences, [this](const QStringList &paths) { openPaths(paths); });
 	addLanguageActions();
 	_navigation = new NppNavigation(this, _menus, [this] { return currentDocument(); });
@@ -3772,7 +3999,7 @@ extern "C" int open_window(int argc, char **argv, Load load, Restore restore, Sa
 	app.setWindowIcon(QIcon(":/app/npp.ico"));
 	PreviewWindow window(load, restore, save, search, matches, stats, sort, monitorLoader);
 	QStringList paths;
-	bool parseOptions = true, demo = false, noSession = false, openSession = false, monitor = false;
+	bool parseOptions = true, demo = false, noSession = false, openSession = false, monitor = false, foldersAsWorkspace = false;
 	for (const auto &arg : app.arguments().mid(1))
 	{
 		if (parseOptions && arg == "--")
@@ -3783,6 +4010,8 @@ extern "C" int open_window(int argc, char **argv, Load load, Restore restore, Sa
 			noSession = true;
 		else if (parseOptions && arg == "-openSession")
 			openSession = true;
+		else if (parseOptions && arg == "-openFoldersAsWorkspace")
+			foldersAsWorkspace = true;
 		else if (parseOptions && arg == "-monitor")
 			monitor = true;
 		else
@@ -3790,7 +4019,9 @@ extern "C" int open_window(int argc, char **argv, Load load, Restore restore, Sa
 	}
 	if (!window.startSession(noSession || demo, demo, monitor))
 		return 1;
-	if (openSession)
+	if (foldersAsWorkspace)
+		window.openWorkspace(paths, true);
+	else if (openSession)
 	{
 		for (const auto &path : paths)
 			window.loadSessionFile(path);

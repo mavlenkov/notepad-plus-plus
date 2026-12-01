@@ -71,6 +71,8 @@ mkdir -p -- "$work/tmp"
         "$repo/PowerEditor/src/ScintillaComponent/FindReplaceDlg_rc.h" -nt "$bridge" || "$preview/search-messages.h" -nt "$bridge" || "$preview/document-tabs.h" -nt "$bridge" || "$preview/find-dialog.h" -nt "$bridge" || "$preview/find-history.h" -nt "$bridge" ||
         "$preview/editor-splitter.h" -nt "$bridge" || "$preview/tab-preferences.h" -nt "$bridge" || "$preview/tab-colours.h" -nt "$bridge" || "$work/tab-colours.inc" -nt "$bridge" ||
         "$preview/document-list.h" -nt "$bridge" || "$preview/clipboard-history.h" -nt "$bridge" ||
+        "$preview/workspace-panel.h" -nt "$bridge" || "$preview/workspace-tree.h" -nt "$bridge" ||
+        "$repo/PowerEditor/src/WinControls/FileBrowser/fileBrowser_rc.h" -nt "$bridge" ||
         "$preview/windows-dialog.h" -nt "$bridge" || "$preview/window-order.h" -nt "$bridge" ||
         "$preview/file-status.h" -nt "$bridge" || "$preview/file-status-preferences.h" -nt "$bridge" || "$preview/new-document-preferences.h" -nt "$bridge" ||
         "$preview/absent-files.h" -nt "$bridge" || "$preview/file-rename.h" -nt "$bridge" || "$preview/desktop-folders.h" -nt "$bridge" ||

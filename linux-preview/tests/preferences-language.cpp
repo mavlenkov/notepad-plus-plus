@@ -219,10 +219,11 @@ void verify(QDialog &dialog)
 		{"Tabbar", {6125, 6108, 6126, 6109, 6110, 6112, 6115, 6135, 6111}},
 		{"Scintillas2", {6521, 6522, 6523}},
 		{"NewDoc", {6419, 6401, 6402, 6403, 6404, 6405, 6406, 6407, 6420, 6408, 6409, 6410, 6411, 6432, 6433}},
+		{"DefaultDir", {6431}},
 		{"Highlighting", {6351, 6352, 6353}},
 		{"Backup", {6817, 6309, 6818, 6819, 6821, 6822, 6825}},
-		{"MultiInstance", {6181, 6182, 6183, 6184}},
-		{"MISC", {6312, 6313, 6325, 6361}},
+		{"MultiInstance", {6181, 6182, 6183, 6184, 6186}},
+		{"MISC", {6312, 6313, 6325, 6361, 6366}},
 	};
 	auto *list = dialog.findChild<QListWidget *>();
 	auto *stack = dialog.findChild<QStackedWidget *>();

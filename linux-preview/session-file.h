@@ -180,25 +180,6 @@ inline void writeFile(QXmlStreamWriter &xml, const File &file)
 	xml.writeEndElement();
 }
 
-namespace Detail
-{
-inline void readView(QXmlStreamReader &xml, View &view)
-{
-	view.activeIndex = std::max(0, smallInteger(xml.attributes().value("activeIndex").toString()));
-	while (xml.readNextStartElement())
-	{
-		if (xml.qualifiedName() != QLatin1String("File"))
-			xml.skipCurrentElement();
-		else
-		{
-			File file;
-			if (!readFile(xml, file))
-				return;
-			view.files.append(std::move(file));
-		}
-	}
-}
-
 inline FileBrowser readBrowser(QXmlStreamReader &xml)
 {
 	FileBrowser browser;
@@ -222,6 +203,43 @@ inline FileBrowser readBrowser(QXmlStreamReader &xml)
 		browser.roots.append(std::move(folder));
 	}
 	return browser;
+}
+
+inline void writeBrowser(QXmlStreamWriter &xml, const FileBrowser &browser)
+{
+	xml.writeStartElement("FileBrowser");
+	xml.writeAttribute("latestSelectedItem", browser.selected);
+	for (const auto &folder : browser.roots)
+	{
+		xml.writeStartElement("root");
+		xml.writeAttribute("foldername", folder.name);
+		for (const auto &path : folder.expanded)
+		{
+			xml.writeEmptyElement("expanded");
+			xml.writeAttribute("path", path);
+		}
+		xml.writeEndElement();
+	}
+	xml.writeEndElement();
+}
+
+namespace Detail
+{
+inline void readView(QXmlStreamReader &xml, View &view)
+{
+	view.activeIndex = std::max(0, smallInteger(xml.attributes().value("activeIndex").toString()));
+	while (xml.readNextStartElement())
+	{
+		if (xml.qualifiedName() != QLatin1String("File"))
+			xml.skipCurrentElement();
+		else
+		{
+			File file;
+			if (!readFile(xml, file))
+				return;
+			view.files.append(std::move(file));
+		}
+	}
 }
 
 inline void readSession(QXmlStreamReader &xml, Document &session)
@@ -307,23 +325,8 @@ inline QString write(const QString &sessionPath, const Document &session)
 	};
 	writeView(QStringLiteral("mainView"), session.mainView);
 	writeView(QStringLiteral("subView"), session.subView);
-	if (const auto &browser = session.fileBrowser)
-	{
-		xml.writeStartElement("FileBrowser");
-		xml.writeAttribute("latestSelectedItem", browser->selected);
-		for (const auto &folder : browser->roots)
-		{
-			xml.writeStartElement("root");
-			xml.writeAttribute("foldername", folder.name);
-			for (const auto &path : folder.expanded)
-			{
-				xml.writeEmptyElement("expanded");
-				xml.writeAttribute("path", path);
-			}
-			xml.writeEndElement();
-		}
-		xml.writeEndElement();
-	}
+	if (session.fileBrowser)
+		writeBrowser(xml, *session.fileBrowser);
 	xml.writeEndDocument();
 	if (xml.hasError())
 		return NppSession::diagnostic("session.xml-write");

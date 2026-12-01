@@ -3,10 +3,13 @@
 #include "../session-file.h"
 #include <QAction>
 #include <QApplication>
+#include <QCheckBox>
+#include <QDockWidget>
 #include <QFileDialog>
 #include <QMainWindow>
 #include <QTabWidget>
 #include <QTimer>
+#include <QTreeWidget>
 #include <cassert>
 #include <cstdio>
 
@@ -33,10 +36,21 @@ void verify()
 			}
 		assert(false && "missing command");
 	};
-	auto choose = [](const QString &name) {
-		QTimer::singleShot(0, [name] {
+	auto choose = [](const QString &name, bool include = false) {
+		QTimer::singleShot(0, [name, include] {
 			auto *dialog = qobject_cast<QFileDialog *>(QApplication::activeModalWidget());
 			assert(dialog);
+			if (dialog->acceptMode() == QFileDialog::AcceptSave)
+			{
+				auto *check = dialog->findChild<QCheckBox *>("sessionIncludeWorkspace");
+				auto *panel = dialog->parentWidget()->findChild<QDockWidget *>("folderWorkspace");
+				assert(panel && check && check->isEnabled() == !panel->isHidden() && !check->isChecked());
+				if (include)
+				{
+					assert(check->isEnabled());
+					check->click();
+				}
+			}
 			dialog->selectFile(QFileInfo(name).absoluteFilePath());
 			QMetaObject::invokeMethod(dialog, "accept", Qt::DirectConnection);
 		});
@@ -121,6 +135,32 @@ void verify()
 	assert(NppSession::read("только вторая сохранена.xml", saved).isEmpty() && saved.activeView == 1);
 	assert(saved.mainView.files.isEmpty() && saved.subView.files.size() == 2 && saved.subView.activeIndex == 1);
 	std::puts("PASS two-view and sub-only manual sessions, cloned edits and undo, repeated import, positions, colour and active tabs");
+	assert(!saved.fileBrowser);
+	assert(QDir().mkpath("группа/дерево/lib") && QDir().mkpath("группа/пустая"));
+	assert(QFile::copy("unicode.txt", "группа/дерево/lib/модуль.txt"));
+	NppSession::Document workspaceOnly;
+	workspaceOnly.fileBrowser = NppSession::FileBrowser{"дерево/lib/модуль.txt", {{"дерево", {"дерево", "дерево/lib"}}, {"пустая", {}}}};
+	assert(NppSession::write("группа/переносимая.xml", workspaceOnly).isEmpty());
+	choose("группа/переносимая.xml");
+	command(IDM_FILE_LOADSESSION);
+	auto *panel = window->findChild<QDockWidget *>("folderWorkspace");
+	auto *tree = panel->findChild<QTreeWidget *>("workspaceTree");
+	assert(panel->isVisible() && tree->topLevelItemCount() == 2 && tree->currentItem()->text(0) == "модуль.txt");
+	assert(other->count() == 2 && window->windowFilePath().endsWith("/unicode.txt"));
+	choose("с деревом.xml", true);
+	command(IDM_FILE_SAVESESSION);
+	assert(NppSession::read("с деревом.xml", saved).isEmpty() && saved.fileBrowser);
+	const auto &browser = *saved.fileBrowser;
+	const auto root = QFileInfo("группа/дерево").absoluteFilePath();
+	assert(browser.roots.size() == 2 && browser.roots[0].name == root && browser.roots[1].name == QFileInfo("группа/пустая").absoluteFilePath());
+	assert(browser.roots[0].expanded == QStringList({root, root + "/lib"}) && browser.selected == root + "/lib/модуль.txt");
+	choose("без дерева.xml");
+	command(IDM_FILE_SAVESESSION);
+	assert(NppSession::read("без дерева.xml", saved).isEmpty() && !saved.fileBrowser);
+	choose("без дерева.xml");
+	command(IDM_FILE_LOADSESSION);
+	assert(tree->topLevelItemCount() == 2 && tree->currentItem()->text(0) == "модуль.txt");
+	std::puts("PASS optional workspace session export, portable relative roots, expansion and selection, and import without workspace");
 	qApp->quit();
 }
 void schedule()

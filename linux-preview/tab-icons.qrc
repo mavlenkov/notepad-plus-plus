@@ -2,6 +2,28 @@
     <qresource prefix="/app">
         <file alias="npp.ico">../PowerEditor/src/icons/npp.ico</file>
     </qresource>
+    <qresource prefix="/workspace/light">
+        <file alias="panel.ico">../PowerEditor/src/icons/light/panels/tabbar/fileBrowser.ico</file>
+        <file alias="locate.ico">../PowerEditor/src/icons/standard/panels/toolbar/fb_select_current_file.ico</file>
+        <file alias="collapse.ico">../PowerEditor/src/icons/standard/panels/toolbar/fb_fold_all.ico</file>
+        <file alias="expand.ico">../PowerEditor/src/icons/standard/panels/toolbar/fb_expand_all.ico</file>
+        <file alias="root-open.ico">../PowerEditor/src/icons/light/panels/treeview/fb_root_open.ico</file>
+        <file alias="root-closed.ico">../PowerEditor/src/icons/light/panels/treeview/fb_root_close.ico</file>
+        <file alias="folder-open.ico">../PowerEditor/src/icons/light/panels/treeview/project_folder_open.ico</file>
+        <file alias="folder-closed.ico">../PowerEditor/src/icons/light/panels/treeview/project_folder_close.ico</file>
+        <file alias="file.ico">../PowerEditor/src/icons/light/panels/treeview/project_file.ico</file>
+    </qresource>
+    <qresource prefix="/workspace/dark">
+        <file alias="panel.ico">../PowerEditor/src/icons/dark/panels/tabbar/fileBrowser.ico</file>
+        <file alias="locate.ico">../PowerEditor/src/icons/dark/panels/toolbar/fb_select_current_file.ico</file>
+        <file alias="collapse.ico">../PowerEditor/src/icons/dark/panels/toolbar/fb_fold_all.ico</file>
+        <file alias="expand.ico">../PowerEditor/src/icons/dark/panels/toolbar/fb_expand_all.ico</file>
+        <file alias="root-open.ico">../PowerEditor/src/icons/dark/panels/treeview/fb_root_open.ico</file>
+        <file alias="root-closed.ico">../PowerEditor/src/icons/dark/panels/treeview/fb_root_close.ico</file>
+        <file alias="folder-open.ico">../PowerEditor/src/icons/dark/panels/treeview/project_folder_open.ico</file>
+        <file alias="folder-closed.ico">../PowerEditor/src/icons/dark/panels/treeview/project_folder_close.ico</file>
+        <file alias="file.ico">../PowerEditor/src/icons/dark/panels/treeview/project_file.ico</file>
+    </qresource>
     <qresource prefix="/tabs">
         <file alias="saved.ico">../PowerEditor/src/icons/standard/tabbar/saved.ico</file>
         <file alias="unsaved.ico">../PowerEditor/src/icons/standard/tabbar/unsaved.ico</file>
