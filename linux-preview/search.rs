@@ -81,6 +81,7 @@ struct Query<'a> {
     options: u32,
 }
 
+// The Qt caller resolves these message IDs using the active interface language.
 type SearchResult<T> = Result<T, &'static CStr>;
 
 impl Query<'_> {
@@ -127,8 +128,8 @@ impl Query<'_> {
         );
         match position {
             -1 => Ok(None),
-            -2 => Err(c"Поиск: Недопустимое регулярное выражение"),
-            ..0 => Err(c"Поиск: Ошибка поиска"),
+            -2 => Err(c"find-status-invalid-re"),
+            ..0 => Err(c"find-status-search-failed"),
             _ => Ok(Some(position..self.send(SCI_GETTARGETEND, 0, 0))),
         }
     }
@@ -168,7 +169,7 @@ impl Query<'_> {
             self.replacement.as_ptr() as isize,
         );
         if bytes < 0 {
-            Err(c"Не удалось выполнить замену.")
+            Err(c"search.replace-failed")
         } else {
             Ok(bytes)
         }
@@ -179,7 +180,7 @@ impl Query<'_> {
         let replacing = action == REPLACE;
         let backwards = action == PREVIOUS || (replacing && self.options & BACKWARDS != 0);
         if backwards && self.mode == REGEX {
-            return Err(c"Обратный поиск регулярных выражений отключен");
+            return Err(c"FindRegexBackwardDisabled");
         }
         let (start, flags) = if replacing {
             let start = if backwards {
@@ -202,9 +203,9 @@ impl Query<'_> {
         };
         let Some((found, wrapped)) = self.find_and_select(start, backwards, flags)? else {
             return Ok(if replacing {
-                c"Замена: совпадений не найдено"
+                c"find-status-replace-not-found"
             } else {
-                c"Поиск: Не удается найти текст \"$STR_REPLACE$\""
+                c"find-status-cannot-find"
             });
         };
         if replacing && found == selection {
@@ -217,19 +218,15 @@ impl Query<'_> {
                 SCFIND_REGEXP_EMPTYMATCH_NOTAFTERMATCH,
             )?;
             return Ok(match next {
-                Some((_, true)) if backwards => {
-                    c"Замена: Достигнуто начало. Заменено последнее верхнее совпадение."
-                }
-                Some((_, true)) => {
-                    c"Замена: Достигнут конец. Заменено последнее нижнее совпадение."
-                }
-                Some(_) => c"Замена: заменено 1 совпадение. Найдено следующее совпадение.",
-                None => c"Замена: заменено 1 совпадение. Совпадений больше нет.",
+                Some((_, true)) if backwards => c"find-status-replace-top-reached",
+                Some((_, true)) => c"find-status-replace-end-reached",
+                Some(_) => c"find-status-replaced-next-found",
+                None => c"find-status-replaced-next-not-found",
             });
         }
         Ok(match (wrapped, backwards) {
-            (true, true) => c"Поиск: Достигнуто начало. Найдено первое совпадение снизу.",
-            (true, false) => c"Поиск: Достигнут конец. Найдено первое совпадение сверху.",
+            (true, true) => c"find-status-top-reached",
+            (true, false) => c"find-status-end-reached",
             _ => c"",
         })
     }
@@ -348,18 +345,16 @@ pub(super) extern "C" fn execute(
         replacement: input(mode, replacement),
     };
     let result = match action {
-        REPLACE_ALL if query.send(SCI_GETREADONLY, 0, 0) != 0 => Err(
-            c"Замена всех: Невозможно заменить текст. Текущий документ доступен только для чтения.",
-        ),
-        REPLACE if query.send(SCI_GETREADONLY, 0, 0) != 0 => {
-            Err(c"Замена: Невозможно заменить текст. Текущий документ доступен только для чтения.")
+        REPLACE_ALL if query.send(SCI_GETREADONLY, 0, 0) != 0 => {
+            Err(c"find-status-replaceall-readonly")
         }
+        REPLACE if query.send(SCI_GETREADONLY, 0, 0) != 0 => Err(c"find-status-replace-readonly"),
         NEXT | PREVIOUS | REPLACE => query.single(action),
         COUNT => query.all(false, count, |_| Ok(())).map(|()| {
             if *count == 1 {
-                c"Подсчёт: 1 совпадение"
+                c"find-status-count-1-match"
             } else {
-                c"Подсчёт: $INT_REPLACE$ совпадений"
+                c"find-status-count-nb-matches"
             }
         }),
         REPLACE_ALL => {
@@ -368,13 +363,13 @@ pub(super) extern "C" fn execute(
             query.send(SCI_ENDUNDOACTION, 0, 0);
             result.map(|()| {
                 if *count == 1 {
-                    c"Замена всех: заменено 1 совпадение"
+                    c"find-status-replaceall-1-replaced"
                 } else {
-                    c"Замена всех: заменено $INT_REPLACE$ совпадений"
+                    c"find-status-replaceall-nb-replaced"
                 }
             })
         }
-        _ => Err(c"Поиск: Ошибка поиска"),
+        _ => Err(c"find-status-search-failed"),
     };
     match result {
         Ok(message) => message.as_ptr(),

@@ -14,7 +14,7 @@ work = preview / "work"
 subprocess.run([preview / "run.sh", "--build-only"], check=True)
 with tempfile.TemporaryDirectory(dir=work) as directory:
     root = Path(directory)
-    env = dict(os.environ, QT_QPA_PLATFORM="xcb", QT_QPA_PLATFORMTHEME="generic",
+    env = dict(os.environ, NPP_UI_LANGUAGE="russian", QT_QPA_PLATFORM="xcb", QT_QPA_PLATFORMTHEME="generic",
                XDG_CONFIG_HOME=directory, XDG_RUNTIME_DIR=directory, TMPDIR=directory,
                DBUS_SESSION_BUS_ADDRESS="unix:path=" + directory + "/unused")
     env.pop("WAYLAND_DISPLAY", None)

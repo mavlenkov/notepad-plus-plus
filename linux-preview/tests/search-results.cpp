@@ -95,10 +95,10 @@ void testEngine()
 	Matches none;
 	check(test_enumerator()(&editor, 2, 4, "([", MatchDetails::LineExcerpt, &none, collect) != nullptr && none.empty(), "invalid regex did not fail atomically");
 	intptr_t count = 7;
-	check(QString::fromUtf8(test_action(&editor, 3, 2, "([", &count)).contains("Недопустимое") && count == -1, "invalid regex error contract");
+	check(QByteArrayView(test_action(&editor, 3, 2, "([", &count)) == "find-status-invalid-re" && count == -1, "invalid regex error contract");
 	editor.send(SCI_SETREADONLY, 1);
-	for (unsigned action : {2u, 3u})
-		check(QString::fromUtf8(test_action(&editor, action, 0, "界", &count)).contains("только для чтения") && count == -1, "read-only replace reported success");
+	check(QByteArrayView(test_action(&editor, 2, 0, "界", &count)) == "find-status-replace-readonly" && count == -1, "read-only replace error");
+	check(QByteArrayView(test_action(&editor, 3, 0, "界", &count)) == "find-status-replaceall-readonly" && count == -1, "read-only replace-all error");
 	check(!editor.send(SCI_GETMODIFY), "failed operation modified document");
 	std::puts("PASS literal, regex, extended NUL, CRLF, UTF-8, repeated zero-width matches, 3.5 MB line, selection, state and errors");
 }
@@ -135,7 +135,8 @@ void testDock()
 	auto group = model->index(0, 0);
 	auto file = model->index(0, 0, group);
 	auto row = model->index(1, 0, file);
-	check(model->rowCount(group) == 2 && model->rowCount(file) == 2 && row.data().toString() == "Строка 1: кот кот", "incorrect displayed hierarchy");
+	check(model->rowCount(group) == 2 && model->rowCount(file) == 2 &&
+		row.data().toString() == NppUiLanguage::misc("find-result-line-prefix") + " 1: кот кот", "incorrect displayed hierarchy");
 	check(dock.nextHit(false) && activated == &first && start == 0 && end == 6, "F4 first");
 	check(dock.nextHit(false) && activated == &first && start == 7 && end == 13, "F4 over second hit on same row");
 	second.reset();

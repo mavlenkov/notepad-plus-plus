@@ -20,6 +20,8 @@
 #include <QTextLayout>
 #include <QTreeView>
 
+#include "ui-language.h"
+
 // Shared with search_results.rs. All source positions are UTF-8 byte offsets.
 struct SearchHit
 {
@@ -115,7 +117,7 @@ public:
 		return createIndex(file->row, 0, file->group);
 	}
 
-	static QString prefix(const Hit &hit) { return tr("Строка %1: ").arg(hit.line); }
+	static QString prefix(const Hit &hit) { return NppUiLanguage::misc("find-result-line-prefix") + u' ' + QString::number(hit.line) + ": "; }
 
 	const File *fileForHit(const QModelIndex &index) const
 	{
@@ -139,14 +141,18 @@ public:
 		if (!owner)
 		{
 			const auto &group = *_groups[index.row()];
-			return tr("Поиск «%1» (найдено %2 совпадений в %3 файлах из %4)")
-				.arg(group.pattern).arg(group.matches).arg(group.files.size()).arg(group.scanned);
+			auto info = NppUiLanguage::misc("find-result-title-info");
+			info.replace("$INT_REPLACE1$", QString::number(group.matches))
+				.replace("$INT_REPLACE2$", QString::number(group.files.size()))
+				.replace("$INT_REPLACE3$", QString::number(group.scanned));
+			return NppUiLanguage::misc("find-result-title") + " \"" + group.pattern + "\" " + info;
 		}
 		if (owner->kind == Node::Kind::Group)
 		{
 			const auto &file = *static_cast<const Group *>(owner)->files[index.row()];
-			return role == Qt::ToolTipRole && !file.path.isEmpty() ? file.path :
-				tr("%1 (совпадений: %2)").arg(file.name).arg(file.hits.size());
+			if (role == Qt::ToolTipRole && !file.path.isEmpty())
+				return file.path;
+			return file.name + u' ' + NppUiLanguage::misc("find-result-hits").replace("$INT_REPLACE$", QString::number(file.hits.size()));
 		}
 		const auto &hit = static_cast<const File *>(owner)->hits[index.row()];
 		return prefix(hit) + hit.snippet;
@@ -274,7 +280,7 @@ public:
 	using Navigate = std::function<void(QWidget *, const QString &, qintptr, qintptr)>;
 
 	SearchResults(QWidget *parent, Navigate navigate) :
-		QDockWidget(tr("Результаты поиска"), parent), _navigate(std::move(navigate))
+		QDockWidget(NppUiLanguage::misc("find-result-caption"), parent), _navigate(std::move(navigate))
 	{
 		setObjectName("searchResults");
 		_tree = new QTreeView(this);
@@ -294,7 +300,7 @@ public:
 			connect(open, &QShortcut::activated, this, [this] { visit(_tree->currentIndex()); });
 		}
 		_tree->setContextMenuPolicy(Qt::ActionsContextMenu);
-		auto *copy = _tree->addAction(tr("Копировать"));
+		auto *copy = _tree->addAction(NppUiLanguage::misc("finder-copy"));
 		copy->setShortcut(QKeySequence::Copy);
 		copy->setShortcutContext(Qt::WidgetShortcut);
 		connect(copy, &QAction::triggered, this, [this] {
@@ -302,7 +308,7 @@ public:
 			if (row.isValid())
 				QApplication::clipboard()->setText(row.data().toString());
 		});
-		auto *clear = _tree->addAction(tr("Очистить все результаты"));
+		auto *clear = _tree->addAction(NppUiLanguage::misc("finder-clear-all"));
 		connect(clear, &QAction::triggered, this, [this] { _model.clear(); });
 	}
 

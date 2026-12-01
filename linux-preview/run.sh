@@ -19,6 +19,7 @@ mkdir -p -- "$work/tmp"
     started="$work/tmp/compile-started"
     tab_icons="$work/tab-icons.cpp"
     qt_libexec=$(pkg-config --variable=libexecdir Qt6Core)
+    python3 "$preview/ui-language-data.py"
     python3 "$preview/toolbar-data.py" "$work/toolbar-data.inc" "$work/toolbar-icons.qrc"
     "$qt_libexec/rcc" --name preview_tabs "$preview/tab-icons.qrc" "$work/toolbar-icons.qrc" -o "$tab_icons.new"
     if cmp -s -- "$tab_icons.new" "$tab_icons"; then
@@ -46,7 +47,8 @@ mkdir -p -- "$work/tmp"
     scih="$repo/scintilla/include/Scintilla.h"
     boosth="$repo/scintilla/include/BoostRegexSearch.h"
     lexh="$repo/lexilla/include/SciLexer.h"
-    if [[ ! -s "$bridge" || "$preview/window.cpp" -nt "$bridge" || "$preview/document-tabs.h" -nt "$bridge" || "$preview/find-dialog.h" -nt "$bridge" || "$preview/find-history.h" -nt "$bridge" ||
+    if [[ ! -s "$bridge" || "$preview/window.cpp" -nt "$bridge" || "$preview/ui-language.h" -nt "$bridge" ||
+        "$repo/PowerEditor/src/ScintillaComponent/FindReplaceDlg_rc.h" -nt "$bridge" || "$preview/search-messages.h" -nt "$bridge" || "$preview/document-tabs.h" -nt "$bridge" || "$preview/find-dialog.h" -nt "$bridge" || "$preview/find-history.h" -nt "$bridge" ||
         "$preview/editor-splitter.h" -nt "$bridge" || "$preview/tab-preferences.h" -nt "$bridge" || "$preview/tab-colours.h" -nt "$bridge" || "$work/tab-colours.inc" -nt "$bridge" ||
         "$preview/session-store.h" -nt "$bridge" || "$preview/session-file.h" -nt "$bridge" || "$preview/session-view.h" -nt "$bridge" ||
         "$preview/search-results.h" -nt "$bridge" || "$preview/view-options.h" -nt "$bridge" || "$work/view-data.inc" -nt "$bridge" ||

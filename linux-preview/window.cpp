@@ -11,6 +11,11 @@
 #include <QCheckBox>
 #include <QClipboard>
 #include <QCloseEvent>
+#include <QComboBox>
+#include <QLibraryInfo>
+#include <QTranslator>
+
+#include "ui-language.h"
 #include <QDateTime>
 #include <QDialog>
 #include <QDir>
@@ -59,6 +64,7 @@
 #include "mark-styles.h"
 #include "navigation.h"
 #include "recent-files.h"
+#include "search-messages.h"
 #include "search-results.h"
 #include "session-store.h"
 #include "session-view.h"
@@ -211,7 +217,7 @@ public:
 			case Source::Example:
 				return tr("пример.rs");
 			case Source::Untitled:
-				return tr("новый %1").arg(doc->number);
+				return NppUiLanguage::port("document.untitled").arg(doc->number);
 		}
 		return {};
 	}
@@ -414,7 +420,7 @@ private:
 	void addEditMenu();
 	void addSearchMenu();
 	QString findAll(const QByteArray &needle, unsigned mode, unsigned flags, bool allDocuments);
-	QString markAll(const QByteArray &needle, unsigned mode, unsigned flags, QString &hint);
+	QString markAll(const QByteArray &needle, unsigned mode, unsigned flags, QString &hint, bool &succeeded);
 	void addTabMenu();
 	void setTabColour(DocumentPage *page, int colour);
 	void addDocumentList(QMenu *menu, bool numbered);
@@ -645,7 +651,7 @@ void PreviewWindow::updateActiveInfo(DocumentPage *page)
 	setWindowFilePath(page->doc->path);
 	auto title = page->doc->source == Source::File ? QDir::toNativeSeparators(page->doc->path) : page->name();
 	title.replace("[*]", "[*][*]"); // Escape literal Qt modification markers in file names.
-	setWindowTitle("[*]" + title + " — Notepad++ для Linux");
+	setWindowTitle("[*]" + title + " — " + NppUiLanguage::port("app.title"));
 	setWindowModified(page->isDirty());
 	for (int id : Languages::commands())
 		_menus.command(id)->setChecked(id == page->doc->language);
@@ -1250,14 +1256,38 @@ void PreviewWindow::addPreferencesMenu()
 {
 	onCommand(IDM_SETTING_PREFERENCE, [this] {
 		QDialog dialog(this);
-		dialog.setWindowTitle(tr("Настройки"));
+		dialog.setWindowTitle(NppUiLanguage::attribute("Preference", "title", "Preferences"));
 		auto *layout = new QGridLayout(&dialog);
 		auto *categories = new QListWidget(&dialog);
-		categories->addItems({tr("Панель Вкладок"), tr("Правка 2"), tr("Подсветка"), tr("Резервное Копирование"), tr("Разное")});
+		for (const char *section : {"Preference/Global", "Preference/Tabbar", "Preference/Scintillas2", "Preference/Highlighting", "Preference/Backup", "Preference/MISC"})
+			categories->addItem(NppUiLanguage::attribute(section, "title"));
 		categories->setMaximumWidth(190);
 		layout->addWidget(categories, 0, 0);
 		auto *pages = new QStackedWidget(&dialog);
 		layout->addWidget(pages, 0, 1);
+		auto *general = new QWidget(pages);
+		auto *generalLayout = new QVBoxLayout(general);
+		auto *languageLabel = new QLabel(NppUiLanguage::dialog("Preference/Global", 6123, "&Localization"), general);
+		auto *languages = new QComboBox(general);
+		languages->setObjectName("uiLanguage");
+		languages->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+		languages->setMinimumContentsLength(24);
+		languageLabel->setBuddy(languages);
+		languages->addItem(NppUiLanguage::port("preferences.system-language"), QString());
+		const auto &catalog = NppUiLanguage::catalog();
+		for (auto it = catalog.languages.begin(); it != catalog.languages.end(); ++it)
+			languages->addItem(it.value().toObject().value("name").toString(), it.key());
+		languages->setCurrentIndex(qMax(0, languages->findData(_preferences.value(NppUiLanguage::setting, QString()))));
+		generalLayout->addWidget(languageLabel);
+		generalLayout->addWidget(languages);
+		auto *restart = new QLabel(NppUiLanguage::port("preferences.language-restart"), general);
+		restart->setWordWrap(true);
+		generalLayout->addWidget(restart);
+		generalLayout->addStretch();
+		connect(languages, &QComboBox::currentIndexChanged, general, [this, languages] {
+			_preferences.setValue(NppUiLanguage::setting, languages->currentData().toString());
+		});
+		pages->addWidget(general);
 		pages->addWidget(_tabPreferences->page(pages));
 		pages->addWidget(multiEditingPage(pages));
 		pages->addWidget(NppMarkStyles::preferencesPage(pages, _preferences));
@@ -1320,7 +1350,7 @@ void PreviewWindow::addPreferencesMenu()
 		pages->addWidget(misc);
 		connect(categories, &QListWidget::currentRowChanged, pages, &QStackedWidget::setCurrentIndex);
 		categories->setCurrentRow(_preferencePage < 0 ? pages->indexOf(misc) : _preferencePage);
-		auto *close = new QPushButton(tr("За&крыть"), &dialog);
+		auto *close = new QPushButton(NppUiLanguage::dialog("Preference", 6001, "Close"), &dialog);
 		connect(close, &QPushButton::clicked, &dialog, &QDialog::accept);
 		layout->addWidget(close, 1, 1, Qt::AlignRight);
 		dialog.exec();
@@ -1847,16 +1877,16 @@ QString PreviewWindow::findAll(const QByteArray &needle, unsigned mode, unsigned
 		if (auto *error = _matches(page, mode, flags, needle.constData(), MatchDetails::LineExcerpt, _results, &SearchResults::receive))
 		{
 			_results->discardSearch();
-			return QString::fromUtf8(error);
+			return NppSearchMessages::text(error);
 		}
 	}
 	const auto count = _results->finishSearch(files.size());
 	for (int id : {IDM_FOCUS_ON_FOUND_RESULTS, IDM_SEARCH_GOTONEXTFOUND, IDM_SEARCH_GOTOPREVFOUND})
 		_menus.command(id)->setEnabled(true);
-	return tr("Найдено совпадений: %1").arg(count);
+	return NppUiLanguage::port("search.results-count").arg(count);
 }
 
-QString PreviewWindow::markAll(const QByteArray &needle, unsigned mode, unsigned flags, QString &hint)
+QString PreviewWindow::markAll(const QByteArray &needle, unsigned mode, unsigned flags, QString &hint, bool &succeeded)
 {
 	auto &editor = *currentDocument();
 	const bool selected = flags & FindDialog::InSelection;
@@ -1880,19 +1910,20 @@ QString PreviewWindow::markAll(const QByteArray &needle, unsigned mode, unsigned
 	};
 	if (const auto *error = _matches(&editor, mode, flags, needle.constData(), MatchDetails::Offsets, &matches, receive))
 	{
+		succeeded = false;
 		if (mode == static_cast<unsigned>(FindDialog::Mode::Regex))
 			hint = QString::fromStdString(g_exceptionMessage);
-		return QString::fromUtf8(error);
+		return NppSearchMessages::text(error);
 	}
+	succeeded = true;
 	if (!matches.count && (!wrap || (flags & (FindDialog::MatchCase | FindDialog::WholeWord))))
-		hint = tr("Данное совпадение не может быть найдено. Возможно, вы забыли установить флажок "
-			"\"Зациклить поиск\" (на ВКЛ), \"Учитывать регистр\" (на ВЫКЛ), или \"Только целые слова\" (на ВЫКЛ).");
+		hint = NppUiLanguage::misc("find-status-cannot-find-pebkac-maybe");
 	else if (matches.emptyMatch)
-		hint = tr("Данное регулярное выражение соответствует пустым строкам.");
-	const QString scope = selected ? tr("в выделенном тексте") : wrap ? tr("во всем файле") :
-		backwards ? tr("от начала файла до знак вставки") : tr("от знак вставки до конца файла");
-	const QString result = matches.count == 1 ? tr("Пометки: 1 совпадение") : tr("Пометки: %1 совпадений").arg(matches.count);
-	return result + u' ' + scope;
+		hint = NppUiLanguage::misc("find-status-regex-find-empty-string");
+	const char *scope = selected ? "find-status-scope-selection" : wrap ? "find-status-scope-all" :
+		backwards ? "find-status-scope-backward" : "find-status-scope-forward";
+	auto result = NppUiLanguage::misc(matches.count == 1 ? "find-status-mark-1-match" : "find-status-mark-nb-matches");
+	return result.replace("$INT_REPLACE$", QString::number(matches.count)) + u' ' + NppUiLanguage::misc(scope);
 }
 
 void PreviewWindow::addSearchMenu()
@@ -1923,7 +1954,7 @@ void PreviewWindow::addSearchMenu()
 	onCommand(IDM_SEARCH_GOTONEXTFOUND, [this] { _results->nextHit(false); })->setEnabled(false);
 	onCommand(IDM_SEARCH_GOTOPREVFOUND, [this] { _results->nextHit(true); })->setEnabled(false);
 	auto run = [this](FindDialog::Action action, FindDialog::Mode mode, unsigned flags,
-		const QString &pattern, const QString &replacement, QString &hint) {
+		const QString &pattern, const QString &replacement, QString &hint, bool &markSucceeded) {
 		const auto needle = pattern.toUtf8();
 		const auto insert = replacement.toUtf8();
 		intptr_t count = 0;
@@ -1936,7 +1967,7 @@ void PreviewWindow::addSearchMenu()
 		if (action == FindDialog::Action::ClearMarks)
 			NppMark::clear(*currentDocument(), flags & FindDialog::InSelection, flags & FindDialog::BookmarkLine);
 		else if (action == FindDialog::Action::MarkAll)
-			message = markAll(needle, static_cast<unsigned>(mode), flags, hint);
+			message = markAll(needle, static_cast<unsigned>(mode), flags, hint, markSucceeded);
 		else if (action == FindDialog::Action::FindAllCurrent || action == FindDialog::Action::FindAllOpen)
 		{
 			message = findAll(needle, static_cast<unsigned>(mode), flags, action == FindDialog::Action::FindAllOpen);
@@ -1953,18 +1984,17 @@ void PreviewWindow::addSearchMenu()
 					static_cast<unsigned>(mode), whole, needle.constData(), insert.constData(), &replaced);
 				if (replaced < 0)
 				{
-					message = QString::fromUtf8(result);
+					message = NppSearchMessages::text(result);
 					break;
 				}
 				count += replaced;
 			}
 			if (message.isEmpty())
-				message = count == 1 ? tr("Замена в открытых файлах: заменено 1 совпадение")
-					: tr("Замена в открытых файлах: заменено %1 совпадений").arg(count);
+				message = NppUiLanguage::misc(count == 1 ? "find-status-replaceinopenedfiles-1-replaced" : "find-status-replaceinopenedfiles-nb-replaced");
 		}
 		else
 		{
-			message = QString::fromUtf8(_search(currentDocument(), static_cast<unsigned>(action),
+			message = NppSearchMessages::text(_search(currentDocument(), static_cast<unsigned>(action),
 				static_cast<unsigned>(mode), flags, needle.constData(), insert.constData(), &count));
 		}
 		message.replace("$INT_REPLACE$", QString::number(count)).replace("$STR_REPLACE$", pattern);
@@ -2255,6 +2285,18 @@ PreviewWindow::PreviewWindow(Load load, Restore restore, Save save, Search searc
 extern "C" int open_window(int argc, char **argv, Load load, Restore restore, Save save, Search search, FindMatches matches, CollectStats stats, NppLineSort::Sort sort)
 {
 	QApplication app(argc, argv);
+	const auto &catalog = NppUiLanguage::catalog();
+	if (!catalog.ready)
+	{
+		qCritical("Cannot load the Notepad++ interface language pack (ui-languages.rcc).");
+		return 1;
+	}
+	const auto language = catalog.languages.value(catalog.id).toObject();
+	app.setLayoutDirection(language.value("rtl").toBool() ? Qt::RightToLeft : Qt::LeftToRight);
+	QTranslator qtBase;
+	const auto locale = language.value("locale").toString();
+	if (!locale.isEmpty() && qtBase.load(QLocale(locale), "qtbase", "_", QLibraryInfo::path(QLibraryInfo::TranslationsPath)))
+		app.installTranslator(&qtBase);
 	app.setWindowIcon(QIcon(":/app/npp.ico"));
 	PreviewWindow window(load, restore, save, search, matches, stats, sort);
 	QStringList paths;

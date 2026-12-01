@@ -48,7 +48,7 @@ fn report(
     } else {
         let ptr = send(SCI_GETRANGEPOINTER, start, end - start) as *const u8;
         if ptr.is_null() {
-            return Err(c"Не удалось прочитать строку для результатов поиска.");
+            return Err(c"search.result-read-failed");
         }
         ptr
     };

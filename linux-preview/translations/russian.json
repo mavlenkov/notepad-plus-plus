@@ -1,0 +1,9 @@
+{
+  "app.title": "Notepad++ для Linux",
+  "document.untitled": "новый %1",
+  "preferences.system-language": "Язык системы",
+  "preferences.language-restart": "Язык интерфейса изменится при следующем запуске.",
+  "search.replace-failed": "Не удалось выполнить замену.",
+  "search.result-read-failed": "Не удалось прочитать строку для результатов поиска.",
+  "search.results-count": "Найдено совпадений: %1"
+}

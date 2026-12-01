@@ -20,14 +20,18 @@
 #include <QMessageBox>
 #include <QPushButton>
 #include <QRadioButton>
+#include <QRegularExpression>
 #include <QShortcut>
 #include <QSignalBlocker>
 #include <QSettings>
 #include <QSlider>
 #include <QTabBar>
+#include <QTextLayout>
 #include <QToolButton>
 
+#include "../PowerEditor/src/ScintillaComponent/FindReplaceDlg_rc.h"
 #include "find-history.h"
+#include "ui-language.h"
 
 class FindDialog : public QDialog
 {
@@ -36,7 +40,7 @@ public:
 	enum class Query { Field, Last };
 	enum class Mode : unsigned { Normal, Extended, Regex };
 	enum Flag : unsigned { WholeWord = 1, MatchCase = 2, Wrap = 4, DotNewline = 8, InSelection = 16, Backwards = 32, BookmarkLine = 64, PurgeMarks = 128 };
-	using Handler = std::function<QString(Action, Mode, unsigned, const QString &, const QString &, QString &hint)>;
+	using Handler = std::function<QString(Action, Mode, unsigned, const QString &, const QString &, QString &hint, bool &markSucceeded)>;
 
 	FindDialog(QWidget *owner, Handler handler, std::function<void()> focusEditor, std::function<qsizetype()> selectedCharacters, QSettings *prefs = nullptr);
 	void showTab(bool replace, const QString &selectedText = {}, std::optional<qsizetype> initialSelection = {})
@@ -101,16 +105,18 @@ private:
 	QSlider *_opacity = nullptr;
 	QLabel *_status;
 
-	FindHistoryField *makeField(const QString &name, QSettings *prefs, bool replacement);
+	FindHistoryField *makeField(const QString &caption, QSettings *prefs, bool replacement);
 	void bindPreferences(QSettings &prefs, QRadioButton *normal);
-	QPushButton *makeButton(const QString &text);
+	static QString label(int id, const QString &english) { return NppUiLanguage::dialog("Find", id, english); }
+	static QString accessibleCaption(QString text);
+	QPushButton *makeButton(const QString &text, bool wrap = false);
 	void setTab(int index);
 	void showPage(int index, const QString &selectedText, std::optional<qsizetype> initialSelection);
 	void selectPage(int index);
 	void cyclePage(int direction);
 	void updateMode();
 	void updateSelection(bool activated = false);
-	void setStatus(const QString &message = {}, const QString &hint = {}, bool markResult = false);
+	void setStatus(const QString &message = {}, const QString &hint = {}, std::optional<bool> markSucceeded = {});
 	void updateOpacity();
 	void findByDirection();
 	unsigned literalFlags() const;
@@ -128,11 +134,12 @@ inline FindDialog::FindDialog(QWidget *owner, Handler handler, std::function<voi
 	outer->setSpacing(0);
 	_tabs = new QTabBar(this);
 	_tabs->setExpanding(false);
-	_tabs->addTab(tr("Найти"));
-	_tabs->addTab(tr("Замена"));
-	for (const auto &name : { tr("Найти в файлах"), tr("Найти в Проектах") })
+	const auto title = [](const char *key, const QString &english) { return NppUiLanguage::attribute("Find", key, english); };
+	_tabs->addTab(title("titleFind", "Find"));
+	_tabs->addTab(title("titleReplace", "Replace"));
+	for (const auto &name : {title("titleFindInFiles", "Find in Files"), title("titleFindInProjects", "Find in Projects")})
 		_tabs->setTabEnabled(_tabs->addTab(name), false);
-	_tabs->addTab(tr("Пометки"));
+	_tabs->addTab(title("titleMark", "Mark"));
 	outer->addWidget(_tabs);
 	auto *panel = new QFrame(this);
 	panel->setFrameShape(QFrame::StyledPanel);
@@ -141,11 +148,11 @@ inline FindDialog::FindDialog(QWidget *owner, Handler handler, std::function<voi
 	_body->setVerticalSpacing(3);
 	_body->setColumnStretch(1, 1);
 
-	_find = makeField(tr("Найти"), prefs, false);
-	_replacement = makeField(tr("Заменить на"), prefs, true);
-	auto *findLabel = new QLabel(tr("Найти:"), this);
+	auto *findLabel = new QLabel(label(IDFINDWHAT_STATIC, "&Find what:"), this);
+	_replacementLabel = new QLabel(label(ID_STATICTEXT_REPLACE, "Rep&lace with:"), this);
+	_find = makeField(findLabel->text(), prefs, false);
+	_replacement = makeField(_replacementLabel->text(), prefs, true);
 	findLabel->setBuddy(_find);
-	_replacementLabel = new QLabel(tr("Заменить на:"), this);
 	_replacementLabel->setBuddy(_replacement);
 	_body->setColumnMinimumWidth(0, _replacementLabel->sizeHint().width());
 	_body->addWidget(findLabel, 0, 0, Qt::AlignRight);
@@ -154,7 +161,8 @@ inline FindDialog::FindDialog(QWidget *owner, Handler handler, std::function<voi
 	_body->addWidget(_replacement, 1, 1, 1, 2);
 	_swap = new QToolButton(this);
 	_swap->setText(QStringLiteral("⇅"));
-	_swap->setAccessibleName(tr("Поменять местами Найти и Заменить"));
+	const auto swapText = label(IDC_SWAP_FIND_REPLACE, "⇅ Swap Find with Replace");
+	_swap->setAccessibleName(accessibleCaption(swapText.startsWith(u'⇅') ? swapText.mid(1) : swapText));
 	_swap->setToolTip(_swap->accessibleName());
 	auto *swapMenu = new QMenu(_swap);
 	auto swapFields = [this] {
@@ -162,38 +170,43 @@ inline FindDialog::FindDialog(QWidget *owner, Handler handler, std::function<voi
 		_find->setEditText(_replacement->currentText());
 		_replacement->setEditText(previous);
 	};
-	swapMenu->addAction(tr("⇅ Поменять местами Найти и Заменить"), this, swapFields);
-	swapMenu->addAction(tr("⤵ Скопировать из Найти в Заменить"), this,
+	swapMenu->addAction(swapText, this, swapFields);
+	swapMenu->addAction(label(IDC_COPY_FIND2REPLACE, "⤵ Copy from Find to Replace"), this,
 		[this] { _replacement->setEditText(_find->currentText()); });
-	swapMenu->addAction(tr("⤴ Скопировать из Заменить в Найти"), this,
+	swapMenu->addAction(label(IDC_COPY_REPLACE2FIND, "⤴ Copy from Replace to Find"), this,
 		[this] { _find->setEditText(_replacement->currentText()); });
 	_swap->setMenu(swapMenu);
 	_swap->setPopupMode(QToolButton::MenuButtonPopup);
 	connect(_swap, &QToolButton::clicked, this, swapFields);
 	_body->addWidget(_swap, 0, 3, 2, 1, Qt::AlignCenter);
 
-	_next = makeButton(tr("&Найти Далее"));
+	_next = makeButton(label(1, "Find Next"));
+	_next->setObjectName("findNext");
+	_next->setAccessibleName(accessibleCaption(_next->text()));
 	_next->setDefault(true);
-	_previous = makeButton(QStringLiteral("▲"));
-	_previous->setAccessibleName(tr("Найти предыдущий"));
-	_previous->setToolTip(tr("Найти предыдущий (Shift+F3)"));
+	_previous = makeButton(label(IDC_FINDPREV, "▲"));
+	_previous->setObjectName("findPrevious");
+	_previous->setAccessibleName(accessibleCaption(NppUiLanguage::menu("Commands", QStringLiteral("43010"), "Find &Previous")));
+	_previous->setToolTip(_previous->accessibleName() + " (" + QKeySequence(Qt::SHIFT | Qt::Key_F3).toString(QKeySequence::NativeText) + ')');
 	auto *directions = new QHBoxLayout;
 	directions->setSpacing(3);
 	directions->addWidget(_previous);
 	directions->addWidget(_next, 1);
 	_body->addLayout(directions, 0, 4);
 	_twoDirections = new QCheckBox(this);
-	_twoDirections->setAccessibleName(tr("2 направления поиска"));
+	_twoDirections->setObjectName("twoFindButtons");
+	_twoDirections->setAccessibleName(NppUiLanguage::misc("two-find-buttons-tip", "2 find buttons mode"));
 	_twoDirections->setToolTip(_twoDirections->accessibleName());
 	_body->addWidget(_twoDirections, 0, 5);
-	_count = makeButton(tr("&Подсчитать"));
-	_replace = makeButton(tr("Заменить"));
-	_replaceAll = makeButton(tr("&Заменить все"));
-	_findAllCurrent = makeButton(tr("Найти все в\n&Текущем Документе"));
-	_findAllOpen = makeButton(tr("Найти все во Всех\n&Открытых Документах"));
-	_replaceAllOpen = makeButton(tr("Заменить все во Всех\nОткрытых &Документах"));
+	_count = makeButton(label(IDCCOUNTALL, "Coun&t"));
+	_replace = makeButton(label(IDREPLACE, "&Replace"));
+	_replaceAll = makeButton(label(IDREPLACEALL, "Replace &All"));
+	_findAllCurrent = makeButton(label(IDC_FINDALL_CURRENTFILE, "Find All in Current Document"), true);
+	_findAllOpen = makeButton(label(IDC_FINDALL_OPENEDFILES, "Find All in All &Opened Documents"), true);
+	_replaceAllOpen = makeButton(label(IDC_REPLACE_OPENEDFILES, "Replace All in All &Opened Documents"), true);
 	_confirmAll = new QCheckBox(this);
-	_confirmAll->setToolTip(tr("Подтвердите действие «Заменить всё во всех открытых документах»"));
+	_confirmAll->setObjectName("confirmReplaceAllOpen");
+	_confirmAll->setToolTip(NppUiLanguage::misc("confirm-replace-in-all-open-docs-tip", "Confirm \"Replace All in All Opened Documents\" action"));
 	_confirmAll->setAccessibleName(_confirmAll->toolTip());
 	_confirmAll->setChecked(true);
 	_body->addWidget(_confirmAll, 3, 5);
@@ -214,9 +227,9 @@ inline FindDialog::FindDialog(QWidget *owner, Handler handler, std::function<voi
 	_markButtons->setColumnMinimumWidth(3, 3);
 	_markButtons->setRowMinimumHeight(0, 2);
 	_markButtons->setRowMinimumHeight(3, 2);
-	_markAll = makeButton(tr("&Пометить все"));
-	auto *clearMarks = makeButton(tr("&Убрать все"));
-	_copyMarked = makeButton(tr("&Коп. Помеченный Текст"));
+	_markAll = makeButton(label(IDCMARKALL, "Mark All"));
+	auto *clearMarks = makeButton(label(IDC_CLEAR_ALL, "Clear all marks"));
+	_copyMarked = makeButton(label(IDC_COPY_MARKED_TEXT, "Copy Marked Text"));
 	_markAll->setObjectName("markAll");
 	clearMarks->setObjectName("clearMarks");
 	_copyMarked->setObjectName("copyMarked");
@@ -227,35 +240,35 @@ inline FindDialog::FindDialog(QWidget *owner, Handler handler, std::function<voi
 		button->setFixedHeight(fontMetrics().height() + 8);
 	scopeFrame->lower();
 	_body->addWidget(_markPanel, 1, 0, 4, 5, Qt::AlignRight | Qt::AlignTop);
-	_close = makeButton(tr("За&крыть"));
+	_close = makeButton(label(2, "Close"));
 
-	_inSelection = new QCheckBox(tr("В выделенном"), this);
+	_inSelection = new QCheckBox(label(IDC_IN_SELECTION_CHECK, "In select&ion"), this);
 	_inSelection->setObjectName("inSelection");
 	_markButtons->setColumnMinimumWidth(1, _inSelection->sizeHint().width() + fontMetrics().horizontalAdvance(QLatin1Char('0')) * 7);
 	_body->addWidget(_inSelection, 1, 2, 1, 2, Qt::AlignRight);
 	auto *options = new QVBoxLayout;
 	options->setSpacing(2);
-	_bookmarkLine = new QCheckBox(tr("Помечать &Закладкой"), this);
+	_bookmarkLine = new QCheckBox(label(IDC_MARKLINE_CHECK, "Book&mark line"), this);
 	_bookmarkLine->setObjectName("bookmarkLine");
-	_purgeMarks = new QCheckBox(tr("Убирать предыдущие Пометки"), this);
+	_purgeMarks = new QCheckBox(label(IDC_PURGE_CHECK, "Purge for each search"), this);
 	_purgeMarks->setObjectName("purgeMarks");
-	_backwards = new QCheckBox(tr("О&братное направление поиска"), this);
-	_wholeWord = new QCheckBox(tr("То&лько целые слова"), this);
-	_matchCase = new QCheckBox(tr("Учитывать &регистр"), this);
-	_wrap = new QCheckBox(tr("За&циклить поиск"), this);
+	_backwards = new QCheckBox(label(IDC_BACKWARDDIRECTION, "Backward direction"), this);
+	_wholeWord = new QCheckBox(label(IDWHOLEWORD, "Match &whole word only"), this);
+	_matchCase = new QCheckBox(label(IDMATCHCASE, "Match &case"), this);
+	_wrap = new QCheckBox(label(IDWRAP, "Wra&p around"), this);
 	_wrap->setChecked(true);
 	options->addStretch();
 	for (auto *check : { _bookmarkLine, _purgeMarks, _backwards, _wholeWord, _matchCase, _wrap })
 		options->addWidget(check, 0, Qt::AlignLeft);
 	_body->addLayout(options, 2, 0, 3, 2);
 
-	auto *modes = new QGroupBox(tr("Режим поиска"), this);
+	auto *modes = new QGroupBox(label(IDC_MODE_STATIC, "Search mode"), this);
 	auto *modeGrid = new QGridLayout(modes);
 	modeGrid->setVerticalSpacing(2);
-	auto *normal = new QRadioButton(tr("Обычный"), modes);
-	_extended = new QRadioButton(tr("Расширенный (\\n, \\r, \\t, \\0, \\x...)"), modes);
-	_regex = new QRadioButton(tr("Регуляр. выражен."), modes);
-	_dotNewline = new QCheckBox(tr("&. - новая строка"), modes);
+	auto *normal = new QRadioButton(label(IDNORMAL, "&Normal"), modes);
+	_extended = new QRadioButton(label(IDEXTENDED, "E&xtended (\\n, \\r, \\t, \\0, \\x...)"), modes);
+	_regex = new QRadioButton(label(IDREGEXP, "Re&gular expression"), modes);
+	_dotNewline = new QCheckBox(label(IDREDOTMATCHNL, "&. matches newline"), modes);
 	normal->setChecked(true);
 	modeGrid->addWidget(normal, 0, 0, 1, 2);
 	modeGrid->addWidget(_extended, 1, 0, 1, 2);
@@ -263,18 +276,18 @@ inline FindDialog::FindDialog(QWidget *owner, Handler handler, std::function<voi
 	modeGrid->addWidget(_dotNewline, 2, 1);
 	modeGrid->setColumnStretch(2, 1);
 	_body->addWidget(modes, 5, 0, 1, 4, Qt::AlignLeft);
-	_transparency = new QGroupBox(tr("Прозрачность"), this);
+	_transparency = new QGroupBox(label(IDC_TRANSPARENT_CHECK, "Transparenc&y"), this);
 	_transparency->setCheckable(true);
 	_transparency->setChecked(true);
 	auto *opacityLayout = new QVBoxLayout(_transparency);
 	opacityLayout->setSpacing(2);
-	auto *inactive = new QRadioButton(tr("Когда неактивно"), _transparency);
-	_always = new QRadioButton(tr("Всегда"), _transparency);
+	auto *inactive = new QRadioButton(label(IDC_TRANSPARENT_LOSSFOCUS_RADIO, "On losing focus"), _transparency);
+	_always = new QRadioButton(label(IDC_TRANSPARENT_ALWAYS_RADIO, "Always"), _transparency);
 	inactive->setChecked(true);
 	_opacity = new QSlider(Qt::Horizontal, _transparency);
 	_opacity->setRange(20, 200);
 	_opacity->setValue(150);
-	_opacity->setAccessibleName(tr("Прозрачность"));
+	_opacity->setAccessibleName(accessibleCaption(_transparency->title()));
 	opacityLayout->addWidget(inactive);
 	opacityLayout->addWidget(_always);
 	opacityLayout->addWidget(_opacity);
@@ -292,7 +305,7 @@ inline FindDialog::FindDialog(QWidget *owner, Handler handler, std::function<voi
 	connect(_tabs, &QTabBar::currentChanged, this, &FindDialog::setTab);
 	connect(_twoDirections, &QCheckBox::toggled, this, [this](bool split) {
 		_previous->setVisible(split && _tabs->currentIndex() != MarkTab);
-		_next->setText(split ? tr("▼ &Найти Далее") : tr("&Найти Далее"));
+		_next->setText(split ? label(IDC_FINDNEXT, "▼ Find Next") : label(1, "Find Next"));
 	});
 	connect(_next, &QPushButton::clicked, this, &FindDialog::findByDirection);
 	connect(_previous, &QPushButton::clicked, this, [this] { repeat(true); });
@@ -327,9 +340,21 @@ inline FindDialog::FindDialog(QWidget *owner, Handler handler, std::function<voi
 	resize(675, sizeHint().height());
 }
 
-inline FindHistoryField *FindDialog::makeField(const QString &name, QSettings *prefs, bool replacement)
+inline QString FindDialog::accessibleCaption(QString text)
 {
+	// Win32 and Qt use "&X" and the CJK "(&X)" for mnemonics and "&&" for a literal ampersand.
+	static const QRegularExpression mnemonic(QStringLiteral(R"(\(&.\)|&(&?))"));
+	return text.replace(mnemonic, QStringLiteral("\\1")).trimmed();
+}
+
+inline FindHistoryField *FindDialog::makeField(const QString &caption, QSettings *prefs, bool replacement)
+{
+	auto name = accessibleCaption(caption);
+	if (name.endsWith(u':') || name.endsWith(u'：'))
+		name.chop(1);
+	name = name.trimmed();
 	auto *field = new FindHistoryField(this, prefs, replacement);
+	field->setObjectName(replacement ? "replaceWith" : "findWhat");
 	field->setAccessibleName(name);
 	field->lineEdit()->setAccessibleName(name);
 	field->lineEdit()->installEventFilter(this);
@@ -373,9 +398,24 @@ inline void FindDialog::bindPreferences(QSettings &prefs, QRadioButton *normal)
 	connect(_opacity, &QSlider::valueChanged, this, [&prefs](int value) { prefs.setValue("Search/Opacity", value); });
 }
 
-inline QPushButton *FindDialog::makeButton(const QString &text)
+inline QPushButton *FindDialog::makeButton(const QString &text, bool wrap)
 {
-	auto *button = new QPushButton(text, this);
+	QString caption = text;
+	if (wrap && !text.contains(u'\n'))
+	{
+		// Native multiline buttons wrap long translations at the button edge.
+		QTextLayout layout(text, font());
+		layout.beginLayout();
+		QStringList lines;
+		for (auto line = layout.createLine(); line.isValid(); line = layout.createLine())
+		{
+			line.setLineWidth(fontMetrics().horizontalAdvance(u'0') * 21);
+			lines.append(text.mid(line.textStart(), line.textLength()).trimmed());
+		}
+		layout.endLayout();
+		caption = lines.join(u'\n');
+	}
+	auto *button = new QPushButton(caption, this);
 	button->setAutoDefault(false);
 	return button;
 }
@@ -493,14 +533,13 @@ inline void FindDialog::updateSelection(bool activated)
 		_scopeLost = true;
 }
 
-inline void FindDialog::setStatus(const QString &message, const QString &hint, bool markResult)
+inline void FindDialog::setStatus(const QString &message, const QString &hint, std::optional<bool> markSucceeded)
 {
 	auto colors = palette();
-	if (markResult && !message.isEmpty())
+	if (markSucceeded.has_value() && !message.isEmpty())
 	{
 		const bool dark = colors.color(QPalette::Window).lightness() < 128;
-		const bool success = message.startsWith(tr("Пометки:"));
-		colors.setColor(QPalette::WindowText, success ? (dark ? QColor(116, 174, 255) : QColor(Qt::blue))
+		colors.setColor(QPalette::WindowText, *markSucceeded ? (dark ? QColor(116, 174, 255) : QColor(Qt::blue))
 			: (dark ? QColor(255, 137, 137) : QColor(180, 0, 0)));
 	}
 	_status->setPalette(colors);
@@ -575,8 +614,9 @@ inline void FindDialog::repeat(bool backwards, Query query)
 	if (backwards && _regex->isChecked())
 	{
 		const auto answer = QMessageBox::information(isVisible() ? static_cast<QWidget *>(this) : parentWidget(),
-			tr("Обратный поиск регулярных выражений отключен"),
-			tr("Обратный поиск доступен в обычном и расширенном режимах. Открыть окно «Найти»?"),
+			NppUiLanguage::message("FindRegexBackwardDisabled", "title", "Regex backward search disabled"),
+			NppUiLanguage::message("FindRegexBackwardDisabled", "message",
+				"To search backwards, open the Find dialog and select Normal or Extended search. Press OK to open the Find dialog."),
 			QMessageBox::Ok | QMessageBox::Cancel);
 		if (answer == QMessageBox::Ok)
 			showTab(false);
@@ -608,8 +648,9 @@ inline void FindDialog::findSelection(const QString &pattern, bool backwards, bo
 		_find->lineEdit()->selectAll();
 	}
 	QString hint;
+	bool markSucceeded = false;
 	const auto result = _handler(backwards ? Action::Previous : Action::Next, Mode::Normal,
-		setFindText ? literalFlags() : Wrap, pattern, {}, hint);
+		setFindText ? literalFlags() : Wrap, pattern, {}, hint, markSucceeded);
 	setStatus(result, hint);
 	updateSelection();
 }
@@ -618,8 +659,8 @@ inline void FindDialog::run(Action action, Query query)
 {
 	const auto pattern = query == Query::Last ? _lastSearch : _find->currentText();
 	if (action == Action::ReplaceAllOpen && _confirmAll->isChecked()
-		&& QMessageBox::question(this, tr("Вы уверены?"),
-			tr("Вы точно хотите заменить все совпадения во всех открытых документах?"),
+		&& QMessageBox::question(this, NppUiLanguage::misc("replace-in-open-docs-confirm-title", "Are you sure?"),
+			NppUiLanguage::misc("replace-in-open-docs-confirm-message", "Are you sure you want to replace all occurrences in all open documents?"),
 			QMessageBox::Ok | QMessageBox::Cancel, QMessageBox::Cancel) != QMessageBox::Ok)
 		return;
 	const auto replacement = _replacement->currentText();
@@ -633,7 +674,8 @@ inline void FindDialog::run(Action action, Query query)
 	}
 	if (pattern.isEmpty() && usesPattern && action != Action::MarkAll)
 	{
-		setStatus(action == Action::Count ? tr("Подсчёт: 0 совпадений") : QString());
+		setStatus(action == Action::Count ? NppUiLanguage::misc("find-status-count-nb-matches", "Count: $INT_REPLACE$ matches")
+			.replace("$INT_REPLACE$", "0") : QString());
 		return;
 	}
 	Mode mode = Mode::Normal;
@@ -664,15 +706,17 @@ inline void FindDialog::run(Action action, Query query)
 			if (!_inSelection->isEnabled())
 				_inSelection->setChecked(false);
 			_scopeLost = false;
-			setStatus(tr("Состояние флажка «В выделенном» изменилось. Проверь условие поиска перед выполнением действия."));
+			setStatus(NppUiLanguage::message("FindAutoChangeOfInSelectionWarning", "message",
+				"The \"In selection\" checkbox state has changed. Check the search options before repeating this action."));
 			return;
 		}
 		if (_inSelection->isChecked() && _inSelection->isEnabled())
 			flags |= InSelection;
 	}
 	QString hint;
-	const auto message = _handler(action, mode, flags, pattern, replacement, hint);
+	bool markSucceeded = false;
+	const auto message = _handler(action, mode, flags, pattern, replacement, hint, markSucceeded);
 	if (action != Action::CopyMarked)
-		setStatus(message, hint, action == Action::MarkAll);
+		setStatus(message, hint, action == Action::MarkAll ? std::optional{markSucceeded} : std::nullopt);
 	updateSelection();
 }

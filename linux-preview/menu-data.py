@@ -7,7 +7,6 @@ import json
 from pathlib import Path
 import re
 import sys
-import xml.etree.ElementTree as ET
 
 
 SRC = Path(__file__).resolve().parents[1] / "PowerEditor" / "src"
@@ -40,17 +39,6 @@ def read_menu(lines):
             raise ValueError(f"Unexpected Notepad++ menu resource line: {line}")
         entries.append(Entry("Command", item[1].replace('""', '"'), item[2]))
     raise ValueError("Missing END in the Notepad++ menu resource")
-
-
-def read_ids():
-    ids = {}
-    for line in (SRC / "menuCmdID.h").read_text(encoding="utf-8").splitlines():
-        definition = re.match(r"\s*#define\s+(\w+)\s+([^/]+)", line)
-        if definition:
-            terms = definition[2].strip().strip("()").split("+")
-            ids[definition[1]] = sum(int(t, 0) if t[0].isdigit() else ids[t]
-                                     for t in map(str.strip, terms))
-    return ids
 
 
 def read_positions():
@@ -116,9 +104,6 @@ def read_keys():
 def tab_context():
     source = (SRC / "NppNotification.cpp").read_text(encoding="utf-8")
     block = source.split("else // default tab context menu", 1)[1].split("_tabPopupMenu.create", 1)[0]
-    ids = read_ids()
-    labels = {int(item.attrib["CMDID"]): item.attrib for item in
-              ET.parse(SRC.parent / "installer/nativeLang/russian.xml").findall(".//Menu/TabBar/Item")}
     groups = {}
     rows = []
     calls = re.findall(r'itemUnitArray\.push_back\(MenuItemUnit\((.*?)\)\);', block)
@@ -126,14 +111,9 @@ def tab_context():
         raise ValueError("Missing default tab context menu")
     for call in calls:
         command, default, folder = re.fullmatch(r'(\w+), (?:L"([^"]+)"|NULL)(?:, L"([^"]+)")?', call).groups()
-        group = ""
-        if folder:
-            index = groups.setdefault(folder, len(groups))
-            group = labels[index]["name"]
-        item = labels.get(ids.get(command), {})
-        values = (item.get("name", default or ""), group, item.get("alternativeName", ""))
-        strings = ", ".join(json.dumps(s, ensure_ascii=False) for s in values)
-        rows.append(f"{{{command}, {strings}}},")
+        # TabBar/CMDID 0 onward identifies submenu titles in their original order.
+        group = groups.setdefault(folder, len(groups)) if folder else -1
+        rows.append(f"{{{command}, {json.dumps(default or '')}, {group}, {json.dumps(folder or '')}}},")
     return "\n".join(rows) + "\n"
 
 
@@ -141,13 +121,8 @@ def generate():
     resource = (SRC / "Notepad_plus.rc").read_text(encoding="utf-8-sig")
     rows = resource.split("IDR_M30_MENU MENU", 1)[1].splitlines()
     menu = read_menu(iter(line.strip() for line in rows if line.strip() and not line.lstrip().startswith("//")))
-    language = ET.parse(SRC.parent / "installer/nativeLang/russian.xml").find(".//Menu/Main")
-    ids = read_ids()
     positions = read_positions()
-    commands = {int(item.attrib["id"]): item.attrib["name"] for item in language.findall("./Commands/Item")}
-    folders = {positions[item.attrib[key]]: item.attrib["name"]
-               for section, key in (("Entries", "menuId"), ("SubEntries", "subMenuId"))
-               for item in language.findall(f"./{section}/Item") if item.attrib[key] in positions}
+    folder_ids = {path: key for key, path in positions.items()}
     keys, display = read_keys()
 
     # The Win32 resource contains both layouts. init() removes one before
@@ -163,14 +138,17 @@ def generate():
     # LastRecentFileList inserts these commands at runtime before Exit.
     file_items = menu[positions["file"][0]].children
     exit_index = next(i for i, item in enumerate(file_items) if item.command == "IDM_FILE_EXIT")
-    recent = ("IDM_FILE_RESTORELASTCLOSEDFILE", "IDM_OPEN_ALL_RECENT_FILE", "IDM_CLEAN_RECENT_FILE_LIST")
-    file_items[exit_index:exit_index] = [Entry("RecentCommand", command=command) for command in recent]
+    recent = (("IDM_FILE_RESTORELASTCLOSEDFILE", "Restore Recent Closed File"),
+              ("IDM_OPEN_ALL_RECENT_FILE", "Open All Recent Files"),
+              ("IDM_CLEAN_RECENT_FILE_LIST", "Empty Recent Files List"))
+    file_items[exit_index:exit_index] = [Entry("RecentCommand", label, command) for command, label in recent]
 
     def entries(items, parent=()):
         for index, item in enumerate(items):
             path = parent + (index,)
             label = item.label
             kind = item.kind
+            folder_id = ""
             hint = ""
             bindings = ""
             if item.command in ("IDM_WINDOW_MRU_FIRST", "IDM_DROPLIST_LIST"):
@@ -182,12 +160,11 @@ def generate():
                     continue
                 kind = "DropList" if item.kind == "Menu" else "QuickCommand"
             elif item.kind in ("Command", "RecentCommand"):
-                label = commands.get(ids[item.command], label)
                 hint = display.get(item.command, "")
                 bindings = "; ".join(keys[item.command])
-            else:
-                label = folders.get(path, label)
-            strings = ", ".join(json.dumps(s, ensure_ascii=False) for s in (label, hint, bindings))
+            elif item.kind == "Menu":
+                folder_id = folder_ids.get(path, "")
+            strings = ", ".join(json.dumps(s, ensure_ascii=False) for s in (label, folder_id, hint, bindings))
             yield f"{{{len(parent)}, Kind::{kind}, {item.command or '0'}, {strings}}},"
             yield from entries(item.children, path)
 

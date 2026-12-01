@@ -17,6 +17,24 @@ printf '\xFF\xFE\x2F\x04\x3C\xD8\x0D\xDF\x0D\x00\x0A\x00' > unicode.txt
 touch second.txt
 # ld.so treats spaces in LD_PRELOAD as separators even when the shell quotes the path.
 probe_env=(env LD_LIBRARY_PATH="$case_dir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" LD_PRELOAD=test.so)
+if [[ $probe == ui-language ]]; then
+    unset NPP_UI_LANGUAGE LANGUAGE
+    for expected in german russian welsh arabic english; do
+        case $expected in
+            german) choice=russian ;;
+            russian) choice=welsh ;;
+            welsh) choice=arabic ;;
+            arabic) choice="" ;;  # Restore the system language, then launch with an English locale.
+            english) choice=english ;;
+        esac
+        locale_name=de_DE.UTF-8
+        [[ $expected != english ]] || locale_name=en_US.UTF-8
+        timeout 30s "${probe_env[@]}" LC_ALL="$locale_name" PREVIEW_EXPECT_LANGUAGE="$expected" \
+            PREVIEW_SELECT_LANGUAGE="$choice" "$preview/work/npp-linux-preview" -nosession --demo
+    done
+    exit 0
+fi
+export NPP_UI_LANGUAGE=${NPP_UI_LANGUAGE:-russian}
 timeout 30s "${probe_env[@]}" "$preview/work/npp-linux-preview" -nosession second.txt unicode.txt
 if [[ $probe == file-history || $probe == find-history || $probe == column-editor || $probe == mark-styles ]]; then
     timeout 30s "${probe_env[@]}" PREVIEW_TEST_RESTART=1 "$preview/work/npp-linux-preview" -nosession

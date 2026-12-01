@@ -60,7 +60,7 @@ QComboBox &field(QDialog &dialog, const QString &title)
 QAbstractButton &button(QDialog &dialog, const QString &label)
 {
 	for (auto *item : dialog.findChildren<QAbstractButton *>())
-		if (item->text().remove('&') == label || item->accessibleName() == label)
+		if (item->text().remove('&') == label || item->accessibleName() == label || item->objectName() == label)
 			return *item;
 	qFatal("No search control %s", qPrintable(label));
 }
@@ -113,7 +113,7 @@ const QString whole = QStringLiteral("Только целые слова"), matc
 const QString wrap = QStringLiteral("Зациклить поиск"), backwards = QStringLiteral("Обратное направление поиска");
 const QString split = QStringLiteral("2 направления поиска"), dot = QStringLiteral(". - новая строка");
 const QString extended = QStringLiteral("Расширенный (\\n, \\r, \\t, \\0, \\x...)");
-const QString confirm = QStringLiteral("Подтвердите действие «Заменить всё во всех открытых документах»");
+const QString confirm = QStringLiteral("confirmReplaceAllOpen");
 const QString inSelection = QStringLiteral("В выделенном");
 
 void prepare(QMainWindow &window, ScintillaEditBase &page)

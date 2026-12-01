@@ -7,6 +7,7 @@
 #include <QMenuBar>
 
 #include "../PowerEditor/src/menuCmdID.h"
+#include "ui-language.h"
 
 class UpstreamMenu : public QObject
 {
@@ -33,6 +34,7 @@ inline UpstreamMenu::UpstreamMenu(QMenuBar *bar) : QObject(bar)
 		Kind kind;
 		int id;
 		const char *label;
+		const char *folderKey;
 		const char *keyLabel;
 		const char *keys;
 	};
@@ -48,7 +50,11 @@ inline UpstreamMenu::UpstreamMenu(QMenuBar *bar) : QObject(bar)
 	for (const auto &entry : entries)
 	{
 		parents.resize(entry.depth);
-		const auto label = QString::fromUtf8(entry.label);
+		auto label = QString::fromUtf8(entry.label);
+		if (entry.kind == Kind::Command || entry.kind == Kind::RecentCommand)
+			label = NppUiLanguage::menu("Commands", QString::number(entry.id), label);
+		else if (*entry.folderKey)
+			label = NppUiLanguage::menu(entry.depth ? "SubEntries" : "Entries", QString::fromLatin1(entry.folderKey), label);
 		auto *parent = parents.isEmpty() ? nullptr : parents.last();
 		switch (entry.kind)
 		{

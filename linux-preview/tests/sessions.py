@@ -24,7 +24,7 @@ draft = "draft 🌍\r\nещё строка\r\n".encode()
 class Profile:
     def __init__(self, directory, base_env):
         self.directory = directory
-        self.env = base_env.copy()
+        self.env = dict(base_env, NPP_UI_LANGUAGE="russian")
         directory.mkdir()
         for var in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME",
                     "XDG_RUNTIME_DIR", "TMPDIR", "HOME"):

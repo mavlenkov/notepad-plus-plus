@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 preview=$(cd -- "$(dirname -- "$0")/.." && pwd)
+export NPP_UI_CATALOGS="$preview/work/ui-languages.rcc" NPP_UI_LANGUAGE=${NPP_UI_LANGUAGE:-russian}
+python3 "$preview/ui-language-data.py"
 repo=$(dirname -- "$preview")
 engines="$preview/work/engines"
 mkdir -p -- "$preview/work/toolbar-check"

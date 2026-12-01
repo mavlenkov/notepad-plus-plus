@@ -1,0 +1,9 @@
+{
+  "app.title": "Notepad++ for Linux",
+  "document.untitled": "new %1",
+  "preferences.language-restart": "The interface language changes the next time you start the editor.",
+  "preferences.system-language": "System language",
+  "search.replace-failed": "Could not replace the text.",
+  "search.result-read-failed": "Could not read the line for the search results.",
+  "search.results-count": "Matches found: %1"
+}

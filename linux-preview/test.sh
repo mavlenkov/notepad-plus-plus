@@ -2,6 +2,7 @@
 set -euo pipefail
 preview=$(cd -- "$(dirname -- "$0")" && pwd)
 work="$preview/work"
+export NPP_UI_CATALOGS="$work/ui-languages.rcc" NPP_UI_LANGUAGE=russian
 "$preview/run.sh" --build-only
 export TMPDIR="$work/tmp"
 PREVIEW_BUILD_DIR="$work" rustc --edition=2024 --test "$preview/main.rs" -o "$work/core-tests"
@@ -10,6 +11,7 @@ python3 "$preview/tests/startup.py"
 "$preview/tests/documents.sh"
 "$preview/tests/documents.sh" line-sort
 "$preview/tests/documents.sh" column-editor
+"$preview/tests/documents.sh" ui-language
 "$preview/tests/documents.sh" find-history
 "$preview/tests/documents.sh" find-selection
 "$preview/tests/documents.sh" mark-dialog

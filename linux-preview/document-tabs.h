@@ -21,6 +21,9 @@
 #include <QTimer>
 #include <QToolButton>
 
+#include "../PowerEditor/src/menuCmdID.h"
+#include "ui-language.h"
+
 class DocumentTabs : public QTabWidget
 {
 public:
@@ -275,7 +278,13 @@ private:
 		void refresh()
 		{
 			const bool pinned = _tabs.isPinned(_page);
-			const auto label = _pin ? (pinned ? tr("Открепить Вкладку") : tr("Закрепить Вкладку")) : tr("Закрыть");
+			QString label;
+			if (!_pin)
+				label = NppUiLanguage::menu("TabBar", QString::number(IDM_FILE_CLOSE), QStringLiteral("Close"));
+			else if (pinned)
+				label = NppUiLanguage::menu("TabBar", QString::number(IDM_PINTAB) + "/alternativeName", QStringLiteral("Unpin Tab"));
+			else
+				label = NppUiLanguage::menu("TabBar", QString::number(IDM_PINTAB), QStringLiteral("Pin Tab"));
 			setAccessibleName(label);
 			setToolTip(label);
 			const bool available = !_pin || !_tabs._onlyPinned || pinned;
@@ -442,8 +451,8 @@ private:
 			auto *menu = new QMenu(this);
 			menu->setAttribute(Qt::WA_DeleteOnClose);
 			menu->setObjectName("tabDropMenu");
-			auto *move = menu->addAction(tr("Переместить в Другую Область"));
-			menu->addAction(tr("Дублировать в Другой Области"));
+			auto *move = menu->addAction(NppUiLanguage::menu("TabBar", QString::number(IDM_VIEW_GOTO_ANOTHER_VIEW), QStringLiteral("Move to Other View")));
+			menu->addAction(NppUiLanguage::menu("TabBar", QString::number(IDM_VIEW_CLONE_TO_ANOTHER_VIEW), QStringLiteral("Clone to Other View")));
 			connect(menu, &QMenu::triggered, this, [this, page, move](QAction *chosen) {
 				if (page && indexOf(page) >= 0 && transferRequested)
 					transferRequested(page, chosen != move);

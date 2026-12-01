@@ -12,34 +12,39 @@ public:
 	TabContext(DocumentTabs &tabs, UpstreamMenu &menus) : QMenu(&tabs), _tabs(tabs)
 	{
 		setObjectName("tabContext");
-		struct Entry { int command; const char *label, *group, *alternative; };
+		struct Entry { int command; const char *label; int group; const char *groupLabel; };
 		static constexpr Entry entries[]{
 #include "tab-context.inc"
 		};
-		QHash<QString, QMenu *> groups;
+		QHash<int, QMenu *> groups;
 		for (const auto &entry : entries)
 		{
 			QMenu *parent = this;
-			if (*entry.group)
+			if (entry.group >= 0)
 			{
-				const auto title = QString::fromUtf8(entry.group);
-				if (!groups.contains(title))
-					groups.insert(title, addMenu(title));
-				parent = groups.value(title);
+				parent = groups.value(entry.group);
+				if (!parent)
+				{
+					parent = addMenu(NppUiLanguage::menu("TabBar", QString::number(entry.group), QString::fromUtf8(entry.groupLabel)));
+					groups.insert(entry.group, parent);
+				}
 			}
 			if (!entry.command)
 			{
 				parent->addSeparator();
 				continue;
 			}
-			auto *item = parent->addAction(QString::fromUtf8(entry.label));
+			const auto key = QString::number(entry.command);
+			const auto label = NppUiLanguage::menu("TabBar", key, QString::fromUtf8(entry.label));
+			auto *item = parent->addAction(label);
 			if (entry.command == IDM_PINTAB)
 			{
 				item->setData(entry.command);
-				connect(this, &QMenu::aboutToShow, item, [this, item, entry] {
+				const auto unpin = NppUiLanguage::menu("TabBar", key + "/alternativeName", QStringLiteral("Unpin Tab"));
+				connect(this, &QMenu::aboutToShow, item, [this, item, label, unpin] {
 					const bool enabled = _tabs.pinEnabled();
 					item->setEnabled(enabled);
-					item->setText(QString::fromUtf8(enabled && _tabs.isPinned(_tabs.currentWidget()) ? entry.alternative : entry.label));
+					item->setText(enabled && _tabs.isPinned(_tabs.currentWidget()) ? unpin : label);
 				});
 				connect(item, &QAction::triggered, &_tabs, [this] {
 					auto *page = _tabs.currentWidget();
