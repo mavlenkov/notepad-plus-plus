@@ -76,6 +76,7 @@ mkdir -p -- "$work/tmp"
         "$preview/windows-dialog.h" -nt "$bridge" || "$preview/window-order.h" -nt "$bridge" ||
         "$preview/file-status.h" -nt "$bridge" || "$preview/file-status-preferences.h" -nt "$bridge" || "$preview/new-document-preferences.h" -nt "$bridge" ||
         "$preview/absent-files.h" -nt "$bridge" || "$preview/file-rename.h" -nt "$bridge" || "$preview/desktop-folders.h" -nt "$bridge" ||
+        "$preview/default-viewer.h" -nt "$bridge" ||
         "$preview/log-monitor.h" -nt "$bridge" || "$preview/encodings.h" -nt "$bridge" ||
         "$preview/encoding-detect.cpp" -nt "$bridge" || "$detector" -nt "$bridge" ||
         "$preview/session-store.h" -nt "$bridge" || "$preview/session-file.h" -nt "$bridge" || "$preview/session-view.h" -nt "$bridge" ||
@@ -91,10 +92,14 @@ mkdir -p -- "$work/tmp"
         # An edit during compilation must still be newer than the published output.
         touch -- "$started"
         pkg-config --cflags --libs Qt6Widgets Qt6Concurrent Qt6DBus > "$work/qt-widgets.flags"
+        if ! pkg-config --exists gio-2.0 && [[ -d "$work/pkgconfig" ]]; then
+            export PKG_CONFIG_PATH="${PKG_CONFIG_PATH:+$PKG_CONFIG_PATH:}$work/pkgconfig"
+        fi
+        pkg-config --cflags --libs gio-2.0 > "$work/gio.flags"
         c++ -std=c++17 -O1 -fPIC -shared -Wl,-z,defs -DSCINTILLA_QT=1 -DSCI_OWNREGEX \
             -I"$repo/scintilla/qt/ScintillaEditBase" -I"$repo/scintilla/include" \
             -I"$repo/scintilla/src" -I"$repo/lexilla/include" -I"$work" "$preview/window.cpp" "$preview/encoding-detect.cpp" "$tab_icons" "$detector" \
-            -L"$engines" -lScintillaEditBase -llexilla "@$work/qt-widgets.flags" \
+            -L"$engines" -lScintillaEditBase -llexilla "@$work/qt-widgets.flags" "@$work/gio.flags" \
             "-Wl,--enable-new-dtags,-rpath,\$ORIGIN/engines" -o "$bridge.new"
         touch -r "$started" -- "$bridge.new"
         mv -- "$bridge.new" "$bridge"
@@ -118,4 +123,5 @@ mkdir -p -- "$work/tmp"
 if [[ $# == 1 && $1 == --build-only ]]; then
     exit 0
 fi
+export NPP_PREVIEW_LAUNCHER="$preview/run.sh"
 exec "$work/npp-linux-preview" "$@"

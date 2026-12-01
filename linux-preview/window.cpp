@@ -71,6 +71,7 @@
 #include "bookmarks.h"
 #include "clipboard-history.h"
 #include "column-dialog.h"
+#include "default-viewer.h"
 #include "desktop-folders.h"
 #include "document-tabs.h"
 #include "document-list.h"
@@ -759,7 +760,8 @@ private:
 	void showMonitorError(DocumentPage *page, const char *error);
 	void queueFileCheck(bool applicationActivated = false);
 	void checkDocument(DocumentPage *page);
-	void refreshDiskActions();
+	void refreshDiskActions(bool recheckViewer = false);
+	QString _viewerPath;
 	QFileSystemWatcher _absentDirectory;
 	void updateReadOnlyActions(DocumentPage *page);
 	void applyReadOnly(DocumentPage *page);
@@ -2093,7 +2095,7 @@ bool PreviewWindow::reloadDocument(DocumentPage *page, const NppFileStatus::Obse
 	return true;
 }
 
-void PreviewWindow::refreshDiskActions()
+void PreviewWindow::refreshDiskActions(bool recheckViewer)
 {
 	auto *page = currentDocument();
 	const auto path = page && page->doc->source == Source::File ? page->doc->path : QString();
@@ -2102,6 +2104,12 @@ void PreviewWindow::refreshDiskActions()
 	_menus.command(IDM_FILE_DELETE)->setEnabled(exists || (!path.isEmpty() && file.isSymLink() && !file.isDir()));
 	for (int command : {IDM_FILE_OPEN_FOLDER, IDM_FILE_OPEN_CMD, IDM_FILE_CONTAININGFOLDERASWORKSPACE})
 		_menus.command(command)->setEnabled(exists);
+	const auto viewerPath = exists ? path : QString();
+	if (recheckViewer || viewerPath != _viewerPath)
+	{
+		_viewerPath = viewerPath;
+		_menus.command(IDM_FILE_OPEN_DEFAULT_VIEWER)->setEnabled(exists && NppDefaultViewer::available(path));
+	}
 	const QString previous = _absentDirectory.directories().value(0);
 	QString directory;
 	if (page && page->doc->unavailable)
@@ -3849,9 +3857,18 @@ PreviewWindow::PreviewWindow(Load load, Restore restore, Save save, Search searc
 	onCommand(IDM_FILE_SAVEAS, [this] { saveAs(currentDocument()); });
 	onCommand(IDM_FILE_RENAME, &PreviewWindow::renameDocument);
 	onCommand(IDM_FILE_DELETE, &PreviewWindow::trashDocument);
+	onCommand(IDM_FILE_OPEN_DEFAULT_VIEWER, [this] {
+		const auto *page = currentDocument();
+		if (!page || page->doc->source != Source::File)
+			return;
+		const QString path = page->doc->path;
+		if (const auto error = NppDefaultViewer::open(path))
+			showFileError(NppUiLanguage::commandCaption(IDM_FILE_OPEN_DEFAULT_VIEWER),
+				NppUiLanguage::port("file.viewer-open-failed").arg(error->code).arg(error->message), path);
+	})->setEnabled(false);
 	for (int command : {IDM_FILE_OPEN_FOLDER, IDM_FILE_OPEN_CMD})
 		onCommand(command, [this, command] { openContainingFolder(command); });
-	connect(qobject_cast<QMenu *>(_menus.command(IDM_FILE_OPEN_FOLDER)->parent()), &QMenu::aboutToShow, this, &PreviewWindow::refreshDiskActions);
+	connect(qobject_cast<QMenu *>(_menus.command(IDM_FILE_OPEN_FOLDER)->parent()), &QMenu::aboutToShow, this, [this] { refreshDiskActions(); });
 	onCommand(IDM_FILE_SAVECOPYAS, [this] {
 		auto *page = currentDocument();
 		const auto path = QFileDialog::getSaveFileName(this, NppUiLanguage::commandCaption(IDM_FILE_SAVECOPYAS), page->suggestedPath());
@@ -3873,8 +3890,10 @@ PreviewWindow::PreviewWindow(Load load, Restore restore, Save save, Search searc
 	_saveAllAction = onCommand(IDM_FILE_SAVEALL, &PreviewWindow::saveAll);
 	onCommand(IDM_FILE_CLOSE, [this] { closeTab(_tabs->currentIndex()); });
 	auto *reload = onCommand(IDM_FILE_RELOAD, &PreviewWindow::reloadFile);
-	connect(qobject_cast<QMenu *>(reload->parent()), &QMenu::aboutToShow, this, &PreviewWindow::refreshDiskActions);
-	connect(&_absentDirectory, &QFileSystemWatcher::directoryChanged, this, &PreviewWindow::refreshDiskActions);
+	// Desktop associations can change while a document stays open.
+	const auto refreshFileMenu = [this] { refreshDiskActions(true); };
+	connect(qobject_cast<QMenu *>(reload->parent()), &QMenu::aboutToShow, this, refreshFileMenu);
+	connect(&_absentDirectory, &QFileSystemWatcher::directoryChanged, this, [this] { refreshDiskActions(); });
 	for (int id : {IDM_FILE_CLOSEALL, IDM_FILE_CLOSEALL_BUT_CURRENT, IDM_FILE_CLOSEALL_TOLEFT,
 		IDM_FILE_CLOSEALL_TORIGHT, IDM_FILE_CLOSEALL_UNCHANGED, IDM_FILE_CLOSEALL_BUT_PINNED})
 		onCommand(id, [this, id] { closeGroup(id); });
@@ -3909,7 +3928,7 @@ PreviewWindow::PreviewWindow(Load load, Restore restore, Save save, Search searc
 		onCommand(id, [this, id] { NppBookmarks::execute(*currentDocument(), id); });
 	addTabMenu();
 	for (auto *view : _views)
-		connect(new TabContext(*view, _menus), &QMenu::aboutToShow, this, &PreviewWindow::refreshDiskActions);
+		connect(new TabContext(*view, _menus), &QMenu::aboutToShow, this, refreshFileMenu);
 	addDocumentListPanel();
 	addWorkspacePanel();
 	setAcceptDrops(true);

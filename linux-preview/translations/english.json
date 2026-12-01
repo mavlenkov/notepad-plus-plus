@@ -23,6 +23,7 @@
   "file.saved-language-error": "File saved. Could not switch syntax highlighting.",
   "file.terminal-open-failed": "Could not open a terminal in this folder.",
   "file.trash-needs-gio": "Moving files to the desktop trash requires the gio command.",
+  "file.viewer-open-failed": "Could not open the file in its default application (error %1).\n%2",
   "io.backup-utf8": "The backup contains invalid UTF-8.",
   "io.buffer-utf8": "The document contains invalid UTF-8 bytes.",
   "io.create-document": "Could not create the document in the editor.",

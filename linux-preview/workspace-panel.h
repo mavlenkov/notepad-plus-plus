@@ -15,6 +15,7 @@
 #include <QVBoxLayout>
 
 #include "../PowerEditor/src/WinControls/FileBrowser/fileBrowser_rc.h"
+#include "default-viewer.h"
 #include "desktop-folders.h"
 #include "ui-language.h"
 #include "workspace-tree.h"
@@ -190,7 +191,7 @@ private:
 			}
 			auto *action = _context->addAction(menuLabel(id));
 			action->setData(id);
-			action->setEnabled(id != IDM_FILEBROWSER_FINDINFILES && id != IDM_FILEBROWSER_SHELLEXECUTE && id != IDM_FILEBROWSER_POWERSHELLHERE);
+			action->setEnabled(id != IDM_FILEBROWSER_FINDINFILES && id != IDM_FILEBROWSER_POWERSHELLHERE);
 			connect(action, &QAction::triggered, this, [this, id, path, folder] { execute(id, path, folder); });
 		}
 		_context->popup(global);
@@ -204,6 +205,7 @@ private:
 			case IDM_FILEBROWSER_REMOVEALLROOTS: _tree->clearRoots(); break;
 			case IDM_FILEBROWSER_REMOVEROOTFOLDER: _tree->removeRoot(path); break;
 			case IDM_FILEBROWSER_OPENINNPP: open(path); break;
+			case IDM_FILEBROWSER_SHELLEXECUTE: NppDefaultViewer::open(path, NppDefaultViewer::Source::Workspace); break;
 			case IDM_FILEBROWSER_COPYPATH: QApplication::clipboard()->setText(path); break;
 			case IDM_FILEBROWSER_COPYFILENAME: QApplication::clipboard()->setText(QFileInfo(path).fileName()); break;
 			case IDM_FILEBROWSER_EXPLORERHERE:
