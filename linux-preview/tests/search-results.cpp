@@ -48,7 +48,7 @@ void collect(void *ctx, const SearchHit *hit)
 Matches scan(ScintillaEditBase &editor, unsigned mode, unsigned flags, const char *pattern)
 {
 	Matches hits;
-	const auto *error = test_enumerator()(&editor, mode, flags, pattern, &hits, collect);
+	const auto *error = test_enumerator()(&editor, mode, flags, pattern, MatchDetails::LineExcerpt, &hits, collect);
 	if (error)
 		throw std::runtime_error(error);
 	return hits;
@@ -93,7 +93,7 @@ void testEngine()
 	check(tail[0].hit.start == 1500000, "full-document position lost");
 
 	Matches none;
-	check(test_enumerator()(&editor, 2, 4, "([", &none, collect) != nullptr && none.empty(), "invalid regex did not fail atomically");
+	check(test_enumerator()(&editor, 2, 4, "([", MatchDetails::LineExcerpt, &none, collect) != nullptr && none.empty(), "invalid regex did not fail atomically");
 	intptr_t count = 7;
 	check(QString::fromUtf8(test_action(&editor, 3, 2, "([", &count)).contains("Недопустимое") && count == -1, "invalid regex error contract");
 	editor.send(SCI_SETREADONLY, 1);
@@ -125,7 +125,7 @@ void testDock()
 	auto feed = [&](QWidget *widget, const QString &name, const QString &file, const QByteArray &content) {
 		text(editor, content);
 		dock.beginFile(widget, name, file);
-		check(!test_enumerator()(&editor, 0, 4, "кот", &dock, SearchResults::receive), "native scan failed");
+		check(!test_enumerator()(&editor, 0, 4, "кот", MatchDetails::LineExcerpt, &dock, SearchResults::receive), "native scan failed");
 	};
 	dock.beginSearch("кот");
 	feed(&first,"Первый.txt","/fixtures/Первый.txt","кот кот");
@@ -152,7 +152,7 @@ void testDock()
 	check(start == 7 && end == 13, "double click not delivered");
 	dock.beginSearch("[");
 	dock.beginFile(&first,"Первый.txt","/fixtures/Первый.txt");
-	check(test_enumerator()(&editor, 2, 4, "[", &dock, SearchResults::receive), "regex error unavailable");
+	check(test_enumerator()(&editor, 2, 4, "[", MatchDetails::LineExcerpt, &dock, SearchResults::receive), "regex error unavailable");
 	dock.discardSearch();
 	check(model->rowCount() == 1 && dock.finishSearch(1) == 0, "failed search polluted history");
 	dock.beginSearch("missing");

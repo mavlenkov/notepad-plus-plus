@@ -2,6 +2,7 @@
 
 #include <functional>
 #include <initializer_list>
+#include <optional>
 #include <utility>
 
 #include <QAbstractItemView>
@@ -31,14 +32,21 @@
 class FindDialog : public QDialog
 {
 public:
-	enum class Action : unsigned { Next, Previous, Replace, ReplaceAll, Count, ReplaceAllOpen, FindAllCurrent, FindAllOpen };
+	enum class Action : unsigned { Next, Previous, Replace, ReplaceAll, Count, ReplaceAllOpen, FindAllCurrent, FindAllOpen, MarkAll, ClearMarks, CopyMarked };
 	enum class Query { Field, Last };
 	enum class Mode : unsigned { Normal, Extended, Regex };
-	enum Flag : unsigned { WholeWord = 1, MatchCase = 2, Wrap = 4, DotNewline = 8, InSelection = 16, Backwards = 32 };
-	using Handler = std::function<QString(Action, Mode, unsigned, const QString &, const QString &)>;
+	enum Flag : unsigned { WholeWord = 1, MatchCase = 2, Wrap = 4, DotNewline = 8, InSelection = 16, Backwards = 32, BookmarkLine = 64, PurgeMarks = 128 };
+	using Handler = std::function<QString(Action, Mode, unsigned, const QString &, const QString &, QString &hint)>;
 
-	FindDialog(QWidget *owner, Handler handler, std::function<void()> focusEditor, std::function<bool()> hasSelection, QSettings *prefs = nullptr);
-	void showTab(bool replace, const QString &selectedText = {});
+	FindDialog(QWidget *owner, Handler handler, std::function<void()> focusEditor, std::function<qsizetype()> selectedCharacters, QSettings *prefs = nullptr);
+	void showTab(bool replace, const QString &selectedText = {}, std::optional<qsizetype> initialSelection = {})
+	{
+		showPage(replace ? ReplaceTab : FindTab, selectedText, initialSelection);
+	}
+	void showMark(const QString &selectedText = {}, std::optional<qsizetype> initialSelection = {})
+	{
+		showPage(MarkTab, selectedText, initialSelection);
+	}
 	void repeat(bool backwards, Query query = Query::Field);
 
 protected:
@@ -47,10 +55,15 @@ protected:
 	bool eventFilter(QObject *receiver, QEvent *event) override;
 
 private:
+	enum Tab { FindTab, ReplaceTab, MarkTab = 4 };
 	Handler _handler;
 	QString _lastSearch;
 	std::function<void()> _focusEditor;
-	std::function<bool()> _hasSelection;
+	std::function<qsizetype()> _selectedCharacters;
+	std::optional<qsizetype> _openingSelection;
+	bool _pendingOpeningActivation = false;
+	int _selectionThreshold = 1024;
+	bool _scopeLost = false;
 	QTabBar *_tabs;
 	QGridLayout *_body;
 	FindHistoryField *_find;
@@ -67,6 +80,13 @@ private:
 	QPushButton *_findAllOpen;
 	QPushButton *_replaceAllOpen;
 	QCheckBox *_confirmAll;
+	QWidget *_markPanel;
+	QGridLayout *_markButtons;
+	QPushButton *_markAll;
+	QPushButton *_copyMarked;
+	QPushButton *_close;
+	QCheckBox *_bookmarkLine;
+	QCheckBox *_purgeMarks;
 	QCheckBox *_inSelection = nullptr;
 	QCheckBox *_backwards;
 	QCheckBox *_wholeWord;
@@ -84,17 +104,22 @@ private:
 	void bindPreferences(QSettings &prefs, QRadioButton *normal);
 	QPushButton *makeButton(const QString &text);
 	void setTab(int index);
+	void showPage(int index, const QString &selectedText, std::optional<qsizetype> initialSelection);
+	void selectPage(int index);
+	void cyclePage(int direction);
 	void updateMode();
-	void updateSelection();
+	void updateSelection(bool activated = false);
+	void setStatus(const QString &message = {}, const QString &hint = {}, bool markResult = false);
 	void updateOpacity();
 	void findByDirection();
 	void run(Action action, Query query = Query::Field);
 };
 
 inline FindDialog::FindDialog(QWidget *owner, Handler handler, std::function<void()> focusEditor,
-	std::function<bool()> hasSelection, QSettings *prefs) : QDialog(owner), _handler(std::move(handler)),
-	_focusEditor(std::move(focusEditor)), _hasSelection(std::move(hasSelection))
+	std::function<qsizetype()> selectedCharacters, QSettings *prefs) : QDialog(owner), _handler(std::move(handler)),
+	_focusEditor(std::move(focusEditor)), _selectedCharacters(std::move(selectedCharacters))
 {
+	setObjectName("findDialog");
 	setWindowFlag(Qt::WindowContextHelpButtonHint, false);
 	setSizeGripEnabled(true);
 	auto *outer = new QVBoxLayout(this);
@@ -103,8 +128,9 @@ inline FindDialog::FindDialog(QWidget *owner, Handler handler, std::function<voi
 	_tabs->setExpanding(false);
 	_tabs->addTab(tr("Найти"));
 	_tabs->addTab(tr("Замена"));
-	for (const auto &name : { tr("Найти в файлах"), tr("Найти в Проектах"), tr("Пометки") })
+	for (const auto &name : { tr("Найти в файлах"), tr("Найти в Проектах") })
 		_tabs->setTabEnabled(_tabs->addTab(name), false);
+	_tabs->addTab(tr("Пометки"));
 	outer->addWidget(_tabs);
 	auto *panel = new QFrame(this);
 	panel->setFrameShape(QFrame::StyledPanel);
@@ -175,20 +201,49 @@ inline FindDialog::FindDialog(QWidget *owner, Handler handler, std::function<voi
 	_body->addWidget(_replaceAll, 2, 4);
 	_body->addWidget(_findAllOpen, 3, 4);
 	_body->addWidget(_replaceAllOpen, 3, 4);
-	auto *close = makeButton(tr("За&крыть"));
-	_body->addWidget(close, 4, 4, Qt::AlignTop);
+	_markPanel = new QWidget(panel);
+	_markButtons = new QGridLayout(_markPanel);
+	_markButtons->setContentsMargins(0, 0, 0, 0);
+	_markButtons->setVerticalSpacing(2);
+	auto *scopeFrame = new QGroupBox(_markPanel);
+	scopeFrame->setAttribute(Qt::WA_TransparentForMouseEvents);
+	_markButtons->addWidget(scopeFrame, 0, 0, 4, 4);
+	_markButtons->setColumnMinimumWidth(0, 3);
+	_markButtons->setColumnMinimumWidth(3, 3);
+	_markButtons->setRowMinimumHeight(0, 2);
+	_markButtons->setRowMinimumHeight(3, 2);
+	_markAll = makeButton(tr("&Пометить все"));
+	auto *clearMarks = makeButton(tr("&Убрать все"));
+	_copyMarked = makeButton(tr("&Коп. Помеченный Текст"));
+	_markAll->setObjectName("markAll");
+	clearMarks->setObjectName("clearMarks");
+	_copyMarked->setObjectName("copyMarked");
+	_markButtons->addWidget(_markAll, 1, 2);
+	_markButtons->addWidget(clearMarks, 2, 2);
+	_markButtons->addWidget(_copyMarked, 4, 2);
+	for (auto *button : {_markAll, clearMarks, _copyMarked})
+		button->setFixedHeight(fontMetrics().height() + 8);
+	scopeFrame->lower();
+	_body->addWidget(_markPanel, 1, 0, 4, 5, Qt::AlignRight | Qt::AlignTop);
+	_close = makeButton(tr("За&крыть"));
 
 	_inSelection = new QCheckBox(tr("В выделенном"), this);
+	_inSelection->setObjectName("inSelection");
+	_markButtons->setColumnMinimumWidth(1, _inSelection->sizeHint().width() + fontMetrics().horizontalAdvance(QLatin1Char('0')) * 7);
 	_body->addWidget(_inSelection, 1, 2, 1, 2, Qt::AlignRight);
 	auto *options = new QVBoxLayout;
 	options->setSpacing(2);
+	_bookmarkLine = new QCheckBox(tr("Помечать &Закладкой"), this);
+	_bookmarkLine->setObjectName("bookmarkLine");
+	_purgeMarks = new QCheckBox(tr("Убирать предыдущие Пометки"), this);
+	_purgeMarks->setObjectName("purgeMarks");
 	_backwards = new QCheckBox(tr("О&братное направление поиска"), this);
 	_wholeWord = new QCheckBox(tr("То&лько целые слова"), this);
 	_matchCase = new QCheckBox(tr("Учитывать &регистр"), this);
 	_wrap = new QCheckBox(tr("За&циклить поиск"), this);
 	_wrap->setChecked(true);
 	options->addStretch();
-	for (auto *check : { _backwards, _wholeWord, _matchCase, _wrap })
+	for (auto *check : { _bookmarkLine, _purgeMarks, _backwards, _wholeWord, _matchCase, _wrap })
 		options->addWidget(check, 0, Qt::AlignLeft);
 	_body->addLayout(options, 2, 0, 3, 2);
 
@@ -225,6 +280,7 @@ inline FindDialog::FindDialog(QWidget *owner, Handler handler, std::function<voi
 	_body->setRowStretch(4, 1);
 
 	_status = new QLabel(this);
+	_status->setObjectName("findStatus");
 	_status->setTextFormat(Qt::PlainText);
 	_status->setWordWrap(true);
 	_status->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Minimum);
@@ -233,7 +289,7 @@ inline FindDialog::FindDialog(QWidget *owner, Handler handler, std::function<voi
 
 	connect(_tabs, &QTabBar::currentChanged, this, &FindDialog::setTab);
 	connect(_twoDirections, &QCheckBox::toggled, this, [this](bool split) {
-		_previous->setVisible(split);
+		_previous->setVisible(split && _tabs->currentIndex() != MarkTab);
 		_next->setText(split ? tr("▼ &Найти Далее") : tr("&Найти Далее"));
 	});
 	connect(_next, &QPushButton::clicked, this, &FindDialog::findByDirection);
@@ -244,15 +300,22 @@ inline FindDialog::FindDialog(QWidget *owner, Handler handler, std::function<voi
 	connect(_findAllCurrent, &QPushButton::clicked, this, [this] { run(Action::FindAllCurrent); });
 	connect(_findAllOpen, &QPushButton::clicked, this, [this] { run(Action::FindAllOpen); });
 	connect(_replaceAllOpen, &QPushButton::clicked, this, [this] { run(Action::ReplaceAllOpen); });
-	connect(close, &QPushButton::clicked, this, &FindDialog::reject);
+	connect(_markAll, &QPushButton::clicked, this, [this] { run(Action::MarkAll); });
+	connect(clearMarks, &QPushButton::clicked, this, [this] { run(Action::ClearMarks); });
+	connect(_copyMarked, &QPushButton::clicked, this, [this] { run(Action::CopyMarked); });
+	connect(_inSelection, &QCheckBox::clicked, this, [this] { _scopeLost = false; });
+	connect(_close, &QPushButton::clicked, this, &FindDialog::reject);
 	connect(_regex, &QRadioButton::toggled, this, &FindDialog::updateMode);
 	connect(_transparency, &QGroupBox::toggled, this, &FindDialog::updateOpacity);
 	connect(_always, &QRadioButton::toggled, this, &FindDialog::updateOpacity);
 	connect(_opacity, &QSlider::valueChanged, this, &FindDialog::updateOpacity);
-	new QShortcut(QKeySequence(Qt::CTRL | Qt::Key_F), this, [this] { showTab(false); });
-	new QShortcut(QKeySequence(Qt::CTRL | Qt::Key_H), this, [this] { showTab(true); });
-	new QShortcut(QKeySequence(Qt::Key_F3), this, [this] { repeat(false); });
-	new QShortcut(QKeySequence(Qt::SHIFT | Qt::Key_F3), this, [this] { repeat(true); });
+	new QShortcut(QKeySequence(Qt::CTRL | Qt::Key_F), this, [this] { selectPage(FindTab); });
+	new QShortcut(QKeySequence(Qt::CTRL | Qt::Key_H), this, [this] { selectPage(ReplaceTab); });
+	new QShortcut(QKeySequence(Qt::CTRL | Qt::Key_M), this, [this] { selectPage(MarkTab); });
+	new QShortcut(QKeySequence(Qt::CTRL | Qt::Key_Tab), this, [this] { cyclePage(1); });
+	new QShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_Tab), this, [this] { cyclePage(-1); });
+	new QShortcut(QKeySequence(Qt::Key_F3), this, [this] { if (_tabs->currentIndex() != MarkTab) repeat(false); });
+	new QShortcut(QKeySequence(Qt::SHIFT | Qt::Key_F3), this, [this] { if (_tabs->currentIndex() != MarkTab) repeat(true); });
 	_previous->hide();
 	if (prefs)
 		bindPreferences(*prefs, normal);
@@ -274,6 +337,7 @@ inline FindHistoryField *FindDialog::makeField(const QString &name, QSettings *p
 
 inline void FindDialog::bindPreferences(QSettings &prefs, QRadioButton *normal)
 {
+	_selectionThreshold = qBound(0, prefs.value("Search/inSelectionAutocheckThreshold", 1024).toInt(), 1024);
 	auto bindCheck = [this, &prefs](QAbstractButton *button, const char *key) {
 		button->setChecked(prefs.value(key, button->isChecked()).toBool());
 		connect(button, &QAbstractButton::toggled, this, [&prefs, key](bool checked) { prefs.setValue(key, checked); });
@@ -285,6 +349,8 @@ inline void FindDialog::bindPreferences(QSettings &prefs, QRadioButton *normal)
 	bindCheck(_dotNewline, "Search/DotMatchesNewline");
 	bindCheck(_twoDirections, "Search/TwoButtons");
 	bindCheck(_confirmAll, "Search/ConfirmReplaceAllOpen");
+	bindCheck(_bookmarkLine, "Search/BookmarkLine");
+	bindCheck(_purgeMarks, "Search/Purge");
 	const auto mode = prefs.value("Search/Mode", 0).toInt();
 	(mode == 2 ? _regex : mode == 1 ? _extended : normal)->setChecked(true);
 	for (auto *radio : {normal, _extended, _regex})
@@ -314,31 +380,86 @@ inline QPushButton *FindDialog::makeButton(const QString &text)
 
 inline void FindDialog::setTab(int index)
 {
-	const bool replacing = index == 1;
+	const bool replacing = index == ReplaceTab;
+	const bool marking = index == MarkTab;
 	setWindowTitle(_tabs->tabText(index));
 	for (auto *widget : std::initializer_list<QWidget *>{ _replacementLabel, _replacement, _swap,
 		_replace, _replaceAll, _replaceAllOpen, _confirmAll })
 		widget->setVisible(replacing);
 	for (auto *widget : { _count, _findAllCurrent, _findAllOpen })
-		widget->setVisible(!replacing);
+		widget->setVisible(index == FindTab);
+	_markPanel->setVisible(marking);
+	// The left options and right buttons share these rows; leave room for both
+	// without adding the full button panel to the search field's column widths.
+	_body->parentWidget()->setMinimumWidth(marking ? _markPanel->sizeHint().width()
+		+ qMax(_backwards->sizeHint().width(), _purgeMarks->sizeHint().width()) + 24 : 0);
+	_bookmarkLine->setVisible(marking);
+	_purgeMarks->setVisible(marking);
+	_next->setVisible(!marking);
+	_previous->setVisible(!marking && _twoDirections->isChecked());
+	_twoDirections->setVisible(!marking);
+	(marking ? _markAll : _next)->setDefault(true);
 	_body->removeWidget(_inSelection);
-	_body->addWidget(_inSelection, replacing ? 2 : 1, 2, 1, 2, Qt::AlignRight);
+	_markButtons->removeWidget(_inSelection);
+	_body->removeWidget(_close);
+	_markButtons->removeWidget(_close);
+	if (marking)
+	{
+		_markButtons->addWidget(_inSelection, 1, 1, 2, 1, Qt::AlignLeft | Qt::AlignVCenter);
+		_close->setFixedHeight(_markAll->height());
+		_markButtons->addWidget(_close, 5, 2);
+	}
+	else
+	{
+		_body->addWidget(_inSelection, replacing ? 2 : 1, 2, 1, 2, Qt::AlignRight);
+		_close->setMinimumHeight(0);
+		_close->setMaximumHeight(QWIDGETSIZE_MAX);
+		_body->addWidget(_close, 4, 4, Qt::AlignTop);
+	}
+	_inSelection->show();
+	_close->show();
 	_body->activate();
-	_status->clear();
+	setStatus();
 }
 
-inline void FindDialog::showTab(bool replace, const QString &selectedText)
+inline void FindDialog::showPage(int index, const QString &selectedText, std::optional<qsizetype> initialSelection)
 {
-	_tabs->setCurrentIndex(replace ? 1 : 0);
+	_openingSelection = initialSelection ? *initialSelection : _selectedCharacters();
+	_pendingOpeningActivation = !isActiveWindow();
+	_tabs->setCurrentIndex(index);
 	if (!selectedText.isEmpty() && selectedText.size() <= 2048 && selectedText.toUcs4().size() <= 1024)
 		_find->setEditText(selectedText);
-	updateSelection();
-	_status->clear();
+	updateSelection(true);
+	if (!isVisible())
+		_scopeLost = false;
+	setStatus();
 	show();
 	raise();
 	activateWindow();
 	_find->setFocus();
 	_find->lineEdit()->selectAll();
+}
+
+inline void FindDialog::selectPage(int index)
+{
+	if (_tabs->currentIndex() != index)
+		_tabs->setCurrentIndex(index);
+	else
+	{
+		// Repeating the current page's shortcut recentres the native dialog.
+		auto frame = frameGeometry();
+		frame.moveCenter(parentWidget()->mapToGlobal(parentWidget()->rect().center()));
+		move(frame.topLeft());
+	}
+}
+
+inline void FindDialog::cyclePage(int direction)
+{
+	int index = _tabs->currentIndex();
+	do
+		index = (index + direction + _tabs->count()) % _tabs->count();
+	while (!_tabs->isTabEnabled(index));
+	_tabs->setCurrentIndex(index);
 }
 
 inline void FindDialog::updateMode()
@@ -356,11 +477,33 @@ inline void FindDialog::updateMode()
 	_dotNewline->setEnabled(regex);
 }
 
-inline void FindDialog::updateSelection()
+inline void FindDialog::updateSelection(bool activated)
 {
-	// Keep an explicitly selected scope until its next use, even when the user
-	// switches documents while this modeless window is open.
-	_inSelection->setEnabled(_hasSelection() || _inSelection->isChecked());
+	// Opening a dialog can select the word under the caret to fill "Find what".
+	// Only a selection that existed before that can be the initial search scope.
+	const auto current = _selectedCharacters();
+	const auto length = _openingSelection ? qMin(*_openingSelection, current) : current;
+	const bool wasChecked = _inSelection->isChecked();
+	if (_selectionThreshold && (activated || !length))
+		_inSelection->setChecked(length >= _selectionThreshold);
+	_inSelection->setEnabled(length > 0);
+	if (wasChecked && (!length || !_inSelection->isChecked()))
+		_scopeLost = true;
+}
+
+inline void FindDialog::setStatus(const QString &message, const QString &hint, bool markResult)
+{
+	auto colors = palette();
+	if (markResult && !message.isEmpty())
+	{
+		const bool dark = colors.color(QPalette::Window).lightness() < 128;
+		const bool success = message.startsWith(tr("Пометки:"));
+		colors.setColor(QPalette::WindowText, success ? (dark ? QColor(116, 174, 255) : QColor(Qt::blue))
+			: (dark ? QColor(255, 137, 137) : QColor(180, 0, 0)));
+	}
+	_status->setPalette(colors);
+	_status->setText(message);
+	_status->setToolTip(hint);
 }
 
 inline void FindDialog::updateOpacity()
@@ -376,13 +519,24 @@ inline void FindDialog::changeEvent(QEvent *event)
 	{
 		updateOpacity();
 		if (isActiveWindow())
-			updateSelection();
+		{
+			// showPage has already applied the opening scope. A queued activation
+			// must not undo a checkbox the user has just clicked.
+			if (!_openingSelection)
+				updateSelection(true);
+			_pendingOpeningActivation = false;
+		}
+		else if (!_pendingOpeningActivation)
+			_openingSelection.reset();
 	}
 }
 
 inline void FindDialog::reject()
 {
-	_status->clear();
+	_openingSelection.reset();
+	_pendingOpeningActivation = false;
+	_scopeLost = false;
+	setStatus();
 	QDialog::reject();
 	parentWidget()->activateWindow();
 	_focusEditor();
@@ -396,7 +550,10 @@ inline bool FindDialog::eventFilter(QObject *receiver, QEvent *event)
 		if ((key->key() == Qt::Key_Return || key->key() == Qt::Key_Enter)
 			&& !_find->view()->isVisible() && !_replacement->view()->isVisible())
 		{
-			findByDirection();
+			if (_tabs->currentIndex() == MarkTab)
+				run(Action::MarkAll);
+			else
+				findByDirection();
 			return true;
 		}
 	}
@@ -435,16 +592,17 @@ inline void FindDialog::run(Action action, Query query)
 			QMessageBox::Ok | QMessageBox::Cancel, QMessageBox::Cancel) != QMessageBox::Ok)
 		return;
 	const auto replacement = _replacement->currentText();
-	if (query == Query::Field)
+	const bool usesPattern = action != Action::ClearMarks && action != Action::CopyMarked;
+	if (query == Query::Field && usesPattern)
 	{
 		_find->remember();
 		_lastSearch = pattern;
 		if (action == Action::Replace || action == Action::ReplaceAll || action == Action::ReplaceAllOpen)
 			_replacement->remember();
 	}
-	if (pattern.isEmpty())
+	if (pattern.isEmpty() && usesPattern && action != Action::MarkAll)
 	{
-		_status->setText(action == Action::Count ? tr("Подсчёт: 0 совпадений") : QString());
+		setStatus(action == Action::Count ? tr("Подсчёт: 0 совпадений") : QString());
 		return;
 	}
 	Mode mode = Mode::Normal;
@@ -463,18 +621,33 @@ inline void FindDialog::run(Action action, Query query)
 		flags |= DotNewline;
 	if (_backwards->isChecked())
 		flags |= Backwards;
-	if ((action == Action::Count || action == Action::ReplaceAll || action == Action::FindAllCurrent) && _inSelection->isChecked())
+	if (action == Action::MarkAll || action == Action::ClearMarks)
 	{
-		// A modeless dialog can outlive the selection or document it previously showed.
-		if (!_hasSelection())
+		if (_bookmarkLine->isChecked())
+			flags |= BookmarkLine;
+		if (action == Action::MarkAll && _purgeMarks->isChecked())
+			flags |= PurgeMarks;
+	}
+	if (action == Action::Count || action == Action::ReplaceAll || action == Action::FindAllCurrent
+		|| action == Action::MarkAll || action == Action::ClearMarks)
+	{
+		// An activation can change the checkbox while the user clicks an action.
+		// Let them review the changed scope before operating on the whole document.
+		if (_scopeLost || (_inSelection->isChecked() && !_selectedCharacters()))
 		{
-			_inSelection->setChecked(false);
 			updateSelection();
-			_status->setText(tr("Нет выделенного текста. Проверь область поиска."));
+			if (!_inSelection->isEnabled())
+				_inSelection->setChecked(false);
+			_scopeLost = false;
+			setStatus(tr("Состояние флажка «В выделенном» изменилось. Проверь условие поиска перед выполнением действия."));
 			return;
 		}
-		flags |= InSelection;
+		if (_inSelection->isChecked() && _inSelection->isEnabled())
+			flags |= InSelection;
 	}
-	_status->setText(_handler(action, mode, flags, pattern, replacement));
+	QString hint;
+	const auto message = _handler(action, mode, flags, pattern, replacement, hint);
+	if (action != Action::CopyMarked)
+		setStatus(message, hint, action == Action::MarkAll);
 	updateSelection();
 }

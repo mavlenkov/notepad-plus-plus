@@ -6,6 +6,7 @@ use std::ptr;
 // The buffer is borrowed only for the synchronous callback. Offsets and lengths
 // use Scintilla's UTF-8 bytes, regardless of the document's on-disk encoding.
 #[repr(C)]
+#[derive(Default)]
 pub(super) struct SearchHit {
     pub start: isize,
     pub end: isize,
@@ -19,7 +20,7 @@ pub(super) struct SearchHit {
 
 pub(super) type Receive = extern "C" fn(*mut c_void, *const SearchHit);
 pub(super) type FindMatches =
-    extern "C" fn(View, u32, u32, *const c_char, *mut c_void, Receive) -> *const c_char;
+    extern "C" fn(View, u32, u32, *const c_char, bool, *mut c_void, Receive) -> *const c_char;
 
 fn report(
     view: View,
@@ -70,12 +71,23 @@ pub(super) extern "C" fn enumerate(
     mode: u32,
     options: u32,
     pattern: *const c_char,
+    include_excerpt: bool,
     context: *mut c_void,
     receive: Receive,
 ) -> *const c_char {
     let pattern = unsafe { CStr::from_ptr(pattern) };
     match search::for_each_match(view, mode, options, pattern, |found| {
-        report(view, found, context, receive)
+        if include_excerpt {
+            report(view, found, context, receive)
+        } else {
+            let hit = SearchHit {
+                start: found.start,
+                end: found.end,
+                ..SearchHit::default()
+            };
+            receive(context, &hit);
+            Ok(())
+        }
     }) {
         Ok(()) => ptr::null(),
         Err(error) => error.as_ptr(),

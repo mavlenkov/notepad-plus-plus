@@ -52,14 +52,14 @@ mkdir -p -- "$work/tmp"
         "$preview/bookmarks.h" -nt "$bridge" || "$preview/editor-status.h" -nt "$bridge" || "$preview/folding.h" -nt "$bridge" || "$preview/recent-files.h" -nt "$bridge" || "$repo/PowerEditor/src/rgba_icons.h" -nt "$bridge" ||
         "$preview/navigation.h" -nt "$bridge" || "$preview/editor-toolbar.h" -nt "$bridge" || "$work/toolbar-data.inc" -nt "$bridge" || "$preview/edit-commands.h" -nt "$bridge" ||
         "$preview/line-sort.h" -nt "$bridge" || "$preview/locale-sort.h" -nt "$bridge" ||
-        "$preview/column-edit.h" -nt "$bridge" || "$preview/column-dialog.h" -nt "$bridge" ||
+        "$preview/column-edit.h" -nt "$bridge" || "$preview/column-dialog.h" -nt "$bridge" || "$preview/mark.h" -nt "$bridge" ||
         "$preview/languages.h" -nt "$bridge" || "$work/language-data.inc" -nt "$bridge" ||
         "$preview/upstream-menu.h" -nt "$bridge" || "$preview/tab-context.h" -nt "$bridge" || "$work/tab-context.inc" -nt "$bridge" || "$menu_data" -nt "$bridge" || "$repo/PowerEditor/src/menuCmdID.h" -nt "$bridge" ||
-        "$tab_icons" -nt "$bridge" || "$scih" -nt "$bridge" || "$lexh" -nt "$bridge" || "$0" -nt "$bridge" ]]; then
+        "$tab_icons" -nt "$bridge" || "$scih" -nt "$bridge" || "$boosth" -nt "$bridge" || "$lexh" -nt "$bridge" || "$0" -nt "$bridge" ]]; then
         # An edit during compilation must still be newer than the published output.
         touch -- "$started"
         pkg-config --cflags --libs Qt6Widgets > "$work/qt-widgets.flags"
-        c++ -std=c++17 -O1 -fPIC -shared -Wl,-z,defs -DSCINTILLA_QT=1 \
+        c++ -std=c++17 -O1 -fPIC -shared -Wl,-z,defs -DSCINTILLA_QT=1 -DSCI_OWNREGEX \
             -I"$repo/scintilla/qt/ScintillaEditBase" -I"$repo/scintilla/include" \
             -I"$repo/scintilla/src" -I"$repo/lexilla/include" -I"$work" "$preview/window.cpp" "$tab_icons" \
             -L"$engines" -lScintillaEditBase -llexilla "@$work/qt-widgets.flags" \

@@ -29,7 +29,8 @@ struct SearchHit
 	unsigned clipped;  // left and right excerpt boundaries, respectively
 };
 
-using FindMatches = const char *(*)(void *, unsigned, unsigned, const char *, void *, void (*)(void *, const SearchHit *));
+enum class MatchDetails : bool { Offsets, LineExcerpt };
+using FindMatches = const char *(*)(void *, unsigned, unsigned, const char *, MatchDetails, void *, void (*)(void *, const SearchHit *));
 
 namespace SearchResultData
 {

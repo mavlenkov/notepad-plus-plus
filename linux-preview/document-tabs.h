@@ -206,10 +206,10 @@ protected:
 			return false;
 		if (target->window() != window())
 		{
-			// Find/Replace is a modeless window owned by the editor. Keep using the
-			// last active view when its text field or the docked search results have focus.
+			// The Find dialog has its own Ctrl+Tab cycle through search modes.
 			const auto *dialog = qobject_cast<QDialog *>(target->window());
-			if (!dialog || dialog->isModal() || !dialog->parentWidget() || dialog->parentWidget()->window() != window())
+			if (!dialog || dialog->objectName() == "findDialog" || dialog->isModal() ||
+				!dialog->parentWidget() || dialog->parentWidget()->window() != window())
 				return false;
 		}
 

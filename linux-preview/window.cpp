@@ -2,6 +2,7 @@
 #include <array>
 #include <limits>
 #include <memory>
+#include <string>
 #include <utility>
 #include <sys/stat.h>
 
@@ -55,6 +56,7 @@
 #include "languages.h"
 #include "line-sort.h"
 #include "locale-sort.h"
+#include "mark.h"
 #include "navigation.h"
 #include "recent-files.h"
 #include "search-results.h"
@@ -66,6 +68,7 @@
 #include "view-options.h"
 #include "upstream-menu.h"
 #include "ScintillaEditBase.h"
+#include "BoostRegexSearch.h"
 #include "SciLexer.h"
 #include "ILexer.h"
 #include "ILoader.h"
@@ -400,6 +403,7 @@ private:
 	void addEditMenu();
 	void addSearchMenu();
 	QString findAll(const QByteArray &needle, unsigned mode, unsigned flags, bool allDocuments);
+	QString markAll(const QByteArray &needle, unsigned mode, unsigned flags, QString &hint);
 	void addTabMenu();
 	void setTabColour(DocumentPage *page, int colour);
 	void addDocumentList(QMenu *menu, bool numbered);
@@ -985,6 +989,7 @@ void PreviewWindow::preparePage(DocumentPage &page)
 	page.send(SCI_SETMOUSESELECTIONRECTANGULARSWITCH, true);
 	page.send(SCI_SETUNDOSELECTIONHISTORY, SC_UNDO_SELECTION_HISTORY_ENABLED | SC_UNDO_SELECTION_HISTORY_SCROLL);
 	NppBookmarks::install(page, qobject_cast<QMenu *>(_menus.command(IDM_SEARCH_TOGGLE_BOOKMARK)->parent()));
+	NppMark::configure(page);
 	NppFolding::install(page);
 }
 
@@ -1543,6 +1548,8 @@ void PreviewWindow::changeEvent(QEvent *event)
 	QMainWindow::changeEvent(event);
 	if (event->type() == QEvent::PaletteChange)
 		QTimer::singleShot(0, this, [this] {
+			for (auto *editor : allPages())
+				NppMark::configure(*editor);
 			for (auto *page : uniqueDocuments())
 				updateCaption(page, page->isDirty());
 		});
@@ -1824,7 +1831,7 @@ QString PreviewWindow::findAll(const QByteArray &needle, unsigned mode, unsigned
 	for (auto *page : files)
 	{
 		_results->beginFile(page, page->doc->path.isEmpty() ? page->name() : page->doc->path, page->doc->path);
-		if (auto *error = _matches(page, mode, flags, needle.constData(), _results, &SearchResults::receive))
+		if (auto *error = _matches(page, mode, flags, needle.constData(), MatchDetails::LineExcerpt, _results, &SearchResults::receive))
 		{
 			_results->discardSearch();
 			return QString::fromUtf8(error);
@@ -1834,6 +1841,45 @@ QString PreviewWindow::findAll(const QByteArray &needle, unsigned mode, unsigned
 	for (int id : {IDM_FOCUS_ON_FOUND_RESULTS, IDM_SEARCH_GOTONEXTFOUND, IDM_SEARCH_GOTOPREVFOUND})
 		_menus.command(id)->setEnabled(true);
 	return tr("Найдено совпадений: %1").arg(count);
+}
+
+QString PreviewWindow::markAll(const QByteArray &needle, unsigned mode, unsigned flags, QString &hint)
+{
+	auto &editor = *currentDocument();
+	const bool selected = flags & FindDialog::InSelection;
+	const bool wrap = flags & FindDialog::Wrap;
+	const bool backwards = flags & FindDialog::Backwards;
+	const bool bookmark = flags & FindDialog::BookmarkLine;
+	if ((flags & FindDialog::PurgeMarks) && !needle.isEmpty() && NppMark::hasSearchRange(editor, selected, wrap, backwards))
+		NppMark::clear(editor, selected, bookmark);
+
+	struct Matches {
+		ScintillaEditBase &editor;
+		bool bookmark;
+		intptr_t count = 0;
+		bool emptyMatch = false;
+	} matches{editor, bookmark};
+	const auto receive = [](void *context, const SearchHit *hit) {
+		auto &found = *static_cast<Matches *>(context);
+		NppMark::add(found.editor, hit->start, hit->end, found.bookmark);
+		found.emptyMatch |= hit->start == hit->end;
+		++found.count;
+	};
+	if (const auto *error = _matches(&editor, mode, flags, needle.constData(), MatchDetails::Offsets, &matches, receive))
+	{
+		if (mode == static_cast<unsigned>(FindDialog::Mode::Regex))
+			hint = QString::fromStdString(g_exceptionMessage);
+		return QString::fromUtf8(error);
+	}
+	if (!matches.count && (!wrap || (flags & (FindDialog::MatchCase | FindDialog::WholeWord))))
+		hint = tr("Данное совпадение не может быть найдено. Возможно, вы забыли установить флажок "
+			"\"Зациклить поиск\" (на ВКЛ), \"Учитывать регистр\" (на ВЫКЛ), или \"Только целые слова\" (на ВЫКЛ).");
+	else if (matches.emptyMatch)
+		hint = tr("Данное регулярное выражение соответствует пустым строкам.");
+	const QString scope = selected ? tr("в выделенном тексте") : wrap ? tr("во всем файле") :
+		backwards ? tr("от начала файла до знак вставки") : tr("от знак вставки до конца файла");
+	const QString result = matches.count == 1 ? tr("Пометки: 1 совпадение") : tr("Пометки: %1 совпадений").arg(matches.count);
+	return result + u' ' + scope;
 }
 
 void PreviewWindow::addSearchMenu()
@@ -1864,12 +1910,21 @@ void PreviewWindow::addSearchMenu()
 	onCommand(IDM_SEARCH_GOTONEXTFOUND, [this] { _results->nextHit(false); })->setEnabled(false);
 	onCommand(IDM_SEARCH_GOTOPREVFOUND, [this] { _results->nextHit(true); })->setEnabled(false);
 	auto run = [this](FindDialog::Action action, FindDialog::Mode mode, unsigned flags,
-		const QString &pattern, const QString &replacement) {
+		const QString &pattern, const QString &replacement, QString &hint) {
 		const auto needle = pattern.toUtf8();
 		const auto insert = replacement.toUtf8();
 		intptr_t count = 0;
 		QString message;
-		if (action == FindDialog::Action::FindAllCurrent || action == FindDialog::Action::FindAllOpen)
+		if (action == FindDialog::Action::CopyMarked)
+		{
+			NppMark::copy(*currentDocument());
+			return QString();
+		}
+		if (action == FindDialog::Action::ClearMarks)
+			NppMark::clear(*currentDocument(), flags & FindDialog::InSelection, flags & FindDialog::BookmarkLine);
+		else if (action == FindDialog::Action::MarkAll)
+			message = markAll(needle, static_cast<unsigned>(mode), flags, hint);
+		else if (action == FindDialog::Action::FindAllCurrent || action == FindDialog::Action::FindAllOpen)
 		{
 			message = findAll(needle, static_cast<unsigned>(mode), flags, action == FindDialog::Action::FindAllOpen);
 		}
@@ -1903,25 +1958,37 @@ void PreviewWindow::addSearchMenu()
 		statusBar()->showMessage(message);
 		return message;
 	};
+	auto selectedCharacters = [this]() -> qsizetype {
+		auto *editor = currentDocument();
+		if (!editor || editor->send(SCI_GETSELECTIONS) > 1 || editor->send(SCI_GETSELECTIONMODE) == SC_SEL_RECTANGLE)
+			return 0;
+		return editor->send(SCI_COUNTCHARACTERS, editor->send(SCI_GETSELECTIONSTART), editor->send(SCI_GETSELECTIONEND));
+	};
 	auto *dialog = new FindDialog(this, run, [this] {
 		activateWindow();
 		if (auto *editor = currentDocument())
 			editor->setFocus();
-	}, [this] {
-		const auto *editor = currentDocument();
-		return editor && !editor->send(SCI_GETSELECTIONEMPTY);
-	}, &_preferences);
+	}, selectedCharacters, &_preferences);
 	auto *next = onCommand(IDM_SEARCH_FINDNEXT, [dialog] { dialog->repeat(false, FindDialog::Query::Last); });
 	auto *previous = onCommand(IDM_SEARCH_FINDPREV, [dialog] { dialog->repeat(true, FindDialog::Query::Last); });
 	next->setEnabled(false);
 	previous->setEnabled(false);
-	auto show = [this, dialog, next, previous](bool replace) {
+	auto show = [this, dialog, next, previous, selectedCharacters](int id) {
 		next->setEnabled(true);
 		previous->setEnabled(true);
-		dialog->showTab(replace, textForFind(*currentDocument()));
+		auto &editor = *currentDocument();
+		const auto selection = selectedCharacters();
+		const auto text = textForFind(editor);
+		if (id == IDM_SEARCH_MARK)
+			dialog->showMark(text, selection);
+		else
+			dialog->showTab(id == IDM_SEARCH_REPLACE, text, selection);
 	};
-	onCommand(IDM_SEARCH_FIND, [show] { show(false); });
-	onCommand(IDM_SEARCH_REPLACE, [show] { show(true); });
+	for (int id : {IDM_SEARCH_FIND, IDM_SEARCH_REPLACE, IDM_SEARCH_MARK})
+		onCommand(id, [show, id] { show(id); });
+	onCommand(IDM_SEARCH_MARKEDTOCLIP, [this] { NppMark::copy(*currentDocument()); });
+	onCommand(IDM_SEARCH_GONEXTMARKER_DEF, [this] { NppMark::goTo(*currentDocument(), true); });
+	onCommand(IDM_SEARCH_GOPREVMARKER_DEF, [this] { NppMark::goTo(*currentDocument(), false); });
 }
 
 void PreviewWindow::setTabColour(DocumentPage *page, int colour)
