@@ -69,6 +69,7 @@
 #include "bookmarks.h"
 #include "clipboard-history.h"
 #include "column-dialog.h"
+#include "desktop-folders.h"
 #include "document-tabs.h"
 #include "document-list.h"
 #include "editor-splitter.h"
@@ -704,6 +705,7 @@ private:
 	bool writeFile(DocumentPage *page, const QString &path, bool copy = false);
 	void renameDocument();
 	void trashDocument();
+	void openContainingFolder(int command);
 	bool mayClose(DocumentPage *page, CloseChoice *remaining = nullptr);
 	void closeGroup(int command);
 	void closePages(const QList<DocumentPage *> &targets, bool allOrCancel);
@@ -1971,7 +1973,11 @@ void PreviewWindow::refreshDiskActions()
 {
 	auto *page = currentDocument();
 	const auto path = page && page->doc->source == Source::File ? page->doc->path : QString();
-	_menus.command(IDM_FILE_DELETE)->setEnabled(!path.isEmpty() && isTrashableFile(path, NppFileStatus::inspectEntry(path).info));
+	const QFileInfo file(path);
+	const bool exists = !path.isEmpty() && file.isFile();
+	_menus.command(IDM_FILE_DELETE)->setEnabled(exists || (!path.isEmpty() && file.isSymLink() && !file.isDir()));
+	for (int command : {IDM_FILE_OPEN_FOLDER, IDM_FILE_OPEN_CMD})
+		_menus.command(command)->setEnabled(exists);
 	const QString previous = _absentDirectory.directories().value(0);
 	QString directory;
 	if (page && page->doc->unavailable)
@@ -2449,6 +2455,23 @@ void PreviewWindow::renameDocument()
 	updateActiveInfo(page);
 	_retirePrevious = true;
 	periodicSnapshot();
+}
+
+void PreviewWindow::openContainingFolder(int command)
+{
+	const auto *page = currentDocument();
+	if (!page || page->doc->source != Source::File)
+		return;
+	const QString path = page->doc->path;
+	const QString directory = QFileInfo(path).absolutePath();
+	const auto failed = [this, command, directory] {
+		const auto reason = command == IDM_FILE_OPEN_FOLDER ? "file.folder-open-failed" : "file.terminal-open-failed";
+		showFileError(NppUiLanguage::commandCaption(command), NppUiLanguage::port(reason), directory);
+	};
+	if (command == IDM_FILE_OPEN_FOLDER)
+		NppDesktopFolders::revealFile(path, this, failed);
+	else if (!NppDesktopFolders::openTerminal(directory))
+		failed();
 }
 
 void PreviewWindow::trashDocument()
@@ -3601,6 +3624,9 @@ PreviewWindow::PreviewWindow(Load load, Restore restore, Save save, Search searc
 	onCommand(IDM_FILE_SAVEAS, [this] { saveAs(currentDocument()); });
 	onCommand(IDM_FILE_RENAME, &PreviewWindow::renameDocument);
 	onCommand(IDM_FILE_DELETE, &PreviewWindow::trashDocument);
+	for (int command : {IDM_FILE_OPEN_FOLDER, IDM_FILE_OPEN_CMD})
+		onCommand(command, [this, command] { openContainingFolder(command); });
+	connect(qobject_cast<QMenu *>(_menus.command(IDM_FILE_OPEN_FOLDER)->parent()), &QMenu::aboutToShow, this, &PreviewWindow::refreshDiskActions);
 	onCommand(IDM_FILE_SAVECOPYAS, [this] {
 		auto *page = currentDocument();
 		const auto path = QFileDialog::getSaveFileName(this, NppUiLanguage::commandCaption(IDM_FILE_SAVECOPYAS), page->suggestedPath());

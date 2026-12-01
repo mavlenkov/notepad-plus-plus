@@ -73,7 +73,7 @@ mkdir -p -- "$work/tmp"
         "$preview/document-list.h" -nt "$bridge" || "$preview/clipboard-history.h" -nt "$bridge" ||
         "$preview/windows-dialog.h" -nt "$bridge" || "$preview/window-order.h" -nt "$bridge" ||
         "$preview/file-status.h" -nt "$bridge" || "$preview/file-status-preferences.h" -nt "$bridge" || "$preview/new-document-preferences.h" -nt "$bridge" ||
-        "$preview/absent-files.h" -nt "$bridge" || "$preview/file-rename.h" -nt "$bridge" ||
+        "$preview/absent-files.h" -nt "$bridge" || "$preview/file-rename.h" -nt "$bridge" || "$preview/desktop-folders.h" -nt "$bridge" ||
         "$preview/log-monitor.h" -nt "$bridge" || "$preview/encodings.h" -nt "$bridge" ||
         "$preview/encoding-detect.cpp" -nt "$bridge" || "$detector" -nt "$bridge" ||
         "$preview/session-store.h" -nt "$bridge" || "$preview/session-file.h" -nt "$bridge" || "$preview/session-view.h" -nt "$bridge" ||
@@ -88,7 +88,7 @@ mkdir -p -- "$work/tmp"
         "$tab_icons" -nt "$bridge" || "$scih" -nt "$bridge" || "$boosth" -nt "$bridge" || "$lexh" -nt "$bridge" || "$0" -nt "$bridge" ]]; then
         # An edit during compilation must still be newer than the published output.
         touch -- "$started"
-        pkg-config --cflags --libs Qt6Widgets Qt6Concurrent > "$work/qt-widgets.flags"
+        pkg-config --cflags --libs Qt6Widgets Qt6Concurrent Qt6DBus > "$work/qt-widgets.flags"
         c++ -std=c++17 -O1 -fPIC -shared -Wl,-z,defs -DSCINTILLA_QT=1 -DSCI_OWNREGEX \
             -I"$repo/scintilla/qt/ScintillaEditBase" -I"$repo/scintilla/include" \
             -I"$repo/scintilla/src" -I"$repo/lexilla/include" -I"$work" "$preview/window.cpp" "$preview/encoding-detect.cpp" "$tab_icons" "$detector" \

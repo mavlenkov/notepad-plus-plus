@@ -1,0 +1,162 @@
+#pragma once
+
+#include <QDBusConnection>
+#include <QDBusMessage>
+#include <QDBusPendingCallWatcher>
+#include <QDBusPendingReply>
+#include <QDesktopServices>
+#include <QFileInfo>
+#include <QProcess>
+#include <QSettings>
+#include <QStandardPaths>
+#include <QUrl>
+#include <functional>
+
+namespace NppDesktopFolders
+{
+inline void revealFile(const QString &absoluteFile, QObject *context, std::function<void()> onError)
+{
+	const QFileInfo file(absoluteFile);
+	if (!context || !file.isAbsolute() || absoluteFile.contains(QChar::Null))
+	{
+		if (context && onError)
+			onError();
+		return;
+	}
+	const auto openParent = [directory = file.absolutePath(), onError] {
+		if ((!QFileInfo(directory).isDir() || !QDesktopServices::openUrl(QUrl::fromLocalFile(directory))) && onError)
+			onError();
+	};
+	auto bus = QDBusConnection::sessionBus();
+	if (!bus.isConnected() || (!file.exists() && !file.isSymLink()))
+	{
+		openParent();
+		return;
+	}
+	auto message = QDBusMessage::createMethodCall(QStringLiteral("org.freedesktop.FileManager1"),
+		QStringLiteral("/org/freedesktop/FileManager1"), QStringLiteral("org.freedesktop.FileManager1"), QStringLiteral("ShowItems"));
+	message << QStringList{QUrl::fromLocalFile(absoluteFile).toString(QUrl::FullyEncoded)} << QString();
+	// The file manager can be D-Bus activated even when it is not running yet.
+	auto *watcher = new QDBusPendingCallWatcher(bus.asyncCall(message), context);
+	QObject::connect(watcher, &QDBusPendingCallWatcher::finished, context, [openParent](QDBusPendingCallWatcher *finished) {
+		const QDBusPendingReply<> reply = *finished;
+		finished->deleteLater();
+		if (reply.isError())
+			openParent();
+	});
+}
+
+namespace detail
+{
+inline QString terminalProgram(const QString &name)
+{
+	if (name == QLatin1String("konsole") || name == QLatin1String("konsole.desktop") || name == QLatin1String("org.kde.konsole.desktop"))
+		return QStringLiteral("konsole");
+	if (name == QLatin1String("kgx") || name == QLatin1String("org.gnome.Console.desktop"))
+		return QStringLiteral("kgx");
+	if (name == QLatin1String("gnome-terminal") || name == QLatin1String("gnome-terminal.desktop") || name == QLatin1String("org.gnome.Terminal.desktop"))
+		return QStringLiteral("gnome-terminal");
+	return {};
+}
+
+inline QString terminalForExecutable(const QString &program)
+{
+	const auto name = terminalProgram(QFileInfo(program).fileName());
+	return !name.isEmpty() ? name : terminalProgram(QFileInfo(QFileInfo(program).canonicalFilePath()).fileName());
+}
+
+inline bool start(const QString &name, QStringList args, const QString &directory)
+{
+	const auto program = QStandardPaths::findExecutable(name);
+	if (program.isEmpty())
+		return false;
+	const auto binary = terminalForExecutable(program);
+	if (binary == QLatin1String("konsole"))
+	{
+		args.prepend(directory);
+		args.prepend(QStringLiteral("--workdir"));
+	}
+	else if (!binary.isEmpty())
+		args.prepend(QStringLiteral("--working-directory=") + directory);
+	return QProcess::startDetached(program, args, directory);
+}
+
+inline QString kdePreference(const QString &reader, const QString &key)
+{
+	if (!reader.isEmpty())
+	{
+		QProcess process;
+		process.start(reader, {QStringLiteral("--file"), QStringLiteral("kdeglobals"), QStringLiteral("--group"),
+			QStringLiteral("General"), QStringLiteral("--key"), key}, QIODevice::ReadOnly);
+		if (process.waitForFinished(1000) && process.exitStatus() == QProcess::NormalExit && process.exitCode() == 0)
+			return QString::fromUtf8(process.readAllStandardOutput()).trimmed();
+		if (process.state() != QProcess::NotRunning)
+		{
+			process.kill();
+			process.waitForFinished(100);
+		}
+	}
+	for (const auto &file : QStandardPaths::locateAll(QStandardPaths::GenericConfigLocation, QStringLiteral("kdeglobals")))
+	{
+		// QSettings represents the INI [General] section as ungrouped keys.
+		QSettings settings(file, QSettings::IniFormat);
+		if (settings.contains(key))
+			return settings.value(key).toString().trimmed();
+	}
+	return {};
+}
+}
+
+inline bool openTerminal(const QString &directory)
+{
+	if (directory.contains(QChar::Null) || !QFileInfo(directory).isAbsolute() || !QFileInfo(directory).isDir())
+		return false;
+	if (detail::start(QStringLiteral("xdg-terminal-exec"), {QStringLiteral("--dir=") + directory}, directory))
+		return true;
+	const auto desktops = qEnvironmentVariable("XDG_CURRENT_DESKTOP").split(':', Qt::SkipEmptyParts);
+	if (desktops.contains(QStringLiteral("KDE"), Qt::CaseInsensitive))
+	{
+		auto reader = QStandardPaths::findExecutable(QStringLiteral("kreadconfig6"));
+		if (reader.isEmpty())
+			reader = QStandardPaths::findExecutable(QStringLiteral("kreadconfig5"));
+		const auto service = detail::kdePreference(reader, QStringLiteral("TerminalService"));
+		const auto selected = detail::terminalProgram(service);
+		// KDE uses TerminalApplication only when no desktop service was selected.
+		if (service.isEmpty())
+		{
+			auto command = QProcess::splitCommand(detail::kdePreference(reader, QStringLiteral("TerminalApplication")));
+			if (!command.isEmpty())
+			{
+				const auto program = command.takeFirst();
+				return detail::start(program, command, directory);
+			}
+		}
+		// D-Bus activated terminal windows may otherwise inherit the older process's cwd.
+		if (!selected.isEmpty() && detail::start(selected, {}, directory))
+			return true;
+		if (!service.isEmpty())
+		{
+			const auto desktop = QStandardPaths::locate(QStandardPaths::GenericDataLocation, QStringLiteral("applications/") + service);
+			if (!desktop.isEmpty())
+				return detail::start(QStringLiteral("gio"), {QStringLiteral("launch"), desktop}, directory) ||
+					detail::start(QStringLiteral("gtk-launch"), {service}, directory);
+		}
+		// KDE also falls back to Konsole if its configured desktop service is no longer installed.
+		if (detail::start(QStringLiteral("konsole"), {}, directory))
+			return true;
+	}
+	if (desktops.contains(QStringLiteral("GNOME"), Qt::CaseInsensitive) &&
+		(detail::start(QStringLiteral("kgx"), {}, directory) || detail::start(QStringLiteral("gnome-terminal"), {}, directory)))
+		return true;
+	// xdg-utils knows how to launch these desktops' configured terminals. Its generic
+	// branch only guesses an emulator from $TERM, which is often just a terminal type.
+	for (const auto *desktop : {"XFCE", "MATE", "X-Cinnamon", "LXDE", "LXQt", "Enlightenment", "Deepin"})
+		if (desktops.contains(QLatin1String(desktop), Qt::CaseInsensitive) && detail::start(QStringLiteral("xdg-terminal"), {}, directory))
+			return true;
+	const auto terminal = qEnvironmentVariable("TERMINAL");
+	if (!terminal.isEmpty() && (!terminal.contains('/') || QFileInfo(terminal).isAbsolute()) && detail::start(terminal, {}, directory))
+		return true;
+	return detail::start(QStringLiteral("x-terminal-emulator"), {}, directory) ||
+		detail::start(QStringLiteral("xterm"), {}, directory);
+}
+}
