@@ -54,6 +54,7 @@ mkdir -p -- "$work/tmp"
         "$preview/document-list.h" -nt "$bridge" || "$preview/clipboard-history.h" -nt "$bridge" ||
         "$preview/windows-dialog.h" -nt "$bridge" || "$preview/window-order.h" -nt "$bridge" ||
         "$preview/file-status.h" -nt "$bridge" || "$preview/file-status-preferences.h" -nt "$bridge" ||
+        "$preview/log-monitor.h" -nt "$bridge" ||
         "$preview/session-store.h" -nt "$bridge" || "$preview/session-file.h" -nt "$bridge" || "$preview/session-view.h" -nt "$bridge" ||
         "$preview/search-results.h" -nt "$bridge" || "$preview/view-options.h" -nt "$bridge" || "$work/view-data.inc" -nt "$bridge" ||
         "$preview/bookmarks.h" -nt "$bridge" || "$preview/editor-status.h" -nt "$bridge" || "$preview/folding.h" -nt "$bridge" || "$preview/recent-files.h" -nt "$bridge" || "$repo/PowerEditor/src/rgba_icons.h" -nt "$bridge" ||
@@ -66,7 +67,7 @@ mkdir -p -- "$work/tmp"
         "$tab_icons" -nt "$bridge" || "$scih" -nt "$bridge" || "$boosth" -nt "$bridge" || "$lexh" -nt "$bridge" || "$0" -nt "$bridge" ]]; then
         # An edit during compilation must still be newer than the published output.
         touch -- "$started"
-        pkg-config --cflags --libs Qt6Widgets > "$work/qt-widgets.flags"
+        pkg-config --cflags --libs Qt6Widgets Qt6Concurrent > "$work/qt-widgets.flags"
         c++ -std=c++17 -O1 -fPIC -shared -Wl,-z,defs -DSCINTILLA_QT=1 -DSCI_OWNREGEX \
             -I"$repo/scintilla/qt/ScintillaEditBase" -I"$repo/scintilla/include" \
             -I"$repo/scintilla/src" -I"$repo/lexilla/include" -I"$work" "$preview/window.cpp" "$tab_icons" \

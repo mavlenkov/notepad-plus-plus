@@ -7,10 +7,12 @@
         <file alias="unsaved.ico">../PowerEditor/src/icons/standard/tabbar/unsaved.ico</file>
         <file alias="readonly.ico">../PowerEditor/src/icons/standard/tabbar/readonly.ico</file>
         <file alias="system-readonly.ico">../PowerEditor/src/icons/standard/tabbar/readonly_sys.ico</file>
+        <file alias="monitoring.ico">../PowerEditor/src/icons/standard/tabbar/monitoring.ico</file>
         <file alias="dark-saved.ico">../PowerEditor/src/icons/dark/tabbar/empty.ico</file>
         <file alias="dark-unsaved.ico">../PowerEditor/src/icons/dark/tabbar/unsaved.ico</file>
         <file alias="dark-readonly.ico">../PowerEditor/src/icons/dark/tabbar/readonly.ico</file>
         <file alias="dark-system-readonly.ico">../PowerEditor/src/icons/dark/tabbar/readonly_sys.ico</file>
+        <file alias="dark-monitoring.ico">../PowerEditor/src/icons/dark/tabbar/monitoring.ico</file>
         <file alias="pin.ico">../PowerEditor/src/icons/standard/tabbar/pinTabButton.ico</file>
         <file alias="pinned.ico">../PowerEditor/src/icons/standard/tabbar/pinTabButton_pinned.ico</file>
         <file alias="close.ico">../PowerEditor/src/icons/standard/tabbar/closeTabButton.ico</file>

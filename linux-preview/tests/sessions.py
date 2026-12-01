@@ -96,6 +96,17 @@ def exercise(root, env):
     if sys.argv[1:] == ["--viewport"]:
         return
 
+    logs = Profile(root / "monitoring", env)
+    logs.run("monitor-save", "-monitor", clean, edited)
+    for manifest in (logs.session / "session.xml", logs.directory / "logs.xml"):
+        files = ElementTree.parse(manifest).findall("./Session/*/File")
+        assert [entry.get("userReadOnly") for entry in files] == ["yes", "no", "no"], manifest
+    logs.run("monitor-restore")
+    logs.run("monitor-import", "-nosession", "-openSession", "logs.xml")
+    (logs.directory / "-monitor").write_bytes(original)
+    logs.run("monitor-literal", "-nosession", "--", "-monitor")
+    print("PASS -monitor on multiple files, literal option after --, transient monitor and manual locks in both session formats")
+
     divergent = Profile(root / "divergence", env)
     divergent.run("retain-external-change", edited)
     divergent.run("recover-external-change")

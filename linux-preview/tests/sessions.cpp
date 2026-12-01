@@ -6,6 +6,7 @@
 #include <QDir>
 #include <QEventLoop>
 #include <QFile>
+#include <QFileDialog>
 #include <QKeyEvent>
 #include <QMainWindow>
 #include <QMessageBox>
@@ -175,6 +176,41 @@ void divergenceStage(QMainWindow &window, QTabWidget &tabs, bool restart)
 	}
 }
 
+void monitoringSession(QMainWindow &window, QTabWidget &main, const QByteArray &stage)
+{
+	if (stage == "monitor-literal")
+	{
+		require(main.count() == 1 && main.tabText(0) == "-monitor" && !pageAt(main, 0).send(SCI_GETREADONLY),
+			"-- opens a file literally named -monitor for editing");
+		return;
+	}
+	auto *sub = window.findChild<QTabWidget *>("subDocumentTabs");
+	require(main.count() == 2 && sub, "both command-line files are present");
+	if (stage != "monitor-save")
+	{
+		require(sub->count() == 1 && pageAt(main, 0).send(SCI_GETREADONLY) &&
+			!pageAt(main, 1).send(SCI_GETREADONLY) && !pageAt(*sub, 0).send(SCI_GETREADONLY),
+			"restart restores the manual lock and both writable copies of the former monitor");
+		return;
+	}
+	require(pageAt(main, 0).send(SCI_GETREADONLY) && pageAt(main, 1).send(SCI_GETREADONLY),
+		"-monitor started watching every named file");
+	main.setCurrentIndex(0);
+	command(window, IDM_VIEW_MONITORING);
+	require(!pageAt(main, 0).send(SCI_GETREADONLY), "stopping a command-line monitor unlocks its buffer");
+	command(window, IDM_EDIT_TOGGLEREADONLY);
+	main.setCurrentIndex(1);
+	command(window, IDM_VIEW_CLONE_TO_ANOTHER_VIEW);
+	require(sub->count() == 1 && pageAt(*sub, 0).send(SCI_GETREADONLY), "the cloned log is also protected");
+	QTimer::singleShot(0, [] {
+		auto *dialog = qobject_cast<QFileDialog *>(QApplication::activeModalWidget());
+		require(dialog, "Save Session opens the file chooser");
+		dialog->selectFile(QDir::current().absoluteFilePath("logs.xml"));
+		QMetaObject::invokeMethod(dialog, "accept", Qt::DirectConnection);
+	});
+	command(window, IDM_FILE_SAVESESSION);
+}
+
 void paint(ScintillaEditBase &page)
 {
 	require(page.isVisible(), "can paint the active editor");
@@ -327,7 +363,9 @@ void verify()
 	auto *tabs = window->findChild<QTabWidget *>("mainDocumentTabs");
 	require(tabs, "document tabs exist");
 	const auto stage = qgetenv("NPP_SESSION_TEST_STAGE");
-	if (stage == "retain-external-change" || stage == "recover-external-change")
+	if (stage.startsWith("monitor-"))
+		monitoringSession(*window, *tabs, stage);
+	else if (stage == "retain-external-change" || stage == "recover-external-change")
 		divergenceStage(*window, *tabs, stage == "recover-external-change");
 	else if (stage.startsWith("viewport-"))
 		viewportStage(*window, *tabs, stage);

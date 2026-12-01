@@ -9,6 +9,8 @@ PREVIEW_BUILD_DIR="$work" rustc --edition=2024 --test "$preview/main.rs" -o "$wo
 "$work/core-tests"
 c++ -std=c++17 -fPIC -Wall -Wextra "$preview/tests/window-order.cpp" "@$work/qt-widgets.flags" -o "$work/window-order-tests"
 "$work/window-order-tests"
+c++ -std=c++17 -fPIC -Wall -Wextra "$preview/tests/log-monitor.cpp" "@$work/qt-widgets.flags" -o "$work/log-monitor-tests"
+"$work/log-monitor-tests"
 python3 "$preview/tests/startup.py"
 "$preview/tests/documents.sh"
 "$preview/tests/documents.sh" line-sort
@@ -17,6 +19,8 @@ python3 "$preview/tests/startup.py"
 "$preview/tests/documents.sh" preferences-language
 "$preview/tests/documents.sh" file-language
 "$preview/tests/documents.sh" file-status
+"$preview/tests/documents.sh" monitoring
+"$preview/tests/documents.sh" monitor-async
 "$preview/tests/documents.sh" platform-language
 "$preview/tests/documents.sh" editor-context
 "$preview/tests/documents.sh" find-history

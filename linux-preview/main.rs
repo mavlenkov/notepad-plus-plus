@@ -1,7 +1,10 @@
+use std::borrow::Cow;
 use std::ffi::{CStr, CString, OsStr, c_char, c_void};
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind, Read};
+use std::os::fd::FromRawFd;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::ptr;
 use std::slice;
@@ -43,6 +46,15 @@ struct DocumentInfo {
     digest: [u8; 32],
 }
 
+// prepare transfers one owned snapshot to C++. install borrows it on the GUI
+// thread. A discarded or installed snapshot can be released on any thread.
+#[repr(C)]
+struct MonitorLoader {
+    prepare: extern "C" fn(*const c_char, u64, u64, *mut *mut c_void) -> *const c_char,
+    install: extern "C" fn(View, *const c_void, *mut DocumentInfo) -> *const c_char,
+    release: extern "C" fn(*mut c_void),
+}
+
 unsafe extern "C" {
     fn open_window(
         argc: i32,
@@ -54,7 +66,9 @@ unsafe extern "C" {
         matches: search_results::FindMatches,
         stats: extern "C" fn(View, *mut summary::DocumentStats) -> bool,
         sort: SortLines,
+        monitor: MonitorLoader,
     ) -> i32;
+    fn open_read_nonblocking(path: *const c_char) -> i32;
     fn send_message(view: View, id: u32, value: usize, data: isize) -> isize;
     fn install_document(view: View, bytes: *const u8, length: usize) -> bool;
     fn commit_bytes(
@@ -122,11 +136,195 @@ fn read_error(error: std::io::Error) -> &'static CStr {
     }
 }
 
-fn read_file(path: &Path) -> Result<Vec<u8>, &'static CStr> {
-    if !fs::metadata(path).map_err(read_error)?.is_file() {
+fn read_snapshot(mut file: fs::File, size: u64) -> Result<Vec<u8>, &'static CStr> {
+    let mut data = Vec::new();
+    if size == 0 {
+        // procfs can report zero even when it has text. A regular log that grew
+        // since fstat instead gets its new bytes with the next snapshot.
+        file.by_ref()
+            .take(8192)
+            .read_to_end(&mut data)
+            .map_err(read_error)?;
+        if !data.is_empty() {
+            if file.metadata().map_err(read_error)?.len() != 0 {
+                return Ok(Vec::new());
+            }
+            file.read_to_end(&mut data).map_err(read_error)?;
+        }
+    } else {
+        let capacity = usize::try_from(size).map_err(|_| c"io.read-file")?;
+        data.try_reserve_exact(capacity)
+            .map_err(|_| c"io.read-file")?;
+        file.take(size).read_to_end(&mut data).map_err(read_error)?;
+    }
+    Ok(data)
+}
+
+fn open_file(
+    path: &CStr,
+    expected: Option<(u64, u64)>,
+) -> Result<Option<(fs::File, u64)>, &'static CStr> {
+    let name = Path::new(OsStr::from_bytes(path.to_bytes()));
+    let changed = |m: &fs::Metadata| expected.is_some_and(|id| id != (m.dev(), m.ino()));
+    let named = fs::metadata(name).map_err(read_error)?;
+    if changed(&named) {
+        return Ok(None);
+    }
+    if !named.is_file() {
         return Err(c"io.regular-file");
     }
-    fs::read(path).map_err(read_error)
+    // Check the opened inode too. If the writer replaced the name with a FIFO
+    // after the first check, a blocking open would wait for another writer.
+    let fd = unsafe { open_read_nonblocking(path.as_ptr()) };
+    if fd < 0 {
+        return Err(read_error(io::Error::last_os_error()));
+    }
+    let file = unsafe { fs::File::from_raw_fd(fd) };
+    let metadata = file.metadata().map_err(read_error)?;
+    if changed(&metadata) {
+        return Ok(None);
+    }
+    if !metadata.is_file() {
+        return Err(c"io.regular-file");
+    }
+    Ok(Some((file, metadata.len())))
+}
+
+struct PreparedDocument {
+    data: Vec<u8>,
+    start: usize,
+    encoding: Encoding,
+    eol: (u32, &'static CStr),
+    digest: [u8; 32],
+}
+
+impl PreparedDocument {
+    fn decode(data: Vec<u8>, digest: [u8; 32]) -> Result<Self, &'static CStr> {
+        let (encoding, text) = Encoding::decode(&data)?;
+        let eol = line_endings(text.as_bytes(), SC_EOL_LF);
+        // Keep the original UTF-8 allocation, including any BOM before start.
+        let (data, start) = match text {
+            Cow::Borrowed(_) => (data, encoding.prefix().len()),
+            Cow::Owned(text) => (text.into_bytes(), 0),
+        };
+        Ok(Self {
+            data,
+            start,
+            encoding,
+            eol,
+            digest,
+        })
+    }
+
+    fn from_file((file, size): (fs::File, u64)) -> Result<Self, &'static CStr> {
+        let data = read_snapshot(file, size)?;
+        let digest = file_digest(&[], &data);
+        Self::decode(data, digest)
+    }
+
+    fn install(&self, view: View, info: *mut DocumentInfo) -> *const c_char {
+        install_text(
+            view,
+            &self.data[self.start..],
+            self.encoding,
+            self.eol,
+            self.digest,
+            info,
+        )
+    }
+}
+
+extern "C" fn prepare_monitor(
+    path: *const c_char,
+    device: u64,
+    inode: u64,
+    out: *mut *mut c_void,
+) -> *const c_char {
+    if out.is_null() {
+        return c"io.read-file".as_ptr();
+    }
+    unsafe { *out = ptr::null_mut() };
+    if path.is_null() {
+        return c"io.read-file".as_ptr();
+    }
+    let path = unsafe { CStr::from_ptr(path) };
+    let prepared = open_file(path, Some((device, inode)))
+        .and_then(|file| file.map(PreparedDocument::from_file).transpose());
+    match prepared {
+        Ok(Some(document)) => {
+            unsafe { *out = Box::into_raw(Box::new(document)).cast() };
+            ptr::null()
+        }
+        Ok(None) => ptr::null(),
+        Err(reason) => reason.as_ptr(),
+    }
+}
+
+extern "C" fn install_monitor(
+    view: View,
+    prepared: *const c_void,
+    info: *mut DocumentInfo,
+) -> *const c_char {
+    let Some(document) = (unsafe { prepared.cast::<PreparedDocument>().as_ref() }) else {
+        return c"io.create-document".as_ptr();
+    };
+    if !view.is_null()
+        && !info.is_null()
+        && append_monitored_text(view, &document.data[document.start..])
+    {
+        finish_install(view, document.encoding, document.eol, document.digest, info);
+        ptr::null()
+    } else {
+        document.install(view, info)
+    }
+}
+
+fn append_monitored_text(view: View, text: &[u8]) -> bool {
+    let send = |id, value, data| unsafe { send_message(view, id, value, data) };
+    let Ok(old_len) = usize::try_from(send(SCI_GETLENGTH, 0, 0)) else {
+        return false;
+    };
+    if old_len >= text.len()
+        || (old_len <= i32::MAX as usize && text.len() > i32::MAX as usize)
+        || send(SCI_GETREADONLY, 0, 0) == 0
+        || send(SCI_GETMODIFY, 0, 0) != 0
+    {
+        return false;
+    }
+    if old_len != 0 {
+        let ptr = send(SCI_GETCHARACTERPOINTER, 0, 0) as *const u8;
+        if ptr.is_null() || unsafe { slice::from_raw_parts(ptr, old_len) } != &text[..old_len] {
+            return false;
+        }
+    }
+    // No slice into Scintilla survives mutation. APPENDTEXT does not report the inserted length.
+    let tail = &text[old_len..];
+    let undo = send(SCI_GETUNDOCOLLECTION, 0, 0);
+    send(SCI_SETSTATUS, 0, 0);
+    send(SCI_SETUNDOCOLLECTION, 0, 0);
+    send(SCI_SETREADONLY, 0, 0);
+    send(SCI_APPENDTEXT, tail.len(), tail.as_ptr() as isize);
+    let length = send(SCI_GETLENGTH, 0, 0);
+    let inserted = length == text.len() as isize && send(SCI_GETSTATUS, 0, 0) == 0 && {
+        let ptr = send(SCI_GETRANGEPOINTER, old_len, tail.len() as isize) as *const u8;
+        !ptr.is_null() && unsafe { slice::from_raw_parts(ptr, tail.len()) } == tail
+    };
+    if !inserted && length > old_len as isize {
+        send(SCI_DELETERANGE, old_len, length - old_len as isize);
+    }
+    send(SCI_SETREADONLY, 1, 0);
+    if inserted {
+        send(SCI_EMPTYUNDOBUFFER, 0, 0);
+    } else {
+        send(SCI_SETUNDOCOLLECTION, undo as usize, 0);
+    }
+    inserted
+}
+
+extern "C" fn release_monitor(prepared: *mut c_void) {
+    if !prepared.is_null() {
+        drop(unsafe { Box::from_raw(prepared.cast::<PreparedDocument>()) });
+    }
 }
 
 // A null path opens the embedded sample. An empty path starts a blank tab.
@@ -135,31 +333,24 @@ extern "C" fn load_document(
     path: *const c_char,
     info: *mut DocumentInfo,
 ) -> *const c_char {
-    let source = if path.is_null() {
-        None
-    } else {
-        Some(unsafe { CStr::from_ptr(path) }.to_bytes())
-    };
-    let data = match source {
-        None => include_str!("пример.rs")
+    let prepared = if path.is_null() {
+        let sample = include_str!("пример.rs")
             .replace("\r\n", "\n")
-            .replace('\n', "\r\n")
-            .into_bytes(),
-        Some(b"") => Vec::new(),
-        Some(bytes) => match read_file(Path::new(OsStr::from_bytes(bytes))) {
-            Ok(bytes) => bytes,
-            Err(reason) => return reason.as_ptr(),
-        },
+            .replace('\n', "\r\n");
+        PreparedDocument::decode(sample.into_bytes(), [0; 32])
+    } else {
+        let path = unsafe { CStr::from_ptr(path) };
+        if path.is_empty() {
+            PreparedDocument::decode(Vec::new(), [0; 32])
+        } else {
+            open_file(path, None)
+                .and_then(|file| PreparedDocument::from_file(file.ok_or(c"io.read-file")?))
+        }
     };
-    let (encoding, text) = match Encoding::decode(&data) {
-        Ok(decoded) => decoded,
-        Err(reason) => return reason.as_ptr(),
-    };
-    let error = install_text(view, text.as_bytes(), encoding, SC_EOL_LF, info);
-    if error.is_null() && source.is_some_and(|path| !path.is_empty()) {
-        unsafe { (*info).digest = file_digest(&[], &data) };
+    match prepared {
+        Ok(document) => document.install(view, info),
+        Err(reason) => reason.as_ptr(),
     }
-    error
 }
 
 extern "C" fn restore_document(
@@ -178,35 +369,55 @@ extern "C" fn restore_document(
     if std::str::from_utf8(text).is_err() {
         return c"io.backup-utf8".as_ptr();
     }
-    install_text(view, text, encoding, mode, info)
+    install_text(
+        view,
+        text,
+        encoding,
+        line_endings(text, mode),
+        [0; 32],
+        info,
+    )
 }
 
 fn install_text(
     view: View,
     text: &[u8],
     encoding: Encoding,
-    default_mode: u32,
+    eol: (u32, &'static CStr),
+    digest: [u8; 32],
     info: *mut DocumentInfo,
 ) -> *const c_char {
-    let (eol, endings) = line_endings(text, default_mode);
-    if !unsafe { install_document(view, text.as_ptr(), text.len()) } {
+    if view.is_null()
+        || info.is_null()
+        || !unsafe { install_document(view, text.as_ptr(), text.len()) }
+    {
         return c"io.create-document".as_ptr();
     }
 
+    finish_install(view, encoding, eol, digest, info);
+    unsafe { send_message(view, SCI_GOTOPOS, 0, 0) };
+    ptr::null()
+}
+
+fn finish_install(
+    view: View,
+    encoding: Encoding,
+    (eol, endings): (u32, &'static CStr),
+    digest: [u8; 32],
+    info: *mut DocumentInfo,
+) {
     let send = |id, value, data| unsafe { send_message(view, id, value, data) };
     send(SCI_SETCODEPAGE, SC_CP_UTF8 as usize, 0);
     send(SCI_SETEOLMODE, eol as usize, 0);
     send(SCI_SETUNDOCOLLECTION, 1, 0);
     send(SCI_SETSAVEPOINT, 0, 0);
-    send(SCI_GOTOPOS, 0, 0);
     unsafe {
         *info = DocumentInfo {
             endings: endings.as_ptr(),
             encoding,
-            digest: [0; 32],
+            digest,
         }
     };
-    ptr::null()
 }
 
 extern "C" fn save_document(
@@ -319,6 +530,11 @@ fn main() {
             search_results::enumerate,
             summary::collect,
             sort_line_order,
+            MonitorLoader {
+                prepare: prepare_monitor,
+                install: install_monitor,
+                release: release_monitor,
+            },
         )
     });
 }
@@ -326,6 +542,57 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preparing_utf8_reuses_the_file_bytes_with_or_without_a_bom() {
+        for encoding in [Encoding::Utf8, Encoding::Utf8Bom] {
+            let data = [encoding.prefix(), "текст\0\r\n".as_bytes()].concat();
+            let allocation = data.as_ptr();
+            let document = PreparedDocument::decode(data, [42; 32]).unwrap();
+            assert_eq!(document.data.as_ptr(), allocation);
+            assert_eq!(&document.data[document.start..], "текст\0\r\n".as_bytes());
+            assert_eq!(document.encoding, encoding);
+            assert_eq!(document.eol, (SC_EOL_CRLF, c"CRLF"));
+            assert_eq!(document.digest, [42; 32]);
+        }
+    }
+
+    #[test]
+    fn preparing_utf16_checks_complete_characters_before_installation() {
+        for encoding in [Encoding::Utf16Be, Encoding::Utf16Le] {
+            let text = "🌍\r\nЯ\n";
+            let bytes = [encoding.prefix(), &encoding.encode(text)].concat();
+            assert!(PreparedDocument::decode(bytes[..bytes.len() - 1].to_vec(), [0; 32]).is_err());
+            let document = PreparedDocument::decode(bytes, [0; 32]).unwrap();
+            assert_eq!(&document.data[document.start..], text.as_bytes());
+            assert_eq!(document.encoding, encoding);
+            assert_eq!(document.eol, (SC_EOL_CRLF, c"mixed"));
+        }
+    }
+
+    #[test]
+    fn reading_stops_at_the_observed_size_even_if_more_bytes_are_available() {
+        let path = std::env::current_exe().unwrap();
+        let mut prefix = [0; 11];
+        fs::File::open(&path)
+            .unwrap()
+            .read_exact(&mut prefix)
+            .unwrap();
+        let read = |length| read_snapshot(fs::File::open(&path).unwrap(), length).unwrap();
+        assert_eq!(read(prefix.len() as u64), prefix);
+        assert!(read(0).is_empty());
+    }
+
+    #[test]
+    fn reads_regular_procfs_content_despite_its_zero_reported_size() {
+        let path = "/proc/self/cmdline";
+        let file = fs::File::open(path).unwrap();
+        let size = file.metadata().unwrap().len();
+        assert_eq!(size, 0);
+        let bytes = read_snapshot(file, size).unwrap();
+        assert!(!bytes.is_empty());
+        assert_eq!(bytes, fs::read(path).unwrap());
+    }
 
     #[test]
     fn reports_the_file_endings_and_uses_the_first_for_new_lines() {

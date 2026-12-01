@@ -28,6 +28,7 @@
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QFontDatabase>
+#include <QFutureWatcher>
 #include <QGridLayout>
 #include <QGroupBox>
 #include <QHBoxLayout>
@@ -43,6 +44,7 @@
 #include <QPushButton>
 #include <QSaveFile>
 #include <QScreen>
+#include <QScopedValueRollback>
 #include <QSet>
 #include <QSettings>
 #include <QSignalBlocker>
@@ -53,6 +55,7 @@
 #include <QUrl>
 #include <QUuid>
 #include <QVBoxLayout>
+#include <QtConcurrentRun>
 
 #include "bookmarks.h"
 #include "clipboard-history.h"
@@ -70,6 +73,7 @@
 #include "languages.h"
 #include "line-sort.h"
 #include "locale-sort.h"
+#include "log-monitor.h"
 #include "mark-styles.h"
 #include "navigation.h"
 #include "recent-files.h"
@@ -106,6 +110,12 @@ struct DocumentStats
 };
 using CollectStats = bool (*)(void *, DocumentStats *);
 using Load = const char *(*)(void *, const char *, DocumentInfo *);
+struct MonitorLoader
+{
+	const char *(*prepare)(const char *path, uint64_t device, uint64_t inode, void **data);
+	const char *(*install)(void *view, const void *data, DocumentInfo *info);
+	void (*release)(void *data);
+};
 using Restore = const char *(*)(void *, const char *, size_t, Encoding, unsigned, DocumentInfo *);
 using Save = const char *(*)(void *, void *, DocumentInfo *, bool);
 using Search = const char *(*)(void *, unsigned, unsigned, unsigned, const char *, const char *, intptr_t *);
@@ -143,6 +153,11 @@ void styleEditor(ScintillaEditBase &editor)
 extern "C" intptr_t send_message(void *view, unsigned int id, uintptr_t value, intptr_t data)
 {
 	return static_cast<ScintillaEditBase *>(view)->send(id, value, data);
+}
+
+extern "C" int open_read_nonblocking(const char *path)
+{
+	return ::open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
 }
 
 extern "C" bool install_document(void *view, const char *bytes, size_t length)
@@ -228,6 +243,7 @@ extern "C" void hash_file_bytes(const char *prefix, size_t prefixLength, const c
 namespace {
 using Source = SessionStore::Kind;
 enum class CloseChoice { Ask, Save, Discard };
+enum class ReloadMode { KeepPosition, GoToEnd, Monitor };
 constexpr auto saveAllConfirmation = "SaveAllConfirm";
 constexpr auto multiSelectionKey = "Editing/multiSelection";
 constexpr auto columnToMultiEditKey = "Editing/columnSel2MultiEdit";
@@ -260,6 +276,8 @@ struct DocumentState
 	bool manualLanguage = false;
 	bool userReadOnly = false;
 	bool diskReadOnly = false;
+	LogMonitor *monitoring = nullptr;
+	bool refreshingMonitor = false;
 	QString sessionId = QUuid::createUuid().toString(QUuid::WithoutBraces);
 	QString diskStamp;
 	// The disk revision the user chose to leave out of the buffer. Save still checks diskStamp.
@@ -324,7 +342,10 @@ public:
 		static const QIcon saved(":/tabs/saved.ico"), unsaved(":/tabs/unsaved.ico"), readOnly(":/tabs/readonly.ico");
 		static const QIcon darkSaved(":/tabs/dark-saved.ico"), darkUnsaved(":/tabs/dark-unsaved.ico"), darkReadOnly(":/tabs/dark-readonly.ico");
 		static const QIcon diskReadOnly(":/tabs/system-readonly.ico"), darkDiskReadOnly(":/tabs/dark-system-readonly.ico");
+		static const QIcon monitored(":/tabs/monitoring.ico"), darkMonitored(":/tabs/dark-monitoring.ico");
 		const bool dark = palette().color(QPalette::Base).lightness() < 128;
+		if (doc->monitoring)
+			return dark ? darkMonitored : monitored;
 		if (doc->diskReadOnly)
 			return dark ? darkDiskReadOnly : diskReadOnly;
 		if (send(SCI_GETREADONLY))
@@ -503,10 +524,10 @@ bool confirmFileChange(QMessageBox &dialog, QMessageBox::StandardButton defaultB
 class PreviewWindow final : public QMainWindow
 {
 public:
-	PreviewWindow(Load load, Restore restore, Save save, Search search, FindMatches matches, CollectStats stats, NppLineSort::Sort sort);
+	PreviewWindow(Load load, Restore restore, Save save, Search search, FindMatches matches, CollectStats stats, NppLineSort::Sort sort, MonitorLoader monitorLoader);
 	bool addDocument(Source source, const QString &path = {}, DocumentPage *replaced = nullptr, const SessionStore::Entry *entry = nullptr);
-	void openPaths(const QStringList &paths);
-	bool startSession(bool bypass, bool demo);
+	void openPaths(const QStringList &paths, bool monitorExisting = false);
+	bool startSession(bool bypass, bool demo, bool monitorOnOpen);
 	void loadSessionFile(const QString &path);
 
 protected:
@@ -515,6 +536,7 @@ protected:
 
 private:
 	Load _load;
+	MonitorLoader _monitorLoader;
 	Restore _restore;
 	Save _save;
 	Search _search;
@@ -542,6 +564,7 @@ private:
 	QSettings _preferences{QSettings::IniFormat, QSettings::UserScope, "notepad-plus-plus", "linux-preview"};
 	std::unique_ptr<SessionStore> _session;
 	QTimer _backupTimer;
+	bool _monitorOnOpen = false;
 	bool _fileCheckQueued = false;
 	bool _applicationActivated = false;
 	bool _checkingFiles = false;
@@ -613,7 +636,13 @@ private:
 	void closeGroup(int command);
 	void closePages(const QList<DocumentPage *> &targets, bool allOrCancel);
 	void reloadFile();
-	bool reloadDocument(DocumentPage *page, const NppFileStatus::Observation &disk, bool goToEnd);
+	bool reloadDocument(DocumentPage *page, const NppFileStatus::Observation &disk, ReloadMode mode, const void *prepared = nullptr);
+	void toggleMonitoring();
+	void startMonitoring(DocumentPage *page);
+	void setMonitoring(DocumentPage *page, bool enabled);
+	bool visibleInView(DocumentPage *page) const;
+	void pollMonitor(DocumentPage *page);
+	void showMonitorError(DocumentPage *page, const char *error);
 	void queueFileCheck(bool applicationActivated = false);
 	void checkDocument(DocumentPage *page);
 	void updateReadOnlyActions(DocumentPage *page);
@@ -743,9 +772,12 @@ void PreviewWindow::transferPage(DocumentPage *page, bool clone)
 	auto *target = otherView(source);
 	if (!clone && source->count() == 1 && !target->count())
 		return;
+	const bool resumeMonitor = !clone && page->doc->monitoring;
 	auto *destination = clonePage(page, target);
 	if (!clone)
 		removePage(page);
+	if (resumeMonitor)
+		setMonitoring(destination, true);
 	normalizeViews();
 	activatePage(destination);
 	queueSnapshot();
@@ -991,8 +1023,9 @@ void PreviewWindow::confirmRecoveredSession(const QString &diagnostic)
 		showFileError(NppUiLanguage::port("session.resume-failed"), error, archivePath);
 }
 
-bool PreviewWindow::startSession(bool bypass, bool demo)
+bool PreviewWindow::startSession(bool bypass, bool demo, bool monitorOnOpen)
 {
+	_monitorOnOpen = monitorOnOpen;
 	if (!bypass)
 	{
 		_session = std::make_unique<SessionStore>(sessionDirectory());
@@ -1261,6 +1294,8 @@ bool PreviewWindow::addDocument(Source source, const QString &path, DocumentPage
 	}
 	auto *attached = attachPage(std::move(page), _tabs);
 	setDiskReadOnly(attached, disk.readOnly);
+	if (_monitorOnOpen && source == Source::File && !recovered && disk.state == NppFileStatus::State::Present)
+		setMonitoring(attached, true);
 	if (replaced)
 		removePage(replaced);
 	return true;
@@ -1278,6 +1313,8 @@ DocumentPage *PreviewWindow::attachPage(std::unique_ptr<DocumentPage> page, Docu
 	page.release(); // The tab widget now owns the editor.
 	connect(editor, &ScintillaEditBase::modified, this, [this, editor](Scintilla::ModificationFlags flags,
 		Scintilla::Position position, Scintilla::Position length) {
+		if (editor->doc->refreshingMonitor)
+			return;
 		if (static_cast<int>(flags) & (SC_MOD_INSERTTEXT | SC_MOD_DELETETEXT))
 		{
 			editor->doc->needsBackup = true;
@@ -1290,6 +1327,8 @@ DocumentPage *PreviewWindow::attachPage(std::unique_ptr<DocumentPage> page, Docu
 			_sessionChanged = true;
 	});
 	connect(editor, &ScintillaEditBase::savePointChanged, this, [this, editor] {
+		if (editor->doc->refreshingMonitor)
+			return;
 		updateCaption(editor, editor->isDirty());
 		updateSaveActions();
 		if (!editor->isDirty())
@@ -1335,7 +1374,7 @@ void PreviewWindow::openFiles()
 	openPaths(paths);
 }
 
-void PreviewWindow::openPaths(const QStringList &paths)
+void PreviewWindow::openPaths(const QStringList &paths, bool monitorExisting)
 {
 	for (const auto &argument : paths)
 	{
@@ -1344,6 +1383,8 @@ void PreviewWindow::openPaths(const QStringList &paths)
 		if (auto *existing = findFile(path))
 		{
 			activatePage(existing);
+			if (monitorExisting && !existing->doc->monitoring)
+				startMonitoring(existing);
 		}
 		else
 		{
@@ -1364,48 +1405,209 @@ void PreviewWindow::reloadFile()
 		if (!confirmFileChange(dialog))
 			return;
 	}
-	reloadDocument(page, NppFileStatus::inspect(page->doc->path), false);
+	reloadDocument(page, NppFileStatus::inspect(page->doc->path), ReloadMode::KeepPosition);
 }
 
-bool PreviewWindow::reloadDocument(DocumentPage *page, const NppFileStatus::Observation &disk, bool goToEnd)
+void PreviewWindow::toggleMonitoring()
 {
+	auto *page = currentDocument();
+	if (page->doc->monitoring)
+		setMonitoring(page, false);
+	else
+		startMonitoring(page);
+}
+
+void PreviewWindow::startMonitoring(DocumentPage *page)
+{
+	const auto disk = NppFileStatus::inspect(page->doc->path);
+	if (disk.state == NppFileStatus::State::Present && !page->isDirty())
+	{
+		setDiskReadOnly(page, disk.readOnly);
+		setMonitoring(page, true);
+		return;
+	}
+	updateReadOnlyActions(page); // QAction toggles before delivering triggered().
+	const char *key = disk.state == NppFileStatus::State::Present ? "DocTooDirtyToMonitor" : "DocNoExistToMonitor";
+	QMessageBox::information(this, NppUiLanguage::message(key, "title"), NppUiLanguage::message(key, "message"));
+}
+
+void PreviewWindow::setMonitoring(DocumentPage *page, bool enabled)
+{
+	auto &monitor = page->doc->monitoring;
+	if (bool(monitor) == enabled)
+		return;
+	if (enabled)
+	{
+		monitor = new LogMonitor(page->doc->path, page);
+		connect(monitor, &QTimer::timeout, page, [this, page] { pollMonitor(page); });
+		monitor->start();
+	}
+	else
+	{
+		showMonitorError(page, nullptr);
+		monitor->stop();
+		monitor->deleteLater();
+		monitor = nullptr;
+	}
+	page->doc->userReadOnly = false;
+	applyReadOnly(page);
+	queueSnapshot();
+}
+
+bool PreviewWindow::visibleInView(DocumentPage *page) const
+{
+	return std::any_of(_views.begin(), _views.end(), [page](DocumentTabs *view) {
+		const auto *current = static_cast<DocumentPage *>(view->currentWidget());
+		return current && current->doc == page->doc;
+	});
+}
+
+void PreviewWindow::showMonitorError(DocumentPage *page, const char *error)
+{
+	auto &previous = page->doc->monitoring->lastError;
+	const QString message = error ? NppUiLanguage::port(error) : QString();
+	if (auto *active = currentDocument(); active && active->doc == page->doc)
+	{
+		if (!message.isEmpty())
+			statusBar()->showMessage(message);
+		else if (!previous.isEmpty() && statusBar()->currentMessage() == previous)
+			statusBar()->clearMessage();
+	}
+	previous = message;
+}
+
+struct MonitorUpdate
+{
+	NppFileStatus::Observation disk;
+	QString knownStamp;
+	std::shared_ptr<void> prepared;
+	const char *error = nullptr;
+};
+
+MonitorUpdate readMonitoredFile(MonitorLoader loader, const QString &path, QString knownStamp, const QString &failedStamp, bool visible)
+{
+	using namespace NppFileStatus;
+	MonitorUpdate update{inspect(path), std::move(knownStamp), {}, nullptr};
+	auto &disk = update.disk;
+	if (!visible || disk.state != State::Present || disk.stamp == failedStamp || matchesRevision(path, disk, update.knownStamp))
+		return update;
+	void *data = nullptr;
+	update.error = loader.prepare(QFile::encodeName(path).constData(), disk.stamp.section(':', 0, 0).toULongLong(),
+		disk.stamp.section(':', 1, 1).toULongLong(), &data);
+	if (data)
+		update.prepared = std::shared_ptr<void>(data, loader.release);
+	auto after = inspect(path);
+	if (after.stamp != disk.stamp)
+	{
+		// Publish a snapshot of a growing inode even if more lines arrived during the read.
+		// A truncation, removal or replacement must be checked again on its own revision.
+		const bool grew = after.state == State::Present && after.stamp.section(':', 0, 1) == disk.stamp.section(':', 0, 1)
+			&& after.stamp.section(':', 2, 2).toULongLong() > disk.stamp.section(':', 2, 2).toULongLong();
+		if (!grew)
+			return {std::move(after), std::move(update.knownStamp), {}, nullptr};
+	}
+	return update;
+}
+
+void PreviewWindow::pollMonitor(DocumentPage *page)
+{
+	auto *monitor = page->doc->monitoring;
+	if (_restoring || !monitor || monitor->pending)
+		return;
+	monitor->pending = true;
+	const auto path = page->doc->path;
+	const auto baseline = page->doc->diskStamp;
+	auto *job = new QFutureWatcher<MonitorUpdate>(monitor);
+	connect(job, &QFutureWatcher<MonitorUpdate>::finished, monitor, [this, job, monitor, page, baseline, generation = monitor->generation] {
+		job->deleteLater();
+		if (page->doc->monitoring != monitor || monitor->generation != generation)
+			return;
+		monitor->pending = false;
+		if (page->doc->diskStamp != baseline)
+			return;
+		const auto update = job->result();
+		const auto &disk = update.disk;
+		if (monitor->nameRemoved(disk) || disk.state == NppFileStatus::State::Missing || page->isDirty())
+		{
+			setMonitoring(page, false);
+			if (disk.state != NppFileStatus::State::Inaccessible)
+				setDiskReadOnly(page, disk.readOnly);
+			return;
+		}
+		if (disk.state != NppFileStatus::State::Present)
+			return;
+		setDiskReadOnly(page, disk.readOnly);
+		page->doc->diskStamp = update.knownStamp;
+		if (!visibleInView(page))
+			return;
+		if (update.error)
+		{
+			// An incomplete character can become decodable on the next write.
+			if (qstrcmp(update.error, "io.invalid-utf8") == 0 || qstrcmp(update.error, "io.invalid-utf16") == 0)
+				monitor->failedStamp = disk.stamp;
+			showMonitorError(page, update.error);
+		}
+		else if (update.prepared && reloadDocument(page, disk, ReloadMode::Monitor, update.prepared.get()))
+			monitor->failedStamp.clear();
+	});
+	job->setFuture(QtConcurrent::run(readMonitoredFile, _monitorLoader, path, baseline, monitor->failedStamp, visibleInView(page)));
+}
+
+bool PreviewWindow::reloadDocument(DocumentPage *page, const NppFileStatus::Observation &disk, ReloadMode mode, const void *prepared)
+{
+	const QScopedValueRollback updating(page->doc->refreshingMonitor, mode == ReloadMode::Monitor);
+	const auto oldDocument = page->send(SCI_GETDOCPOINTER);
 	QList<std::pair<DocumentPage *, NppSession::File>> positions;
 	for (auto *view : _views)
 		if (auto *peer = peerIn(page, view))
 			positions.append({peer, sessionFileInfo(peer)});
 	const auto path = QFile::encodeName(page->doc->path);
-	if (const char *error = _load(page, path.constData(), &page->doc->info))
+	const char *error = prepared ? _monitorLoader.install(page, prepared, &page->doc->info) : _load(page, path.constData(), &page->doc->info);
+	if (error)
 	{
-		showFileError(NppUiLanguage::message("OpenFileNoFolderError", "title"), NppUiLanguage::port(error), page->doc->path);
+		if (mode != ReloadMode::Monitor)
+			showFileError(NppUiLanguage::message("OpenFileNoFolderError", "title"), NppUiLanguage::port(error), page->doc->path);
+		else
+			showMonitorError(page, error);
 		return false;
 	}
 	page->doc->savedEncoding = page->doc->info.encoding;
 	page->doc->recordDiskRevision(disk);
-	for (const auto &[peer, location] : positions)
-		if (peer != page)
-			peer->send(SCI_SETDOCPOINTER, 0, page->send(SCI_GETDOCPOINTER));
-	setDocumentLanguage(page, page->doc->manualLanguage ? page->doc->language : page->detectLanguage(page->doc->path), true);
-	for (const auto &[peer, location] : positions)
-	{
-		_viewOptions->attach(*peer);
-		SessionView::restore(*peer, location, peer == page);
-	}
+	const auto newDocument = page->send(SCI_GETDOCPOINTER);
+	const bool replaced = newDocument != oldDocument;
+	if (replaced)
+		for (const auto &[peer, location] : positions)
+			if (peer != page)
+				peer->send(SCI_SETDOCPOINTER, 0, newDocument);
+	setDocumentLanguage(page, page->doc->manualLanguage ? page->doc->language : page->detectLanguage(page->doc->path), replaced);
+	if (replaced)
+		for (const auto &[peer, location] : positions)
+		{
+			_viewOptions->attach(*peer);
+			SessionView::restore(*peer, location, peer == page);
+		}
 	setDiskReadOnly(page, disk.readOnly);
-	if (goToEnd)
+	if (mode != ReloadMode::KeepPosition)
 		for (auto *view : _views)
 			if (auto *visible = static_cast<DocumentPage *>(view->currentWidget()); visible && visible->doc == page->doc)
 			{
 				visible->send(SCI_DOCUMENTEND);
-				break;
+				if (mode != ReloadMode::Monitor)
+					break;
 			}
 	updateCaption(page, false);
 	if (auto *active = currentDocument(); active && active->doc == page->doc)
 		updateActiveInfo(active);
 	else
 		updateSaveActions();
-	_retirePrevious = true;
-	periodicSnapshot();
-	statusBar()->showMessage(NppUiLanguage::port("file.reloaded"));
+	if (mode != ReloadMode::Monitor)
+	{
+		_retirePrevious = true;
+		periodicSnapshot();
+		statusBar()->showMessage(NppUiLanguage::port("file.reloaded"));
+	}
+	else
+		showMonitorError(page, nullptr);
 	return true;
 }
 
@@ -1452,6 +1654,8 @@ void PreviewWindow::queueFileCheck(bool applicationActivated)
 void PreviewWindow::checkDocument(DocumentPage *page)
 {
 	using namespace NppFileStatus;
+	if (page->doc->monitoring)
+		return;
 	const auto &path = page->doc->path;
 	auto disk = inspect(path);
 	if (disk.state == State::Inaccessible)
@@ -1492,7 +1696,8 @@ void PreviewWindow::checkDocument(DocumentPage *page)
 			return;
 		}
 	}
-	if (!missing && accept && reloadDocument(page, disk, NppFileDetection::goToEnd(_preferences)))
+	const auto mode = NppFileDetection::goToEnd(_preferences) ? ReloadMode::GoToEnd : ReloadMode::KeepPosition;
+	if (!missing && accept && reloadDocument(page, disk, mode))
 		return;
 	// Retain the editor contents (and undo history), including when decoding the new file failed.
 	page->doc->acknowledgedChange = observed.isEmpty() ? revision(path, disk) : observed;
@@ -1815,6 +2020,8 @@ bool PreviewWindow::writeFile(DocumentPage *page, const QString &path, bool copy
 		_recentFiles->opened(path);
 	}
 	page->doc->source = Source::File;
+	if (page->doc->monitoring && page->doc->path != path)
+		page->doc->monitoring->setPath(path);
 	page->doc->path = path;
 	page->doc->recordDiskRevision(destination.written);
 	setDiskReadOnly(page, NppFileStatus::inspect(path).readOnly);
@@ -1866,6 +2073,8 @@ bool PreviewWindow::mayClose(DocumentPage *page, CloseChoice *remaining)
 
 void PreviewWindow::removePage(DocumentPage *page)
 {
+	if (page->doc->monitoring)
+		setMonitoring(page, false);
 	auto *view = tabsFor(page);
 	if (auto *peer = peerIn(page, otherView(view)))
 		_results->rebindDocument(page, peer);
@@ -2115,7 +2324,7 @@ void PreviewWindow::addEditMenu()
 void PreviewWindow::applyReadOnly(DocumentPage *page)
 {
 	// SCI_SETREADONLY belongs to the Scintilla document shared by both views.
-	page->send(SCI_SETREADONLY, page->doc->userReadOnly || page->doc->diskReadOnly);
+	page->send(SCI_SETREADONLY, page->doc->monitoring || page->doc->userReadOnly || page->doc->diskReadOnly);
 	updateCaption(page, page->isDirty());
 	auto *active = currentDocument();
 	if (active && active->doc == page->doc)
@@ -2127,7 +2336,7 @@ void PreviewWindow::applyReadOnly(DocumentPage *page)
 
 void PreviewWindow::setUserReadOnly(DocumentPage *page, bool enabled)
 {
-	if (page->doc->userReadOnly == enabled)
+	if (page->doc->monitoring || page->doc->userReadOnly == enabled)
 		return;
 	page->doc->userReadOnly = enabled;
 	applyReadOnly(page);
@@ -2137,7 +2346,7 @@ void PreviewWindow::setUserReadOnly(DocumentPage *page, bool enabled)
 void PreviewWindow::setDiskReadOnly(DocumentPage *page, bool enabled)
 {
 	// Reload installs a new Scintilla document, including when its permissions remain the same.
-	if (page->doc->diskReadOnly == enabled && bool(page->send(SCI_GETREADONLY)) == (enabled || page->doc->userReadOnly))
+	if (page->doc->diskReadOnly == enabled && bool(page->send(SCI_GETREADONLY)) == (enabled || page->doc->userReadOnly || page->doc->monitoring))
 		return;
 	page->doc->diskReadOnly = enabled;
 	applyReadOnly(page);
@@ -2146,9 +2355,15 @@ void PreviewWindow::setDiskReadOnly(DocumentPage *page, bool enabled)
 void PreviewWindow::updateReadOnlyActions(DocumentPage *page)
 {
 	const bool writable = !page->send(SCI_GETREADONLY);
+	const bool monitored = page->doc->monitoring;
+	auto *monitor = _menus.command(IDM_VIEW_MONITORING);
+	monitor->setEnabled(page->doc->source == Source::File);
+	monitor->setChecked(monitored);
 	auto *userReadOnly = _menus.command(IDM_EDIT_TOGGLEREADONLY);
-	userReadOnly->setEnabled(!page->doc->diskReadOnly);
-	userReadOnly->setChecked(page->doc->userReadOnly);
+	userReadOnly->setEnabled(!monitored && !page->doc->diskReadOnly);
+	userReadOnly->setChecked(monitored || page->doc->userReadOnly);
+	for (int id : {IDM_EDIT_SETREADONLYFORALLDOCS, IDM_EDIT_CLEARREADONLYFORALLDOCS})
+		_menus.command(id)->setEnabled(!monitored);
 	_menus.command(IDM_EDIT_TOGGLESYSTEMREADONLY)->setChecked(page->doc->diskReadOnly);
 	for (int id : NppEdit::commandIds)
 		_menus.command(id)->setEnabled(writable);
@@ -2289,6 +2504,7 @@ void PreviewWindow::addViewMenu()
 	for (int id : NppFolding::commandIds)
 		onCommand(id, [this, id] { NppFolding::execute(*currentDocument(), id); });
 	onCommand(IDM_VIEW_SUMMARY, &PreviewWindow::showSummary);
+	onCommand(IDM_VIEW_MONITORING, [this] { toggleMonitoring(); })->setCheckable(true);
 	_zoom = {_preferences.value("View/Zoom", 0).toInt(), _preferences.value("View/Zoom2", 0).toInt()};
 	_syncZoom = _preferences.value("View/SyncZoom", false).toBool();
 	auto *syncZoom = onCommand(IDM_VIEW_ZOOM_SYNC, [this](bool enabled) {
@@ -2729,8 +2945,8 @@ void PreviewWindow::addLanguageActions()
 	}
 }
 
-PreviewWindow::PreviewWindow(Load load, Restore restore, Save save, Search search, FindMatches matches, CollectStats stats, NppLineSort::Sort sort) :
-	_load(load), _restore(restore), _save(save), _search(search), _matches(matches), _stats(stats), _sort(sort), _menus(menuBar())
+PreviewWindow::PreviewWindow(Load load, Restore restore, Save save, Search search, FindMatches matches, CollectStats stats, NppLineSort::Sort sort, MonitorLoader monitorLoader) :
+	_load(load), _monitorLoader(monitorLoader), _restore(restore), _save(save), _search(search), _matches(matches), _stats(stats), _sort(sort), _menus(menuBar())
 {
 	onCommand(IDM_FILE_NEW, [this] { addDocument(Source::Untitled); });
 	connect(qApp, &QGuiApplication::applicationStateChanged, this, [this](Qt::ApplicationState state) {
@@ -2874,7 +3090,7 @@ PreviewWindow::PreviewWindow(Load load, Restore restore, Save save, Search searc
 }
 }
 
-extern "C" int open_window(int argc, char **argv, Load load, Restore restore, Save save, Search search, FindMatches matches, CollectStats stats, NppLineSort::Sort sort)
+extern "C" int open_window(int argc, char **argv, Load load, Restore restore, Save save, Search search, FindMatches matches, CollectStats stats, NppLineSort::Sort sort, MonitorLoader monitorLoader)
 {
 	const QLocale regionalFormats;
 	const auto &catalog = NppUiLanguage::catalog(QFile::decodeName(argv[0]));
@@ -2896,9 +3112,9 @@ extern "C" int open_window(int argc, char **argv, Load load, Restore restore, Sa
 	if (!locale.isEmpty() && qtBase.load(QLocale(locale), "qtbase", "_", QLibraryInfo::path(QLibraryInfo::TranslationsPath)))
 		app.installTranslator(&qtBase);
 	app.setWindowIcon(QIcon(":/app/npp.ico"));
-	PreviewWindow window(load, restore, save, search, matches, stats, sort);
+	PreviewWindow window(load, restore, save, search, matches, stats, sort, monitorLoader);
 	QStringList paths;
-	bool parseOptions = true, demo = false, noSession = false, openSession = false;
+	bool parseOptions = true, demo = false, noSession = false, openSession = false, monitor = false;
 	for (const auto &arg : app.arguments().mid(1))
 	{
 		if (parseOptions && arg == "--")
@@ -2909,10 +3125,12 @@ extern "C" int open_window(int argc, char **argv, Load load, Restore restore, Sa
 			noSession = true;
 		else if (parseOptions && arg == "-openSession")
 			openSession = true;
+		else if (parseOptions && arg == "-monitor")
+			monitor = true;
 		else
 			paths.append(arg);
 	}
-	if (!window.startSession(noSession || demo, demo))
+	if (!window.startSession(noSession || demo, demo, monitor))
 		return 1;
 	if (openSession)
 	{
@@ -2920,7 +3138,7 @@ extern "C" int open_window(int argc, char **argv, Load load, Restore restore, Sa
 			window.loadSessionFile(path);
 	}
 	else
-		window.openPaths(paths);
+		window.openPaths(paths, monitor);
 	const auto snapshot = qEnvironmentVariable("NPP_PREVIEW_SNAPSHOT");
 	if (!snapshot.isEmpty())
 		QTimer::singleShot(350, &window, [&window, snapshot] { window.grab().save(snapshot); });
