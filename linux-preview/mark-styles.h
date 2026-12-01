@@ -90,24 +90,6 @@ inline void menuColours(UpstreamMenu &menus, const QPalette &palette)
 	paint(NppMark::colour(palette), {IDM_SEARCH_GONEXTMARKER_DEF, IDM_SEARCH_GOPREVMARKER_DEF, IDM_SEARCH_MARKEDTOCLIP});
 }
 
-inline std::pair<sptr_t, sptr_t> tokenRange(ScintillaEditBase &editor, bool selectWord)
-{
-	auto start = editor.send(SCI_GETSELECTIONSTART);
-	auto end = editor.send(SCI_GETSELECTIONEND);
-	if (start == end)
-	{
-		const auto caret = editor.send(SCI_GETCURRENTPOS);
-		start = editor.send(SCI_WORDSTARTPOSITION, caret, true);
-		end = editor.send(SCI_WORDENDPOSITION, caret, true);
-		if (selectWord && start < end)
-		{
-			editor.send(SCI_SETSELECTIONSTART, start);
-			editor.send(SCI_SETSELECTIONEND, end);
-		}
-	}
-	return {start, end};
-}
-
 inline QByteArray selectedToken(ScintillaEditBase &editor, sptr_t start, sptr_t end)
 {
 	const auto count = editor.send(SCI_GETSELECTIONS);
@@ -134,7 +116,7 @@ inline QByteArray selectedToken(ScintillaEditBase &editor, sptr_t start, sptr_t 
 
 inline void markAll(ScintillaEditBase &editor, int style, const QSettings &settings, FindMatches matches)
 {
-	const auto [start, end] = tokenRange(editor, true);
+	const auto [start, end] = NppEdit::selectionOrWord(editor, true);
 	if (start == end)
 		return;
 	QByteArray token = selectedToken(editor, start, end);
@@ -173,7 +155,7 @@ inline void install(UpstreamMenu &menus, QSettings &settings, FindMatches matche
 		const int style = s.indicator;
 		bind(s.all, [style, &settings, matches](ScintillaEditBase &editor) { markAll(editor, style, settings, matches); });
 		bind(s.one, [style](ScintillaEditBase &editor) {
-			const auto [start, end] = tokenRange(editor, false);
+			const auto [start, end] = NppEdit::selectionOrWord(editor, false);
 			NppMark::add(editor, start, end, false, style);
 		});
 		bind(s.clear, [style](ScintillaEditBase &editor) { NppMark::clear(editor, false, false, style); });

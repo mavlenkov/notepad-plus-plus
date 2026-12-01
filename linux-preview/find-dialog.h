@@ -48,6 +48,7 @@ public:
 		showPage(MarkTab, selectedText, initialSelection);
 	}
 	void repeat(bool backwards, Query query = Query::Field);
+	void findSelection(const QString &pattern, bool backwards, bool setFindText);
 
 protected:
 	void reject() override;
@@ -112,6 +113,7 @@ private:
 	void setStatus(const QString &message = {}, const QString &hint = {}, bool markResult = false);
 	void updateOpacity();
 	void findByDirection();
+	unsigned literalFlags() const;
 	void run(Action action, Query query = Query::Field);
 };
 
@@ -583,6 +585,35 @@ inline void FindDialog::repeat(bool backwards, Query query)
 	run(backwards ? Action::Previous : Action::Next, query);
 }
 
+inline unsigned FindDialog::literalFlags() const
+{
+	unsigned flags = 0;
+	if (_wholeWord->isChecked())
+		flags |= WholeWord;
+	if (_matchCase->isChecked())
+		flags |= MatchCase;
+	if (_wrap->isChecked())
+		flags |= Wrap;
+	return flags;
+}
+
+inline void FindDialog::findSelection(const QString &pattern, bool backwards, bool setFindText)
+{
+	if (pattern.isEmpty())
+		return;
+	if (setFindText)
+	{
+		_lastSearch = pattern;
+		_find->setEditText(pattern);
+		_find->lineEdit()->selectAll();
+	}
+	QString hint;
+	const auto result = _handler(backwards ? Action::Previous : Action::Next, Mode::Normal,
+		setFindText ? literalFlags() : Wrap, pattern, {}, hint);
+	setStatus(result, hint);
+	updateSelection();
+}
+
 inline void FindDialog::run(Action action, Query query)
 {
 	const auto pattern = query == Query::Last ? _lastSearch : _find->currentText();
@@ -610,13 +641,7 @@ inline void FindDialog::run(Action action, Query query)
 		mode = Mode::Regex;
 	else if (_extended->isChecked())
 		mode = Mode::Extended;
-	unsigned flags = 0;
-	if (_wholeWord->isChecked())
-		flags |= WholeWord;
-	if (_matchCase->isChecked())
-		flags |= MatchCase;
-	if (_wrap->isChecked())
-		flags |= Wrap;
+	unsigned flags = literalFlags();
 	if (mode == Mode::Regex && _dotNewline->isChecked())
 		flags |= DotNewline;
 	if (_backwards->isChecked())

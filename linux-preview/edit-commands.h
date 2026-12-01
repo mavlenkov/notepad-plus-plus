@@ -30,6 +30,26 @@ struct Range
 	sptr_t end;
 };
 
+inline Range selectionOrWord(ScintillaEditBase &editor, bool selectWord)
+{
+	auto start = editor.send(SCI_GETSELECTIONSTART);
+	auto end = editor.send(SCI_GETSELECTIONEND);
+	if (start == end)
+	{
+		const auto caret = editor.send(SCI_GETCURRENTPOS);
+		start = editor.send(SCI_WORDSTARTPOSITION, caret, true);
+		end = editor.send(SCI_WORDENDPOSITION, caret, true);
+		if (selectWord && start < end)
+		{
+			editor.send(SCI_SETSELECTIONSTART, start);
+			editor.send(SCI_SETSELECTIONEND, end);
+			// A rectangular selection keeps its original corners when these stream bounds are set.
+			return {editor.send(SCI_GETSELECTIONSTART), editor.send(SCI_GETSELECTIONEND)};
+		}
+	}
+	return {start, end};
+}
+
 struct BeginEndSelection
 {
 	int command = 0;

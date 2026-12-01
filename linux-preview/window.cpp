@@ -200,6 +200,7 @@ public:
 	explicit DocumentPage(QWidget *parent, std::shared_ptr<DocumentState> state = std::make_shared<DocumentState>()) :
 		ScintillaEditBase(parent), doc(std::move(state)) {}
 	const std::shared_ptr<DocumentState> doc;
+	QPointer<QAction> volatileFindNext;
 
 	QString name() const
 	{
@@ -271,12 +272,22 @@ public:
 protected:
 	bool event(QEvent *event) override
 	{
-		// The physical Delete key has special handling at multiple line endings.
-		// The Edit menu's Delete action remains the ordinary Scintilla command.
-		if (event->type() == QEvent::ShortcutOverride)
+		const auto type = event->type();
+		if (type == QEvent::ShortcutOverride || type == QEvent::KeyPress)
 		{
 			const auto *key = static_cast<QKeyEvent *>(event);
-			if (key->key() == Qt::Key_Delete && key->modifiers() == Qt::NoModifier && send(SCI_GETSELECTIONS) > 1)
+			// XKB can deliver Ctrl+Alt+F3 as XF86Switch_VT_3. Qt then matches Ctrl+F3.
+			constexpr quint32 switchVt3 = 0x1008fe03;
+			if (key->nativeVirtualKey() == switchVt3 && key->modifiers() == (Qt::ControlModifier | Qt::AltModifier)
+				&& volatileFindNext && volatileFindNext->isEnabled())
+			{
+				event->accept();
+				if (type == QEvent::KeyPress)
+					volatileFindNext->trigger();
+				return true;
+			}
+			// The physical Delete key has special handling at multiple line endings.
+			if (type == QEvent::ShortcutOverride && key->key() == Qt::Key_Delete && key->modifiers() == Qt::NoModifier && send(SCI_GETSELECTIONS) > 1)
 			{
 				event->accept();
 				return true;
@@ -982,6 +993,7 @@ void PreviewWindow::loadSessionFile(const QString &path)
 void PreviewWindow::preparePage(DocumentPage &page)
 {
 	styleEditor(page);
+	page.volatileFindNext = _menus.command(IDM_SEARCH_VOLATILE_FINDNEXT);
 	page.setMultiEditing(_preferences.value(multiSelectionKey, true).toBool(), _preferences.value(columnToMultiEditKey, true).toBool());
 	page.send(SCI_SETADDITIONALSELECTIONTYPING, true);
 	page.send(SCI_SETVIRTUALSPACEOPTIONS, SCVS_RECTANGULARSELECTION);
@@ -1808,23 +1820,18 @@ void PreviewWindow::showSummary()
 	dialog.exec();
 }
 
-QString textForFind(ScintillaEditBase &editor)
+QString textForFind(ScintillaEditBase &editor, bool limitToFindField = true)
 {
-	auto start = editor.send(SCI_GETSELECTIONSTART);
-	auto end = editor.send(SCI_GETSELECTIONEND);
-	if (start == end)
-	{
-		start = editor.send(SCI_WORDSTARTPOSITION, start, true);
-		end = editor.send(SCI_WORDENDPOSITION, end, true);
-		if (start != end)
-			editor.send(SCI_SETSEL, start, end);
-	}
-	// Notepad++ defaults to a maximum of 1024 selected characters in "Find what".
-	constexpr intptr_t maxCharacters = 1024;
-	if (end == start || end - start > 4 * maxCharacters || editor.send(SCI_COUNTCHARACTERS, start, end) > maxCharacters)
+	const auto [start, end] = NppEdit::selectionOrWord(editor, true);
+	// The Find field limits the main selection to 1024 characters. A temporary search takes any length.
+	constexpr sptr_t maxCharacters = 1024;
+	if (end == start || (limitToFindField && (end - start > 4 * maxCharacters
+		|| editor.send(SCI_COUNTCHARACTERS, start, end) > maxCharacters)))
 		return {};
-	const auto *text = reinterpret_cast<const char *>(editor.send(SCI_GETRANGEPOINTER, start, end - start));
-	return text ? QString::fromUtf8(text, end - start) : QString();
+	const auto size = editor.send(SCI_GETSELTEXT);
+	QByteArray text(size + 1, Qt::Uninitialized);
+	editor.send(SCI_GETSELTEXT, 0, reinterpret_cast<sptr_t>(text.data()));
+	return QString::fromUtf8(text.constData(), size);
 }
 
 QString PreviewWindow::findAll(const QByteArray &needle, unsigned mode, unsigned flags, bool allDocuments)
@@ -1979,6 +1986,19 @@ void PreviewWindow::addSearchMenu()
 	auto *previous = onCommand(IDM_SEARCH_FINDPREV, [dialog] { dialog->repeat(true, FindDialog::Query::Last); });
 	next->setEnabled(false);
 	previous->setEnabled(false);
+	for (int id : {IDM_SEARCH_SETANDFINDNEXT, IDM_SEARCH_SETANDFINDPREV, IDM_SEARCH_VOLATILE_FINDNEXT, IDM_SEARCH_VOLATILE_FINDPREV})
+	{
+		onCommand(id, [this, dialog, next, previous, id] {
+			const bool setFindText = id == IDM_SEARCH_SETANDFINDNEXT || id == IDM_SEARCH_SETANDFINDPREV;
+			if (setFindText)
+			{
+				next->setEnabled(true);
+				previous->setEnabled(true);
+			}
+			const bool backwards = id == IDM_SEARCH_SETANDFINDPREV || id == IDM_SEARCH_VOLATILE_FINDPREV;
+			dialog->findSelection(textForFind(*currentDocument(), setFindText), backwards, setFindText);
+		});
+	}
 	auto show = [this, dialog, next, previous, selectedCharacters](int id) {
 		next->setEnabled(true);
 		previous->setEnabled(true);

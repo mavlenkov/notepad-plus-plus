@@ -239,6 +239,15 @@ void tokens(QMainWindow &window, ScintillaEditBase &editor)
 	const auto rows = columns.indexOf("aa\r\nbb\r\n");
 	check(marks(editor, 23) == Ranges{{rows, rows + 8}}, "upwards rectangle searches rows in document order with CRLF separators");
 
+	reset(editor, "fox fox");
+	editor.send(SCI_SETSELECTIONMODE, SC_SEL_RECTANGLE);
+	editor.send(SCI_SETRECTANGULARSELECTIONANCHOR, 1);
+	editor.send(SCI_SETRECTANGULARSELECTIONCARET, 1);
+	run(window, styles[0].all);
+	check(marks(editor, 25).isEmpty(), "an empty rectangle cannot expand to a stream selection for style all");
+	run(window, styles[0].one);
+	check(marks(editor, 25) == Ranges{{0, 3}}, "style one still marks the word under the rectangular caret");
+
 	const QByteArray word(1100, 'k');
 	reset(editor, word + " " + word);
 	editor.send(SCI_SETSEL, 0, word.size());

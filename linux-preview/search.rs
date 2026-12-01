@@ -93,6 +93,10 @@ impl Query<'_> {
     }
 
     fn select(&self, range: &Range<isize>) {
+        for position in [range.start, range.end] {
+            let line = self.send(SCI_LINEFROMPOSITION, position, 0);
+            self.send(SCI_ENSUREVISIBLE, line, 0);
+        }
         self.send(SCI_SETSEL, range.start, range.end);
         self.send(SCI_SCROLLCARET, 0, 0);
         self.send(SCI_CHOOSECARETX, 0, 0);
