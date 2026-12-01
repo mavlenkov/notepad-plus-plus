@@ -56,7 +56,7 @@
 #include "languages.h"
 #include "line-sort.h"
 #include "locale-sort.h"
-#include "mark.h"
+#include "mark-styles.h"
 #include "navigation.h"
 #include "recent-files.h"
 #include "search-results.h"
@@ -990,6 +990,7 @@ void PreviewWindow::preparePage(DocumentPage &page)
 	page.send(SCI_SETUNDOSELECTIONHISTORY, SC_UNDO_SELECTION_HISTORY_ENABLED | SC_UNDO_SELECTION_HISTORY_SCROLL);
 	NppBookmarks::install(page, qobject_cast<QMenu *>(_menus.command(IDM_SEARCH_TOGGLE_BOOKMARK)->parent()));
 	NppMark::configure(page);
+	NppMarkStyles::configure(page);
 	NppFolding::install(page);
 }
 
@@ -1240,13 +1241,14 @@ void PreviewWindow::addPreferencesMenu()
 		dialog.setWindowTitle(tr("Настройки"));
 		auto *layout = new QGridLayout(&dialog);
 		auto *categories = new QListWidget(&dialog);
-		categories->addItems({tr("Панель Вкладок"), tr("Правка 2"), tr("Резервное Копирование"), tr("Разное")});
+		categories->addItems({tr("Панель Вкладок"), tr("Правка 2"), tr("Подсветка"), tr("Резервное Копирование"), tr("Разное")});
 		categories->setMaximumWidth(190);
 		layout->addWidget(categories, 0, 0);
 		auto *pages = new QStackedWidget(&dialog);
 		layout->addWidget(pages, 0, 1);
 		pages->addWidget(_tabPreferences->page(pages));
 		pages->addWidget(multiEditingPage(pages));
+		pages->addWidget(NppMarkStyles::preferencesPage(pages, _preferences));
 		auto *backup = new QGroupBox(tr("Снимок Сессии и Периодическое Резервное Копирование"), pages);
 		auto *options = new QVBoxLayout(backup);
 		auto *remember = new QCheckBox(tr("Запоминать текущую сессию для следующего запуска"), backup);
@@ -1549,7 +1551,11 @@ void PreviewWindow::changeEvent(QEvent *event)
 	if (event->type() == QEvent::PaletteChange)
 		QTimer::singleShot(0, this, [this] {
 			for (auto *editor : allPages())
+			{
 				NppMark::configure(*editor);
+				NppMarkStyles::configure(*editor);
+			}
+			NppMarkStyles::menuColours(_menus, palette());
 			for (auto *page : uniqueDocuments())
 				updateCaption(page, page->isDirty());
 		});
@@ -1989,6 +1995,8 @@ void PreviewWindow::addSearchMenu()
 	onCommand(IDM_SEARCH_MARKEDTOCLIP, [this] { NppMark::copy(*currentDocument()); });
 	onCommand(IDM_SEARCH_GONEXTMARKER_DEF, [this] { NppMark::goTo(*currentDocument(), true); });
 	onCommand(IDM_SEARCH_GOPREVMARKER_DEF, [this] { NppMark::goTo(*currentDocument(), false); });
+	NppMarkStyles::install(_menus, _preferences, _matches, [this] { return currentDocument(); });
+	NppMarkStyles::menuColours(_menus, palette());
 }
 
 void PreviewWindow::setTabColour(DocumentPage *page, int colour)

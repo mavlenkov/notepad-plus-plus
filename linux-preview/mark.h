@@ -8,7 +8,10 @@
 #include <QApplication>
 #include <QClipboard>
 #include <QPalette>
-#include <QStringList>
+#include <QList>
+#include <algorithm>
+#include <initializer_list>
+#include <utility>
 
 #include "bookmarks.h"
 #include "SciLexer.h"
@@ -17,15 +20,15 @@ namespace NppMark
 {
 inline constexpr int indicator = SCE_UNIVERSAL_FOUND_STYLE;
 
-inline void goTo(ScintillaEditBase &editor, bool forward)
+inline void goTo(ScintillaEditBase &editor, bool forward, int style = indicator)
 {
 	// Follow the native commands across runs of marked and unmarked text, including their wrap at EOF.
 	const auto length = editor.send(SCI_GETLENGTH);
 	if (!length)
 		return;
-	const auto startAt = [&](sptr_t pos) { return editor.send(SCI_INDICATORSTART, indicator, pos); };
-	const auto endAt = [&](sptr_t pos) { return editor.send(SCI_INDICATOREND, indicator, pos); };
-	const auto marked = [&](sptr_t pos) { return editor.send(SCI_INDICATORVALUEAT, indicator, pos) != 0; };
+	const auto startAt = [&](sptr_t pos) { return editor.send(SCI_INDICATORSTART, style, pos); };
+	const auto endAt = [&](sptr_t pos) { return editor.send(SCI_INDICATOREND, style, pos); };
+	const auto marked = [&](sptr_t pos) { return editor.send(SCI_INDICATORVALUEAT, style, pos) != 0; };
 	const auto caret = editor.send(SCI_GETCURRENTPOS);
 	auto start = startAt(caret);
 	auto end = endAt(caret);
@@ -72,14 +75,25 @@ inline void goTo(ScintillaEditBase &editor, bool forward)
 	}
 }
 
+inline void configureStyle(ScintillaEditBase &editor, int style, QColor colour)
+{
+	editor.send(SCI_INDICSETSTYLE, style, INDIC_ROUNDBOX);
+	editor.send(SCI_INDICSETALPHA, style, 100);
+	editor.send(SCI_INDICSETUNDER, style, true);
+	editor.send(SCI_INDICSETFORE, style, colour.red() | (colour.green() << 8) | (colour.blue() << 16));
+}
+
+inline QColor colour(const QPalette &palette, unsigned number = 0)
+{
+	static constexpr QRgb colours[][6] = {
+#include "mark-colours.inc"
+	};
+	return QColor::fromRgb(colours[palette.color(QPalette::Base).lightness() < 128][number]);
+}
+
 inline void configure(ScintillaEditBase &editor)
 {
-	const bool dark = editor.palette().color(QPalette::Base).lightness() < 128;
-	editor.send(SCI_INDICSETSTYLE, indicator, INDIC_ROUNDBOX);
-	editor.send(SCI_INDICSETALPHA, indicator, 100);
-	editor.send(SCI_INDICSETUNDER, indicator, true);
-	// "Find Mark Style" in stylers.model.xml and DarkModeDefault.xml, in Scintilla's BGR order.
-	editor.send(SCI_INDICSETFORE, indicator, dark ? 0x8000ff : 0x0000ff);
+	configureStyle(editor, indicator, colour(editor.palette()));
 }
 
 // An empty search range skips the purge step as well as the search itself.
@@ -94,11 +108,11 @@ inline bool hasSearchRange(const ScintillaEditBase &editor, bool inSelection, bo
 	return editor.send(SCI_GETSELECTIONSTART) < editor.send(SCI_GETLENGTH);
 }
 
-inline void add(ScintillaEditBase &editor, sptr_t start, sptr_t end, bool bookmarkLines)
+inline void add(ScintillaEditBase &editor, sptr_t start, sptr_t end, bool bookmarkLines, int style = indicator)
 {
 	if (end > start)
 	{
-		editor.send(SCI_SETINDICATORCURRENT, indicator);
+		editor.send(SCI_SETINDICATORCURRENT, style);
 		editor.send(SCI_INDICATORFILLRANGE, start, end - start);
 	}
 	if (bookmarkLines)
@@ -110,11 +124,11 @@ inline void add(ScintillaEditBase &editor, sptr_t start, sptr_t end, bool bookma
 	}
 }
 
-inline void clear(ScintillaEditBase &editor, bool inSelection, bool bookmarkLines)
+inline void clear(ScintillaEditBase &editor, bool inSelection, bool bookmarkLines, int style = indicator)
 {
 	const auto start = inSelection ? editor.send(SCI_GETSELECTIONSTART) : 0;
 	const auto end = inSelection ? editor.send(SCI_GETSELECTIONEND) : editor.send(SCI_GETLENGTH);
-	editor.send(SCI_SETINDICATORCURRENT, indicator);
+	editor.send(SCI_SETINDICATORCURRENT, style);
 	editor.send(SCI_INDICATORCLEARRANGE, start, end - start);
 	if (!bookmarkLines)
 		return;
@@ -130,29 +144,40 @@ inline void clear(ScintillaEditBase &editor, bool inSelection, bool bookmarkLine
 		NppBookmarks::set(editor, line, false);
 }
 
-inline void copy(const ScintillaEditBase &editor)
+inline void copy(const ScintillaEditBase &editor, std::initializer_list<int> styles = {indicator})
 {
-	QStringList parts;
+	QList<std::pair<sptr_t, QString>> parts;
 	bool multiline = false;
 	const auto length = editor.send(SCI_GETLENGTH);
-	for (sptr_t start = 0; start < length;)
+	for (int style : styles)
 	{
-		const auto end = editor.send(SCI_INDICATOREND, indicator, start);
-		if (end <= start)
-			break;
-		if (editor.send(SCI_INDICATORVALUEAT, indicator, start))
+		for (sptr_t start = 0; start < length;)
 		{
-			const auto *bytes = reinterpret_cast<const char *>(editor.send(SCI_GETRANGEPOINTER, start, end - start));
-			if (!bytes)
-				return;
-			const QString &part = parts.emplaceBack(QString::fromUtf8(bytes, end - start));
-			multiline = multiline || part.contains('\r') || part.contains('\n');
+			const auto end = editor.send(SCI_INDICATOREND, style, start);
+			if (end <= start)
+				break;
+			if (editor.send(SCI_INDICATORVALUEAT, style, start))
+			{
+				const auto *bytes = reinterpret_cast<const char *>(editor.send(SCI_GETRANGEPOINTER, start, end - start));
+				if (!bytes)
+					return;
+				const auto &part = parts.emplaceBack(start, QString::fromUtf8(bytes, end - start)).second;
+				multiline = multiline || part.contains('\r') || part.contains('\n');
+			}
+			start = end;
 		}
-		start = end;
 	}
 	if (parts.isEmpty())
 		return;
-	QString text = parts.join(multiline ? QStringLiteral("\r\n----\r\n") : QStringLiteral("\r\n"));
+	if (styles.size() > 1)
+		std::sort(parts.begin(), parts.end()); // Same offset: order by UTF-16 text, as in markedTextToClipboard.
+	const QString separator = multiline ? QStringLiteral("\r\n----\r\n") : QStringLiteral("\r\n");
+	QString text = parts.first().second;
+	for (qsizetype i = 1; i < parts.size(); ++i)
+	{
+		text += separator;
+		text += parts[i].second;
+	}
 	if (parts.size() > 1)
 		text += QStringLiteral("\r\n");
 	QApplication::clipboard()->setText(text);

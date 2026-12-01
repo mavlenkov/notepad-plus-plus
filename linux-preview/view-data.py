@@ -56,6 +56,16 @@ def tab_colours():
     return "\n".join(rows) + "\n"
 
 
+def mark_colours():
+    src = Path(__file__).resolve().parent.parent / "PowerEditor/src"
+    names = ["Find Mark Style", *(f"Mark Style {i}" for i in range(1, 6))]
+    rows = []
+    for path in (src / "stylers.model.xml", src.parent / "installer/themes/DarkModeDefault.xml"):
+        styles = {style.attrib["name"]: style for style in ET.parse(path).findall(".//GlobalStyles/WidgetStyle")}
+        rows.append("{" + ", ".join("0x" + styles[name].attrib["bgColor"] for name in names) + "},")
+    return "\n".join(rows) + "\n"
+
+
 def generate():
     src = Path(__file__).resolve().parent.parent / "PowerEditor/src"
     source = (src / "ScintillaComponent/ScintillaEditView.cpp").read_text(encoding="utf-8-sig")
@@ -74,10 +84,17 @@ def generate():
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path, nargs="?")
-    parser.add_argument("--tab-colours", action="store_true", help="Export tab colours for the Qt tab bar")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--tab-colours", action="store_true", help="Export tab colours for the Qt tab bar")
+    group.add_argument("--mark-colours", action="store_true", help="Export the find mark and five token style colours")
     args = parser.parse_args()
     output = args.output
-    data = tab_colours() if args.tab_colours else generate()
+    if args.mark_colours:
+        data = mark_colours()
+    elif args.tab_colours:
+        data = tab_colours()
+    else:
+        data = generate()
     if output is None:
         sys.stdout.write(data)
     elif not output.exists() or output.read_text(encoding="utf-8") != data:

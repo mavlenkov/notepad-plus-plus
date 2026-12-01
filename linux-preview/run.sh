@@ -42,6 +42,7 @@ mkdir -p -- "$work/tmp"
     generate_table "$preview/language-data.py" "$work/language-data.inc"
     generate_table "$preview/view-data.py" "$work/view-data.inc"
     generate_table "$preview/view-data.py" "$work/tab-colours.inc" --tab-colours
+    generate_table "$preview/view-data.py" "$work/mark-colours.inc" --mark-colours
     scih="$repo/scintilla/include/Scintilla.h"
     boosth="$repo/scintilla/include/BoostRegexSearch.h"
     lexh="$repo/lexilla/include/SciLexer.h"
@@ -53,6 +54,7 @@ mkdir -p -- "$work/tmp"
         "$preview/navigation.h" -nt "$bridge" || "$preview/editor-toolbar.h" -nt "$bridge" || "$work/toolbar-data.inc" -nt "$bridge" || "$preview/edit-commands.h" -nt "$bridge" ||
         "$preview/line-sort.h" -nt "$bridge" || "$preview/locale-sort.h" -nt "$bridge" ||
         "$preview/column-edit.h" -nt "$bridge" || "$preview/column-dialog.h" -nt "$bridge" || "$preview/mark.h" -nt "$bridge" ||
+        "$preview/mark-styles.h" -nt "$bridge" || "$work/mark-colours.inc" -nt "$bridge" ||
         "$preview/languages.h" -nt "$bridge" || "$work/language-data.inc" -nt "$bridge" ||
         "$preview/upstream-menu.h" -nt "$bridge" || "$preview/tab-context.h" -nt "$bridge" || "$work/tab-context.inc" -nt "$bridge" || "$menu_data" -nt "$bridge" || "$repo/PowerEditor/src/menuCmdID.h" -nt "$bridge" ||
         "$tab_icons" -nt "$bridge" || "$scih" -nt "$bridge" || "$boosth" -nt "$bridge" || "$lexh" -nt "$bridge" || "$0" -nt "$bridge" ]]; then

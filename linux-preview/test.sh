@@ -12,6 +12,7 @@ python3 "$preview/tests/startup.py"
 "$preview/tests/documents.sh" column-editor
 "$preview/tests/documents.sh" find-history
 "$preview/tests/documents.sh" mark-dialog
+"$preview/tests/documents.sh" mark-styles
 "$preview/tests/documents.sh" find-in-tabs
 "$preview/tests/documents.sh" file-history
 "$preview/tests/documents.sh" tab-context
