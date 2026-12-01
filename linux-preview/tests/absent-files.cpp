@@ -232,6 +232,11 @@ void reloadWithoutFocusChange(QMainWindow &window, QTabWidget &main)
 		"manual reload works with automatic change detection disabled");
 }
 
+bool skipsAbsentFiles()
+{
+	return stage.endsWith("-off") || stage == "auto-no" || stage == "manual-no" || stage == "skipped-again";
+}
+
 void verify(QMainWindow &window)
 {
 	auto *main = window.findChild<QTabWidget *>("mainDocumentTabs");
@@ -240,7 +245,7 @@ void verify(QMainWindow &window)
 	const bool manual = stage.startsWith("manual-");
 	if (manual)
 		choose(window, IDM_FILE_LOADSESSION, input);
-	const bool skip = stage.endsWith("-off") || stage == "auto-no" || stage == "manual-no" || stage == "skipped-again";
+	const bool skip = skipsAbsentFiles();
 	const bool prompt = stage != "seed" && !stage.endsWith("off") && stage != "skipped-again";
 	require(questions == int(prompt), QString("expected %1 session questions, got %2").arg(prompt).arg(questions));
 	const QStringList left = skip ? QStringList{neighbor, dirty, locked} : QStringList{shared, neighbor, second, dirty, locked};
@@ -298,12 +303,22 @@ void schedule()
 		QObject::connect(dialogs, &QTimer::timeout, answer);
 		dialogs->start(10);
 		auto *startup = new QTimer(qApp);
-		QObject::connect(startup, &QTimer::timeout, [startup] {
+		const bool manual = stage.startsWith("manual-");
+		const auto pane = manual ? "mainDocumentTabs" : "subDocumentTabs";
+		const QStringList readyTabs = manual ? QStringList{QStringLiteral("новый 1")} :
+			skipsAbsentFiles() ? QStringList{right} : QStringList{right, shared};
+		QElapsedTimer wait;
+		wait.start();
+		QObject::connect(startup, &QTimer::timeout, [startup, pane, readyTabs, wait] {
 			if (QApplication::activeModalWidget())
 				return;
 			for (auto *widget : QApplication::topLevelWidgets())
 				if (auto *window = qobject_cast<QMainWindow *>(widget); window && window->isVisible())
 				{
+					// A dismissed startup question can still be unwinding its event loop.
+					auto *tabs = window->findChild<QTabWidget *>(pane);
+					if (wait.elapsed() < 3000 && (!tabs || names(*tabs) != readyTabs))
+						continue;
 					startup->stop();
 					verify(*window);
 					break;
