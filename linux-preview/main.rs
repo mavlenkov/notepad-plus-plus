@@ -40,7 +40,7 @@ type SortLines = unsafe extern "C" fn(
     *mut usize,
 ) -> isize;
 
-// New-document preferences are captured on the GUI thread before a monitor read.
+// New-document preferences are captured on the GUI thread before a background read.
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct FileReadOptions {
@@ -70,13 +70,24 @@ struct DocumentInfo {
     detected_ansi: bool,
 }
 
+#[repr(C)]
+struct FileIdentity {
+    device: u64,
+    inode: u64,
+}
+
 // prepare transfers one owned snapshot to C++. install borrows it on the GUI
 // thread. A discarded or installed snapshot can be released on any thread.
 #[repr(C)]
-struct MonitorLoader {
-    prepare:
-        extern "C" fn(*const c_char, u64, u64, FileReadOptions, *mut *mut c_void) -> *const c_char,
-    install: extern "C" fn(View, *const c_void, *mut DocumentInfo) -> *const c_char,
+struct FileLoader {
+    prepare: extern "C" fn(
+        *const c_char,
+        *const FileIdentity,
+        *const c_void,
+        FileReadOptions,
+        *mut *mut c_void,
+    ) -> *const c_char,
+    install: extern "C" fn(View, *const c_void, *mut DocumentInfo, bool) -> *const c_char,
     release: extern "C" fn(*mut c_void),
 }
 
@@ -91,8 +102,9 @@ unsafe extern "C" {
         matches: search_results::FindMatches,
         stats: extern "C" fn(View, *mut summary::DocumentStats) -> bool,
         sort: SortLines,
-        monitor: MonitorLoader,
+        files: FileLoader,
     ) -> i32;
+    fn search_read_cancelled(token: *const c_void) -> bool;
     fn open_read_nonblocking(path: *const c_char) -> i32;
     fn declared_legacy_encoding(path: *const c_char, bytes: *const u8, length: usize) -> i32;
     fn detect_legacy_encoding(bytes: *const u8, length: usize) -> i32;
@@ -163,26 +175,53 @@ fn read_error(error: std::io::Error) -> &'static CStr {
     }
 }
 
-fn read_snapshot(mut file: fs::File, size: u64) -> Result<Vec<u8>, &'static CStr> {
+// A cancelled directory search can leave its current read waiting on the kernel.
+// Once that read returns, avoid reading or decoding the rest of the file.
+fn read_up_to(
+    reader: &mut impl Read,
+    mut remaining: u64,
+    data: &mut Vec<u8>,
+    stop_search: Option<&dyn Fn() -> bool>,
+) -> Result<(), &'static CStr> {
+    while remaining > 0 {
+        if stop_search.is_some_and(|stop| stop()) {
+            return Err(c"io.read-file");
+        }
+        let chunk = if stop_search.is_some() {
+            remaining.min(1024 * 1024)
+        } else {
+            remaining
+        };
+        let read = reader.take(chunk).read_to_end(data).map_err(read_error)? as u64;
+        if read < chunk {
+            break;
+        }
+        remaining -= read;
+    }
+    Ok(())
+}
+
+fn read_snapshot(
+    mut file: fs::File,
+    size: u64,
+    stop_search: Option<&dyn Fn() -> bool>,
+) -> Result<Vec<u8>, &'static CStr> {
     let mut data = Vec::new();
     if size == 0 {
         // procfs can report zero even when it has text. A regular log that grew
         // since fstat instead gets its new bytes with the next snapshot.
-        file.by_ref()
-            .take(8192)
-            .read_to_end(&mut data)
-            .map_err(read_error)?;
+        read_up_to(&mut file, 8192, &mut data, stop_search)?;
         if !data.is_empty() {
             if file.metadata().map_err(read_error)?.len() != 0 {
                 return Ok(Vec::new());
             }
-            file.read_to_end(&mut data).map_err(read_error)?;
+            read_up_to(&mut file, u64::MAX, &mut data, stop_search)?;
         }
     } else {
         let capacity = usize::try_from(size).map_err(|_| c"io.read-file")?;
         data.try_reserve_exact(capacity)
             .map_err(|_| c"io.read-file")?;
-        file.take(size).read_to_end(&mut data).map_err(read_error)?;
+        read_up_to(&mut file, size, &mut data, stop_search)?;
     }
     Ok(data)
 }
@@ -273,9 +312,18 @@ impl PreparedDocument {
         (file, size): (fs::File, u64),
         path: &CStr,
         options: FileReadOptions,
+        stop_search: Option<&dyn Fn() -> bool>,
     ) -> Result<Self, &'static CStr> {
-        let data = read_snapshot(file, size)?;
-        let digest = file_digest(&[], &data);
+        let data = read_snapshot(file, size, stop_search)?;
+        if stop_search.is_some_and(|stop| stop()) {
+            return Err(c"io.read-file");
+        }
+        // Only editable documents and monitored snapshots need an on-disk revision.
+        let digest = if stop_search.is_some() {
+            [0; 32]
+        } else {
+            file_digest(&[], &data)
+        };
         Self::decode_requested(
             data,
             digest,
@@ -306,10 +354,10 @@ impl PreparedDocument {
     }
 }
 
-extern "C" fn prepare_monitor(
+extern "C" fn prepare_file(
     path: *const c_char,
-    device: u64,
-    inode: u64,
+    identity: *const FileIdentity,
+    search_token: *const c_void,
     options: FileReadOptions,
     out: *mut *mut c_void,
 ) -> *const c_char {
@@ -321,8 +369,11 @@ extern "C" fn prepare_monitor(
         return c"io.read-file".as_ptr();
     }
     let path = unsafe { CStr::from_ptr(path) };
-    let prepared = open_file(path, Some((device, inode))).and_then(|file| {
-        file.map(|f| PreparedDocument::from_file(f, path, options))
+    let expected = unsafe { identity.as_ref() }.map(|id| (id.device, id.inode));
+    let cancelled = || unsafe { search_read_cancelled(search_token) };
+    let stop = (!search_token.is_null()).then_some(&cancelled as &dyn Fn() -> bool);
+    let prepared = open_file(path, expected).and_then(|file| {
+        file.map(|f| PreparedDocument::from_file(f, path, options, stop))
             .transpose()
     });
     match prepared {
@@ -335,15 +386,17 @@ extern "C" fn prepare_monitor(
     }
 }
 
-extern "C" fn install_monitor(
+extern "C" fn install_prepared(
     view: View,
     prepared: *const c_void,
     info: *mut DocumentInfo,
+    append_log: bool,
 ) -> *const c_char {
     let Some(document) = (unsafe { prepared.cast::<PreparedDocument>().as_ref() }) else {
         return c"io.create-document".as_ptr();
     };
-    if !view.is_null()
+    if append_log
+        && !view.is_null()
         && !info.is_null()
         && append_monitored_text(view, &document.data[document.start..])
     {
@@ -396,7 +449,7 @@ fn append_monitored_text(view: View, text: &[u8]) -> bool {
     inserted
 }
 
-extern "C" fn release_monitor(prepared: *mut c_void) {
+extern "C" fn release_prepared(prepared: *mut c_void) {
     if !prepared.is_null() {
         drop(unsafe { Box::from_raw(prepared.cast::<PreparedDocument>()) });
     }
@@ -420,7 +473,7 @@ extern "C" fn load_document(
             PreparedDocument::decode_requested(Vec::new(), [0; 32], options, |_| -1, |_| -1)
         } else {
             open_file(path, None).and_then(|file| {
-                PreparedDocument::from_file(file.ok_or(c"io.read-file")?, path, options)
+                PreparedDocument::from_file(file.ok_or(c"io.read-file")?, path, options, None)
             })
         }
     };
@@ -605,10 +658,10 @@ fn main() {
             search_results::enumerate,
             summary::collect,
             sort_line_order,
-            MonitorLoader {
-                prepare: prepare_monitor,
-                install: install_monitor,
-                release: release_monitor,
+            FileLoader {
+                prepare: prepare_file,
+                install: install_prepared,
+                release: release_prepared,
             },
         )
     });
@@ -646,6 +699,21 @@ mod tests {
     }
 
     #[test]
+    fn cancelled_search_stops_after_the_current_read_chunk() {
+        let data = vec![b'x'; 2 * 1024 * 1024];
+        let mut source = &data[..];
+        let polls = std::cell::Cell::new(0);
+        let stop = || {
+            polls.set(polls.get() + 1);
+            polls.get() > 1
+        };
+        let mut read = Vec::new();
+        assert!(read_up_to(&mut source, data.len() as u64, &mut read, Some(&stop)).is_err());
+        assert_eq!(read.len(), 1024 * 1024);
+        assert_eq!(source.len(), data.len() - read.len());
+    }
+
+    #[test]
     fn reading_stops_at_the_observed_size_even_if_more_bytes_are_available() {
         let path = std::env::current_exe().unwrap();
         let mut prefix = [0; 11];
@@ -653,7 +721,7 @@ mod tests {
             .unwrap()
             .read_exact(&mut prefix)
             .unwrap();
-        let read = |length| read_snapshot(fs::File::open(&path).unwrap(), length).unwrap();
+        let read = |length| read_snapshot(fs::File::open(&path).unwrap(), length, None).unwrap();
         assert_eq!(read(prefix.len() as u64), prefix);
         assert!(read(0).is_empty());
     }
@@ -664,7 +732,7 @@ mod tests {
         let file = fs::File::open(path).unwrap();
         let size = file.metadata().unwrap().len();
         assert_eq!(size, 0);
-        let bytes = read_snapshot(file, size).unwrap();
+        let bytes = read_snapshot(file, size, None).unwrap();
         assert!(!bytes.is_empty());
         assert_eq!(bytes, fs::read(path).unwrap());
     }

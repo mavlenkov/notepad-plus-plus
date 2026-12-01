@@ -10,6 +10,7 @@
 #include <QCheckBox>
 #include <QComboBox>
 #include <QDialog>
+#include <QFileDialog>
 #include <QFrame>
 #include <QGridLayout>
 #include <QGroupBox>
@@ -20,6 +21,7 @@
 #include <QMessageBox>
 #include <QPushButton>
 #include <QRadioButton>
+#include <QRegularExpression>
 #include <QShortcut>
 #include <QSignalBlocker>
 #include <QSettings>
@@ -40,6 +42,13 @@ public:
 	enum class Mode : unsigned { Normal, Extended, Regex };
 	enum Flag : unsigned { WholeWord = 1, MatchCase = 2, Wrap = 4, DotNewline = 8, InSelection = 16, Backwards = 32, BookmarkLine = 64, PurgeMarks = 128 };
 	using Handler = std::function<QString(Action, Mode, unsigned, const QString &, const QString &, QString &hint, bool &markSucceeded)>;
+	struct FileRequest
+	{
+		QString pattern, filters, directory;
+		Mode mode;
+		unsigned flags;
+		bool recursive, hidden;
+	};
 
 	FindDialog(QWidget *owner, Handler handler, std::function<void()> focusEditor, std::function<qsizetype()> selectedCharacters, QSettings *prefs = nullptr);
 	void showTab(bool replace, const QString &selectedText = {}, std::optional<qsizetype> initialSelection = {})
@@ -50,6 +59,10 @@ public:
 	{
 		showPage(MarkTab, selectedText, initialSelection);
 	}
+	void setFileSearch(std::function<QString(const FileRequest &)> start, std::function<QString()> currentDirectory,
+		std::function<QString()> currentFilters = {});
+	void fileDirectoryChecked(bool valid);
+	void showFiles(const QString &directory = {}, const QString &selectedText = {});
 	void repeat(bool backwards, Query query = Query::Field);
 	void findSelection(const QString &pattern, bool backwards, bool setFindText);
 
@@ -59,8 +72,12 @@ protected:
 	bool eventFilter(QObject *receiver, QEvent *event) override;
 
 private:
-	enum Tab { FindTab, ReplaceTab, MarkTab = 4 };
+	enum Tab { FindTab, ReplaceTab, FilesTab, MarkTab = 4 };
 	Handler _handler;
+	QSettings *_prefs;
+	std::function<QString(const FileRequest &)> _fileSearch;
+	std::function<QString()> _currentDirectory, _currentFilters;
+	bool _invalidFileDirectory = false;
 	QString _lastSearch;
 	std::function<void()> _focusEditor;
 	std::function<qsizetype()> _selectedCharacters;
@@ -72,6 +89,11 @@ private:
 	QGridLayout *_body;
 	FindHistoryField *_find;
 	FindHistoryField *_replacement;
+	FindHistoryField *_filters, *_directory;
+	QPushButton *_findFiles;
+	QCheckBox *_subfolders, *_hiddenFolders;
+	QList<QWidget *> _fileControls;
+	QWidget *_optionsPanel;
 	QLabel *_replacementLabel;
 	QToolButton *_swap;
 	QPushButton *_next;
@@ -104,7 +126,11 @@ private:
 	QSlider *_opacity = nullptr;
 	QLabel *_status;
 
-	FindHistoryField *makeField(const QString &caption, QSettings *prefs, bool replacement);
+	FindHistoryField *makeField(const QString &caption, const char *name, FindHistoryField::History history);
+	void addFileControls();
+	void runFileSearch();
+	static bool needsDefaultFilter(const QString &filters);
+	Mode searchMode() const;
 	void bindPreferences(QSettings &prefs, QRadioButton *normal);
 	static QString label(int id, const QString &english) { return NppUiLanguage::dialog("Find", id, english); }
 	QPushButton *makeButton(const QString &text, bool wrap = false);
@@ -122,7 +148,7 @@ private:
 };
 
 inline FindDialog::FindDialog(QWidget *owner, Handler handler, std::function<void()> focusEditor,
-	std::function<qsizetype()> selectedCharacters, QSettings *prefs) : QDialog(owner), _handler(std::move(handler)),
+	std::function<qsizetype()> selectedCharacters, QSettings *prefs) : QDialog(owner), _handler(std::move(handler)), _prefs(prefs),
 	_focusEditor(std::move(focusEditor)), _selectedCharacters(std::move(selectedCharacters))
 {
 	setObjectName("findDialog");
@@ -135,8 +161,8 @@ inline FindDialog::FindDialog(QWidget *owner, Handler handler, std::function<voi
 	const auto title = [](const char *key, const QString &english) { return NppUiLanguage::attribute("Find", key, english); };
 	_tabs->addTab(title("titleFind", "Find"));
 	_tabs->addTab(title("titleReplace", "Replace"));
-	for (const auto &name : {title("titleFindInFiles", "Find in Files"), title("titleFindInProjects", "Find in Projects")})
-		_tabs->setTabEnabled(_tabs->addTab(name), false);
+	_tabs->addTab(title("titleFindInFiles", "Find in Files"));
+	_tabs->setTabEnabled(_tabs->addTab(title("titleFindInProjects", "Find in Projects")), false);
 	_tabs->addTab(title("titleMark", "Mark"));
 	outer->addWidget(_tabs);
 	auto *panel = new QFrame(this);
@@ -148,8 +174,8 @@ inline FindDialog::FindDialog(QWidget *owner, Handler handler, std::function<voi
 
 	auto *findLabel = new QLabel(label(IDFINDWHAT_STATIC, "&Find what:"), this);
 	_replacementLabel = new QLabel(label(ID_STATICTEXT_REPLACE, "Rep&lace with:"), this);
-	_find = makeField(findLabel->text(), prefs, false);
-	_replacement = makeField(_replacementLabel->text(), prefs, true);
+	_find = makeField(findLabel->text(), "findWhat", FindHistoryField::find);
+	_replacement = makeField(_replacementLabel->text(), "replaceWith", FindHistoryField::replace);
 	findLabel->setBuddy(_find);
 	_replacementLabel->setBuddy(_replacement);
 	_body->setColumnMinimumWidth(0, _replacementLabel->sizeHint().width());
@@ -244,7 +270,9 @@ inline FindDialog::FindDialog(QWidget *owner, Handler handler, std::function<voi
 	_inSelection->setObjectName("inSelection");
 	_markButtons->setColumnMinimumWidth(1, _inSelection->sizeHint().width() + fontMetrics().horizontalAdvance(QLatin1Char('0')) * 7);
 	_body->addWidget(_inSelection, 1, 2, 1, 2, Qt::AlignRight);
-	auto *options = new QVBoxLayout;
+	_optionsPanel = new QWidget(panel);
+	auto *options = new QVBoxLayout(_optionsPanel);
+	options->setContentsMargins(0, 0, 0, 0);
 	options->setSpacing(2);
 	_bookmarkLine = new QCheckBox(label(IDC_MARKLINE_CHECK, "Book&mark line"), this);
 	_bookmarkLine->setObjectName("bookmarkLine");
@@ -258,7 +286,8 @@ inline FindDialog::FindDialog(QWidget *owner, Handler handler, std::function<voi
 	options->addStretch();
 	for (auto *check : { _bookmarkLine, _purgeMarks, _backwards, _wholeWord, _matchCase, _wrap })
 		options->addWidget(check, 0, Qt::AlignLeft);
-	_body->addLayout(options, 2, 0, 3, 2);
+	_body->addWidget(_optionsPanel, 2, 0, 3, 2);
+	addFileControls();
 
 	auto *modes = new QGroupBox(label(IDC_MODE_STATIC, "Search mode"), this);
 	auto *modeGrid = new QGridLayout(modes);
@@ -302,7 +331,7 @@ inline FindDialog::FindDialog(QWidget *owner, Handler handler, std::function<voi
 
 	connect(_tabs, &QTabBar::currentChanged, this, &FindDialog::setTab);
 	connect(_twoDirections, &QCheckBox::toggled, this, [this](bool split) {
-		_previous->setVisible(split && _tabs->currentIndex() != MarkTab);
+		_previous->setVisible(split && _tabs->currentIndex() <= ReplaceTab);
 		_next->setText(split ? label(IDC_FINDNEXT, "▼ Find Next") : label(1, "Find Next"));
 	});
 	connect(_next, &QPushButton::clicked, this, &FindDialog::findByDirection);
@@ -324,11 +353,12 @@ inline FindDialog::FindDialog(QWidget *owner, Handler handler, std::function<voi
 	connect(_opacity, &QSlider::valueChanged, this, &FindDialog::updateOpacity);
 	new QShortcut(QKeySequence(Qt::CTRL | Qt::Key_F), this, [this] { selectPage(FindTab); });
 	new QShortcut(QKeySequence(Qt::CTRL | Qt::Key_H), this, [this] { selectPage(ReplaceTab); });
+	new QShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_F), this, [this] { selectPage(FilesTab); });
 	new QShortcut(QKeySequence(Qt::CTRL | Qt::Key_M), this, [this] { selectPage(MarkTab); });
 	new QShortcut(QKeySequence(Qt::CTRL | Qt::Key_Tab), this, [this] { cyclePage(1); });
 	new QShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_Tab), this, [this] { cyclePage(-1); });
-	new QShortcut(QKeySequence(Qt::Key_F3), this, [this] { if (_tabs->currentIndex() != MarkTab) repeat(false); });
-	new QShortcut(QKeySequence(Qt::SHIFT | Qt::Key_F3), this, [this] { if (_tabs->currentIndex() != MarkTab) repeat(true); });
+	new QShortcut(QKeySequence(Qt::Key_F3), this, [this] { if (_tabs->currentIndex() <= ReplaceTab) repeat(false); });
+	new QShortcut(QKeySequence(Qt::SHIFT | Qt::Key_F3), this, [this] { if (_tabs->currentIndex() <= ReplaceTab) repeat(true); });
 	_previous->hide();
 	if (prefs)
 		bindPreferences(*prefs, normal);
@@ -338,19 +368,172 @@ inline FindDialog::FindDialog(QWidget *owner, Handler handler, std::function<voi
 	resize(675, sizeHint().height());
 }
 
-inline FindHistoryField *FindDialog::makeField(const QString &caption, QSettings *prefs, bool replacement)
+inline FindHistoryField *FindDialog::makeField(const QString &caption, const char *objectName, FindHistoryField::History history)
 {
 	auto name = NppUiLanguage::plainCaption(caption);
 	if (name.endsWith(u':') || name.endsWith(u'：'))
 		name.chop(1);
 	name = name.trimmed();
-	auto *field = new FindHistoryField(this, prefs, replacement);
-	field->setObjectName(replacement ? "replaceWith" : "findWhat");
+	auto *field = new FindHistoryField(this, _prefs, history);
+	field->setObjectName(objectName);
 	field->setAccessibleName(name);
 	field->lineEdit()->setAccessibleName(name);
 	field->lineEdit()->installEventFilter(this);
 	field->installEventFilter(this);
 	return field;
+}
+
+inline void FindDialog::addFileControls()
+{
+	auto *filterLabel = new QLabel(label(IDD_FINDINFILES_FILTERS_STATIC, "Filter&s:"), this);
+	auto *directoryLabel = new QLabel(label(IDD_FINDINFILES_DIR_STATIC, "Dir&ectory:"), this);
+	_filters = makeField(filterLabel->text(), "findFilters", FindHistoryField::filters);
+	_directory = makeField(directoryLabel->text(), "findDirectory", FindHistoryField::paths);
+	filterLabel->setBuddy(_filters);
+	directoryLabel->setBuddy(_directory);
+	_body->addWidget(filterLabel, 2, 0, Qt::AlignRight);
+	_body->addWidget(_filters, 2, 1, 1, 2);
+	_body->addWidget(directoryLabel, 3, 0, Qt::AlignRight);
+	_body->addWidget(_directory, 3, 1, 1, 2);
+
+	auto *tip = new QLabel(QStringLiteral("(?)"), this);
+	tip->setForegroundRole(QPalette::Link);
+	const auto syntax = NppUiLanguage::misc("find-in-files-filter-tip",
+		"Find in cpp, cxx, h, hxx && hpp:\n*.cpp *.cxx *.h *.hxx *.hpp\n\n"
+		"Find in all files except exe, obj && log:\n*.* !*.exe !*.obj !*.log\n\n"
+		"Find in all files but exclude folders tests, bin && bin64:\n*.* !\\tests !\\bin*\n\n"
+		"Find in all files but exclude all folders log or logs recursively:\n*.* !+\\log*").replace("&&", "&");
+	tip->setToolTip(syntax);
+	filterLabel->setToolTip(syntax);
+	_body->addWidget(tip, 2, 3, Qt::AlignLeft | Qt::AlignVCenter);
+
+	auto *directoryTools = new QWidget(this);
+	auto *tools = new QHBoxLayout(directoryTools);
+	tools->setContentsMargins(0, 0, 0, 0);
+	tools->setSpacing(3);
+	auto *browse = makeButton(QStringLiteral("..."));
+	browse->setObjectName("browseFindDirectory");
+	browse->setAccessibleName(NppUiLanguage::misc("find-in-files-select-folder", "Select a folder to search from"));
+	auto *fromDocument = makeButton(QStringLiteral("<<"));
+	fromDocument->setObjectName("useDocumentDirectory");
+	fromDocument->setToolTip(NppUiLanguage::misc("find-in-files-dir-from-active-doc-tip", "Fill Directory field based on active document"));
+	fromDocument->setAccessibleName(fromDocument->toolTip());
+	for (auto *button : {browse, fromDocument})
+	{
+		button->setFixedWidth(qMax(fontMetrics().horizontalAdvance(QStringLiteral("<<")) + 12, button->sizeHint().height()));
+		tools->addWidget(button);
+	}
+	_body->addWidget(directoryTools, 3, 3);
+	connect(browse, &QPushButton::clicked, this, [this, browse] {
+		const auto folder = QFileDialog::getExistingDirectory(this, browse->accessibleName(), _directory->currentText(),
+			QFileDialog::ShowDirsOnly | QFileDialog::DontResolveSymlinks);
+		if (!folder.isEmpty())
+			_directory->setEditText(folder);
+	});
+	connect(fromDocument, &QPushButton::clicked, this, [this] {
+		const auto folder = _currentDirectory ? _currentDirectory() : QString();
+		if (!folder.isEmpty())
+			_directory->setEditText(folder);
+	});
+
+	_findFiles = makeButton(label(IDD_FINDINFILES_FIND_BUTTON, "Find All"));
+	_findFiles->setObjectName("findFilesAll");
+	_findFiles->setEnabled(false);
+	connect(_findFiles, &QPushButton::clicked, this, &FindDialog::runFileSearch);
+	auto *replaceFiles = makeButton(label(IDD_FINDINFILES_REPLACEINFILES, "Replace in Files"));
+	replaceFiles->setObjectName("replaceInFiles");
+	replaceFiles->setEnabled(false);
+	_body->addWidget(_findFiles, 0, 4);
+	_body->addWidget(replaceFiles, 1, 4);
+	auto *fileOptions = new QWidget(this);
+	auto *layout = new QVBoxLayout(fileOptions);
+	layout->setContentsMargins(0, 0, 0, 0);
+	layout->setSpacing(2);
+	_subfolders = new QCheckBox(label(IDD_FINDINFILES_RECURSIVE_CHECK, "In all su&b-folders"), fileOptions);
+	_hiddenFolders = new QCheckBox(label(IDD_FINDINFILES_INHIDDENDIR_CHECK, "In &hidden folders"), fileOptions);
+	_subfolders->setObjectName("findSubfolders");
+	_hiddenFolders->setObjectName("findHiddenFolders");
+	_subfolders->setChecked(true);
+	layout->addWidget(_subfolders);
+	layout->addWidget(_hiddenFolders);
+	_body->addWidget(fileOptions, 4, 4, Qt::AlignLeft | Qt::AlignBottom);
+	_fileControls = {filterLabel, _filters, directoryLabel, _directory, tip, directoryTools, _findFiles, replaceFiles, fileOptions};
+}
+
+inline void FindDialog::setFileSearch(std::function<QString(const FileRequest &)> start,
+	std::function<QString()> currentDirectory, std::function<QString()> currentFilters)
+{
+	_fileSearch = std::move(start);
+	_currentDirectory = std::move(currentDirectory);
+	_currentFilters = std::move(currentFilters);
+	_findFiles->setEnabled(bool(_fileSearch));
+}
+
+inline void FindDialog::showFiles(const QString &directory, const QString &selectedText)
+{
+	auto folder = directory;
+	if (folder.isEmpty() && _currentDirectory && _prefs && _prefs->value("Search/fillDirFieldFromActiveDoc", false).toBool())
+		folder = _currentDirectory();
+	if (!folder.isEmpty())
+		_directory->setEditText(folder);
+	if (_currentFilters && _prefs && _prefs->value("Search/fifFilterFollowsDoc", false).toBool())
+	{
+		const auto filters = _currentFilters();
+		_filters->setEditText(filters.isEmpty() ? QStringLiteral("*.*") : filters);
+	}
+	showPage(FilesTab, selectedText, {});
+}
+
+inline bool FindDialog::needsDefaultFilter(const QString &filters)
+{
+	// The filter parser splits on whitespace in the C locale.
+	static const QRegularExpression nonspace(QStringLiteral("[^\\x09-\\x0d ]"));
+	return !filters.contains(nonspace);
+}
+
+inline void FindDialog::fileDirectoryChecked(bool valid)
+{
+	_invalidFileDirectory = !valid;
+	if (valid && needsDefaultFilter(_filters->currentText()))
+		_filters->setEditText(QStringLiteral("*.*"));
+}
+
+inline void FindDialog::runFileSearch()
+{
+	if (!_fileSearch)
+		return;
+	setStatus();
+	_lastSearch = _find->currentText();
+	_find->remember();
+	auto filters = _filters->currentText();
+	// The native filter buffer holds 511 UTF-16 units and a terminator.
+	if (filters.size() > 511)
+	{
+		filters.truncate(511);
+		if (filters.back().isHighSurrogate())
+			filters.chop(1);
+		_filters->setEditText(filters);
+	}
+	_filters->remember();
+	// Notepad++ trims ASCII spaces only. Tabs and nonbreaking spaces can be part of a path.
+	static const QRegularExpression edgeSpaces(QStringLiteral("\\A +| +\\z"));
+	const auto folder = _directory->currentText().remove(edgeSpaces);
+	if (!folder.isEmpty())
+	{
+		_directory->setEditText(folder);
+		_directory->remember();
+		const auto mode = searchMode();
+		unsigned flags = literalFlags() | Wrap;
+		if (mode == Mode::Regex && _dotNewline->isChecked())
+			flags |= DotNewline;
+		_invalidFileDirectory = false;
+		setStatus(_fileSearch({_lastSearch, needsDefaultFilter(filters) ? QStringLiteral("*.*") : filters,
+			QDir().absoluteFilePath(folder), mode, flags, _subfolders->isChecked(), _hiddenFolders->isChecked()}));
+		if (!_invalidFileDirectory)
+			return;
+	}
+	_directory->setFocus();
+	_directory->lineEdit()->selectAll();
 }
 
 inline void FindDialog::bindPreferences(QSettings &prefs, QRadioButton *normal)
@@ -369,6 +552,8 @@ inline void FindDialog::bindPreferences(QSettings &prefs, QRadioButton *normal)
 	bindCheck(_confirmAll, "Search/ConfirmReplaceAllOpen");
 	bindCheck(_bookmarkLine, "Search/BookmarkLine");
 	bindCheck(_purgeMarks, "Search/Purge");
+	bindCheck(_subfolders, "Search/FifRecursive");
+	bindCheck(_hiddenFolders, "Search/FifInHiddenFolder");
 	const auto mode = prefs.value("Search/Mode", 0).toInt();
 	(mode == 2 ? _regex : mode == 1 ? _extended : normal)->setChecked(true);
 	for (auto *radio : {normal, _extended, _regex})
@@ -414,11 +599,15 @@ inline QPushButton *FindDialog::makeButton(const QString &text, bool wrap)
 inline void FindDialog::setTab(int index)
 {
 	const bool replacing = index == ReplaceTab;
+	const bool files = index == FilesTab;
 	const bool marking = index == MarkTab;
 	setWindowTitle(_tabs->tabText(index));
-	for (auto *widget : std::initializer_list<QWidget *>{ _replacementLabel, _replacement, _swap,
-		_replace, _replaceAll, _replaceAllOpen, _confirmAll })
+	for (auto *widget : std::initializer_list<QWidget *>{_replacementLabel, _replacement, _swap})
+		widget->setVisible(replacing || files);
+	for (auto *widget : std::initializer_list<QWidget *>{_replace, _replaceAll, _replaceAllOpen, _confirmAll})
 		widget->setVisible(replacing);
+	for (auto *widget : _fileControls)
+		widget->setVisible(files);
 	for (auto *widget : { _count, _findAllCurrent, _findAllOpen })
 		widget->setVisible(index == FindTab);
 	_markPanel->setVisible(marking);
@@ -428,10 +617,13 @@ inline void FindDialog::setTab(int index)
 		+ qMax(_backwards->sizeHint().width(), _purgeMarks->sizeHint().width()) + 24 : 0);
 	_bookmarkLine->setVisible(marking);
 	_purgeMarks->setVisible(marking);
-	_next->setVisible(!marking);
-	_previous->setVisible(!marking && _twoDirections->isChecked());
-	_twoDirections->setVisible(!marking);
-	(marking ? _markAll : _next)->setDefault(true);
+	_backwards->setVisible(!files);
+	_wrap->setVisible(!files);
+	_next->setVisible(index <= ReplaceTab);
+	_previous->setVisible(index <= ReplaceTab && _twoDirections->isChecked());
+	_twoDirections->setVisible(index <= ReplaceTab);
+	(files ? _findFiles : marking ? _markAll : _next)->setDefault(true);
+	_body->addWidget(_optionsPanel, files ? 4 : 2, 0, files ? 1 : 3, 2);
 	_body->removeWidget(_inSelection);
 	_markButtons->removeWidget(_inSelection);
 	_body->removeWidget(_close);
@@ -447,9 +639,9 @@ inline void FindDialog::setTab(int index)
 		_body->addWidget(_inSelection, replacing ? 2 : 1, 2, 1, 2, Qt::AlignRight);
 		_close->setMinimumHeight(0);
 		_close->setMaximumHeight(QWIDGETSIZE_MAX);
-		_body->addWidget(_close, 4, 4, Qt::AlignTop);
+		_body->addWidget(_close, files ? 2 : 4, 4, Qt::AlignTop);
 	}
-	_inSelection->show();
+	_inSelection->setVisible(!files);
 	_close->show();
 	_body->activate();
 	setStatus();
@@ -580,9 +772,12 @@ inline bool FindDialog::eventFilter(QObject *receiver, QEvent *event)
 	{
 		const auto *key = static_cast<QKeyEvent *>(event);
 		if ((key->key() == Qt::Key_Return || key->key() == Qt::Key_Enter)
-			&& !_find->view()->isVisible() && !_replacement->view()->isVisible())
+			&& !_find->view()->isVisible() && !_replacement->view()->isVisible()
+			&& !_filters->view()->isVisible() && !_directory->view()->isVisible())
 		{
-			if (_tabs->currentIndex() == MarkTab)
+			if (_tabs->currentIndex() == FilesTab)
+				runFileSearch();
+			else if (_tabs->currentIndex() == MarkTab)
 				run(Action::MarkAll);
 			else
 				findByDirection();
@@ -628,6 +823,13 @@ inline unsigned FindDialog::literalFlags() const
 	return flags;
 }
 
+inline FindDialog::Mode FindDialog::searchMode() const
+{
+	if (_regex->isChecked())
+		return Mode::Regex;
+	return _extended->isChecked() ? Mode::Extended : Mode::Normal;
+}
+
 inline void FindDialog::findSelection(const QString &pattern, bool backwards, bool setFindText)
 {
 	if (pattern.isEmpty())
@@ -669,11 +871,7 @@ inline void FindDialog::run(Action action, Query query)
 			.replace("$INT_REPLACE$", "0") : QString());
 		return;
 	}
-	Mode mode = Mode::Normal;
-	if (_regex->isChecked())
-		mode = Mode::Regex;
-	else if (_extended->isChecked())
-		mode = Mode::Extended;
+	const auto mode = searchMode();
 	unsigned flags = literalFlags();
 	if (mode == Mode::Regex && _dotNewline->isChecked())
 		flags |= DotNewline;

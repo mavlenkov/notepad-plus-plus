@@ -76,7 +76,7 @@ mkdir -p -- "$work/tmp"
         "$preview/windows-dialog.h" -nt "$bridge" || "$preview/window-order.h" -nt "$bridge" ||
         "$preview/file-status.h" -nt "$bridge" || "$preview/file-status-preferences.h" -nt "$bridge" || "$preview/new-document-preferences.h" -nt "$bridge" ||
         "$preview/absent-files.h" -nt "$bridge" || "$preview/file-rename.h" -nt "$bridge" || "$preview/desktop-folders.h" -nt "$bridge" ||
-        "$preview/default-viewer.h" -nt "$bridge" ||
+        "$preview/default-viewer.h" -nt "$bridge" || "$preview/find-file-paths.h" -nt "$bridge" ||
         "$preview/log-monitor.h" -nt "$bridge" || "$preview/encodings.h" -nt "$bridge" ||
         "$preview/encoding-detect.cpp" -nt "$bridge" || "$detector" -nt "$bridge" ||
         "$preview/session-store.h" -nt "$bridge" || "$preview/session-file.h" -nt "$bridge" || "$preview/session-view.h" -nt "$bridge" ||

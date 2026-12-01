@@ -14,9 +14,20 @@
 class FindHistoryField final : public QComboBox
 {
 public:
-	FindHistoryField(QWidget *parent, QSettings *settings, bool replacement) :
-		QComboBox(parent), _settings(settings), _replacement(replacement),
-		_key(replacement ? "Search/Replacements" : "Search/Finds")
+	struct History
+	{
+		const char *entries;
+		const char *maximum;
+		bool saveBlank;
+		Qt::CaseSensitivity comparison;
+	};
+	static constexpr History find{"Search/Finds", "Search/nbMaxFindHistoryFind", false, Qt::CaseInsensitive};
+	static constexpr History replace{"Search/Replacements", "Search/nbMaxFindHistoryReplace", true, Qt::CaseInsensitive};
+	static constexpr History filters{"Search/Filters", "Search/nbMaxFindHistoryFilter", true, Qt::CaseInsensitive};
+	static constexpr History paths{"Search/Paths", "Search/nbMaxFindHistoryPath", false, Qt::CaseSensitive};
+
+	FindHistoryField(QWidget *parent, QSettings *settings, History history) :
+		QComboBox(parent), _settings(settings), _history(history)
 	{
 		setEditable(true);
 		setInsertPolicy(QComboBox::NoInsert);
@@ -27,13 +38,13 @@ public:
 		view()->installEventFilter(this);
 		if (!_settings)
 			return;
-		const auto saved = _settings->value(_key).toStringList();
+		const auto saved = _settings->value(_history.entries).toStringList();
 		const int maximum = limit();
-		const bool leadingBlank = replacement && !saved.isEmpty() && saved.first().isEmpty();
+		const bool leadingBlank = _history.saveBlank && !saved.isEmpty() && saved.first().isEmpty();
 		_trimOnExit = saved.size() > maximum + (leadingBlank && maximum > 0 ? 1 : 0);
 		for (const auto &item : saved.mid(0, 30))
 			if (!item.isEmpty() && count() < maximum && item.size() <= maxSavedLength
-				&& findText(item, Qt::MatchFixedString) == -1)
+				&& indexOf(item) == -1)
 				addItem(item);
 		_initiallyEmpty = count() == 0 || leadingBlank;
 		if (_initiallyEmpty)
@@ -46,10 +57,10 @@ public:
 		const auto text = currentText();
 		if (text.isEmpty())
 		{
-			_usedBlank = _replacement;
+			_usedBlank = _history.saveBlank;
 			return;
 		}
-		const int previous = findText(text, Qt::MatchFixedString);
+		const int previous = indexOf(text);
 		if (previous != 0 || itemText(0) != text)
 		{
 			if (previous >= 0)
@@ -89,25 +100,32 @@ protected:
 private:
 	static constexpr int maxSavedLength = 2047; // UTF-16 units, excluding the terminator
 	QSettings *_settings;
-	bool _replacement, _initiallyEmpty = true, _usedBlank = false, _trimOnExit = false;
-	QString _key;
+	History _history;
+	bool _initiallyEmpty = true, _usedBlank = false, _trimOnExit = false;
 	QStringList _recent, _removed;
 
 	int limit() const
 	{
-		const auto key = _replacement ? "Search/nbMaxFindHistoryReplace" : "Search/nbMaxFindHistoryFind";
-		return qBound(0, _settings->value(key, 10).toInt(), 30);
+		return qBound(0, _settings->value(_history.maximum, 10).toInt(), 30);
 	}
 
-	static void removeMatching(QStringList &list, const QString &text)
+	int indexOf(const QString &text) const
 	{
-		list.removeIf([&](const QString &entry) { return entry.compare(text, Qt::CaseInsensitive) == 0; });
+		Qt::MatchFlags flags = Qt::MatchFixedString;
+		if (_history.comparison == Qt::CaseSensitive)
+			flags |= Qt::MatchCaseSensitive;
+		return findText(text, flags);
+	}
+
+	void removeMatching(QStringList &list, const QString &text) const
+	{
+		list.removeIf([&](const QString &entry) { return entry.compare(text, _history.comparison) == 0; });
 	}
 
 	void save()
 	{
-		const bool blank = _replacement && currentText().isEmpty();
-		if (!_trimOnExit && _recent.isEmpty() && _removed.isEmpty() && !_usedBlank && (!_replacement || blank == _initiallyEmpty))
+		const bool blank = _history.saveBlank && currentText().isEmpty();
+		if (!_trimOnExit && _recent.isEmpty() && _removed.isEmpty() && !_usedBlank && (!_history.saveBlank || blank == _initiallyEmpty))
 			return;
 		// Two running editors can contribute different queries to the same list.
 		const QFileInfo file(_settings->fileName());
@@ -115,7 +133,7 @@ private:
 		if (!QDir().mkpath(file.absolutePath()) || !lock.tryLock(1000))
 			return;
 		_settings->sync();
-		auto saved = _settings->value(_key).toStringList();
+		auto saved = _settings->value(_history.entries).toStringList();
 		saved.removeAll(QString());
 		for (const auto &item : _removed)
 			removeMatching(saved, item);
@@ -126,7 +144,7 @@ private:
 		saved.removeIf([](const QString &item) { return item.size() > maxSavedLength; });
 		if (blank && maximum > 0)
 			saved.prepend(QString());
-		_settings->setValue(_key, saved);
+		_settings->setValue(_history.entries, saved);
 		_settings->sync();
 	}
 };

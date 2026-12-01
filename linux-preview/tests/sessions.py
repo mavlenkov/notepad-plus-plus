@@ -222,10 +222,10 @@ def exercise(root, env):
     print("PASS disabled snapshots ask before exit, cancel keeps edits, remember-only restores paths, disabling session memory clears prior drafts")
 
 
-def main(exercise=exercise, probe_source=preview / "tests/sessions.cpp"):
-    work.mkdir(exist_ok=True)
+def main(exercise=exercise, probe_source=preview / "tests/sessions.cpp", scratch=work):
+    scratch.mkdir(parents=True, exist_ok=True)
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-    with tempfile.TemporaryDirectory(prefix="sessions-", dir=work) as temp:
+    with tempfile.TemporaryDirectory(prefix="sessions-", dir=scratch) as temp:
         root = Path(temp)
         env = dict(os.environ, TMPDIR=temp, QT_QPA_PLATFORM="xcb", QT_QPA_PLATFORMTHEME="generic",
                    XDG_CURRENT_DESKTOP="generic", DBUS_SESSION_BUS_ADDRESS="unix:path=" + temp + "/unused")

@@ -118,6 +118,16 @@ inline QString defaultExtension(int command)
 	return entry ? QString::fromLatin1(entry->extensions).section(' ', 0, 0, QString::SectionSkipEmpty) : QString();
 }
 
+inline QString fileFilters(int command)
+{
+	const auto *entry = Detail::definition(command);
+	QStringList patterns;
+	if (entry)
+		for (const auto &extension : QString::fromLatin1(entry->extensions).split(' ', Qt::SkipEmptyParts))
+			patterns.append("*." + extension);
+	return patterns.isEmpty() ? QStringLiteral("*.*") : patterns.join(' ');
+}
+
 inline QString label(int command)
 {
 	const auto *language = Detail::definition(command);

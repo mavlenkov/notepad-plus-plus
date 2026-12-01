@@ -47,7 +47,7 @@ if [[ $probe == platform-language ]]; then
     fi
     mkdir -m 700 home runtime
     export XDG_CACHE_HOME="$case_dir/home/.cache" XDG_DATA_HOME="$case_dir/home/.local/share" XDG_STATE_HOME="$case_dir/home/.local/state"
-    export XDG_RUNTIME_DIR="/proc/$$/cwd/runtime" TMPDIR="/proc/$$/cwd/runtime" XDG_CURRENT_DESKTOP=KDE QT_QPA_PLATFORMTHEME=kde
+    export XDG_RUNTIME_DIR="/proc/$$/cwd/runtime" TMPDIR="/proc/$$/cwd/runtime" XDG_CURRENT_DESKTOP=KDE QT_QPA_PLATFORMTHEME=kde GVFS_DISABLE_FUSE=1
     for language in english russian; do
         desktop=ru_RU
         [[ $language == english ]] || desktop=en_US

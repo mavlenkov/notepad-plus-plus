@@ -49,6 +49,7 @@
 #include <QMimeData>
 #include <QPointer>
 #include <QProcess>
+#include <QProgressDialog>
 #include <QPushButton>
 #include <QRegularExpressionValidator>
 #include <QSaveFile>
@@ -82,6 +83,7 @@
 #include "new-document-preferences.h"
 #include "editor-toolbar.h"
 #include "find-dialog.h"
+#include "find-file-paths.h"
 #include "file-rename.h"
 #include "file-status.h"
 #include "file-status-preferences.h"
@@ -141,10 +143,11 @@ FileReadOptions readOptions(int requested, const NppNewDocument::Values &default
 	return {requested, static_cast<uint32_t>(defaults.eolMode), NppEncodings::systemAnsi(), defaults.openAnsiAsUtf8};
 }
 using Load = const char *(*)(void *, const char *, FileReadOptions, DocumentInfo *);
-struct MonitorLoader
+struct FileIdentity { uint64_t device, inode; };
+struct FileLoader
 {
-	const char *(*prepare)(const char *path, uint64_t device, uint64_t inode, FileReadOptions options, void **data);
-	const char *(*install)(void *view, const void *data, DocumentInfo *info);
+	const char *(*prepare)(const char *path, const FileIdentity *identity, const void *searchToken, FileReadOptions options, void **data);
+	const char *(*install)(void *view, const void *data, DocumentInfo *info, bool appendLog);
 	void (*release)(void *data);
 };
 using Restore = const char *(*)(void *, const char *, size_t, Encoding, unsigned, DocumentInfo *);
@@ -184,6 +187,11 @@ void styleEditor(ScintillaEditBase &editor)
 extern "C" intptr_t send_message(void *view, unsigned int id, uintptr_t value, intptr_t data)
 {
 	return static_cast<ScintillaEditBase *>(view)->send(id, value, data);
+}
+
+extern "C" bool search_read_cancelled(const void *token)
+{
+	return static_cast<const std::atomic_bool *>(token)->load(std::memory_order_relaxed);
 }
 
 extern "C" int open_read_nonblocking(const char *path)
@@ -286,6 +294,8 @@ constexpr auto keepDocumentList = "Panels/KeepDocumentList";
 constexpr auto keepClipboardHistory = "Panels/KeepClipboardHistory";
 constexpr auto keepFolderWorkspace = "Panels/KeepFolderWorkspace";
 constexpr auto workspaceState = "Panels/FolderWorkspace";
+constexpr auto keepFindDialog = "Search/findDlgAlwaysVisible";
+constexpr auto preferSearchDisk = "Search/FiF_ignoreunsavedChangesInOpenedFiles";
 constexpr auto workspaceSymlinks = "File/isFawSymlinkAllowed";
 constexpr auto dropOpenFiles = "File/isFolderDroppedOpenFiles";
 
@@ -618,7 +628,7 @@ bool confirmFileChange(QMessageBox &dialog, QMessageBox::StandardButton defaultB
 class PreviewWindow final : public QMainWindow
 {
 public:
-	PreviewWindow(Load load, Restore restore, Save save, Search search, FindMatches matches, CollectStats stats, NppLineSort::Sort sort, MonitorLoader monitorLoader);
+	PreviewWindow(Load load, Restore restore, Save save, Search search, FindMatches matches, CollectStats stats, NppLineSort::Sort sort, FileLoader fileLoader);
 	bool addDocument(Source source, const QString &path = {}, DocumentPage *replaced = nullptr, const SessionStore::Entry *entry = nullptr, int requested = -1, bool unavailable = false);
 	void openPaths(const QStringList &paths, bool monitorExisting = false);
 	void openWorkspace(const QStringList &directories, bool replace);
@@ -634,7 +644,7 @@ protected:
 
 private:
 	Load _load;
-	MonitorLoader _monitorLoader;
+	FileLoader _fileLoader;
 	Restore _restore;
 	Save _save;
 	Search _search;
@@ -642,6 +652,7 @@ private:
 	CollectStats _stats;
 	NppLineSort::Sort _sort;
 	SearchResults *_results;
+	FindDialog *_findDialog = nullptr;
 	DocumentList *_documentList = nullptr;
 	WorkspacePanel *_workspace = nullptr;
 	bool _workspaceLoaded = false;
@@ -715,6 +726,9 @@ private:
 	void addEditMenu();
 	void addSearchMenu();
 	QString findAll(const QByteArray &needle, unsigned mode, unsigned flags, bool allDocuments);
+	QString findFiles(const FindDialog::FileRequest &request);
+	QString finishFindAll(qsizetype filesSearched);
+	void showFindFiles(const QString &directory = {});
 	QString markAll(const QByteArray &needle, unsigned mode, unsigned flags, QString &hint, bool &succeeded);
 	void addTabMenu();
 	QList<NppWindowOrder::Entry> windowEntries(DocumentTabs *view) const;
@@ -1955,7 +1969,7 @@ struct MonitorUpdate
 	const char *error = nullptr;
 };
 
-MonitorUpdate readMonitoredFile(MonitorLoader loader, const QString &path, QString knownStamp, const QString &failedStamp, bool visible, FileReadOptions options)
+MonitorUpdate readMonitoredFile(FileLoader loader, const QString &path, QString knownStamp, const QString &failedStamp, bool visible, FileReadOptions options)
 {
 	using namespace NppFileStatus;
 	MonitorUpdate update{inspect(path), std::move(knownStamp), {}, nullptr};
@@ -1963,8 +1977,8 @@ MonitorUpdate readMonitoredFile(MonitorLoader loader, const QString &path, QStri
 	if (!visible || disk.state != State::Present || disk.stamp == failedStamp || matchesRevision(path, disk, update.knownStamp))
 		return update;
 	void *data = nullptr;
-	update.error = loader.prepare(QFile::encodeName(path).constData(), disk.stamp.section(':', 0, 0).toULongLong(),
-		disk.stamp.section(':', 1, 1).toULongLong(), options, &data);
+	const FileIdentity identity{disk.stamp.section(':', 0, 0).toULongLong(), disk.stamp.section(':', 1, 1).toULongLong()};
+	update.error = loader.prepare(QFile::encodeName(path).constData(), &identity, nullptr, options, &data);
 	if (data)
 		update.prepared = std::shared_ptr<void>(data, loader.release);
 	auto after = inspect(path);
@@ -2023,7 +2037,7 @@ void PreviewWindow::pollMonitor(DocumentPage *page)
 			monitor->failedStamp.clear();
 	});
 	const int requested = page->doc->diskEncoding < 0 ? -2 : page->doc->diskEncoding;
-	job->setFuture(QtConcurrent::run(readMonitoredFile, _monitorLoader, path, baseline, monitor->failedStamp, visibleInView(page),
+	job->setFuture(QtConcurrent::run(readMonitoredFile, _fileLoader, path, baseline, monitor->failedStamp, visibleInView(page),
 		readOptions(requested, NppNewDocument::settings(_preferences))));
 }
 
@@ -2037,7 +2051,7 @@ bool PreviewWindow::reloadDocument(DocumentPage *page, const NppFileStatus::Obse
 			positions.append({peer, sessionFileInfo(peer)});
 	const auto path = QFile::encodeName(page->doc->path);
 	const int decoder = requested.value_or(page->doc->diskEncoding);
-	const char *error = prepared ? _monitorLoader.install(page, prepared, &page->doc->info)
+	const char *error = prepared ? _fileLoader.install(page, prepared, &page->doc->info, true)
 		: _load(page, path.constData(), readOptions(decoder, NppNewDocument::settings(_preferences)), &page->doc->info);
 	if (error)
 	{
@@ -2316,7 +2330,7 @@ void PreviewWindow::addPreferencesMenu()
 		auto *layout = new QGridLayout(&dialog);
 		auto *categories = new QListWidget(&dialog);
 		for (const char *section : {"Preference/Global", "Preference/Tabbar", "Preference/Scintillas2", "Preference/NewDoc", "Preference/DefaultDir", "Preference/Highlighting",
-			"Preference/Backup", "Preference/MultiInstance", "Preference/MISC"})
+			"Preference/Searching", "Preference/Backup", "Preference/MultiInstance", "Preference/MISC"})
 			categories->addItem(NppUiLanguage::attribute(section, "title"));
 		categories->setMaximumWidth(190);
 		layout->addWidget(categories, 0, 0);
@@ -2358,6 +2372,19 @@ void PreviewWindow::addPreferencesMenu()
 		pages->addWidget(directory);
 		pages->addWidget(NppMarkStyles::preferencesPage(pages, _preferences));
 		const auto backupLabel = [](int id) { return NppUiLanguage::dialog("Preference/Backup", id); };
+		auto *searching = new QWidget(pages);
+		auto *searchOptions = new QVBoxLayout(searching);
+		for (const auto &[id, key] : {std::pair{IDC_CHECK_FINDDLG_ALWAYS_VISIBLE, keepFindDialog},
+			std::pair{IDC_CHECK_FILL_DIR_FIELD_FROM_ACTIVE_DOC, "Search/fillDirFieldFromActiveDoc"},
+			std::pair{IDC_CHECK_FIF_IGNOREOPENEDFILES, preferSearchDisk}})
+		{
+			auto *choice = new QCheckBox(NppUiLanguage::dialog("Preference/Searching", id), searching);
+			choice->setChecked(_preferences.value(key, false).toBool());
+			searchOptions->addWidget(choice);
+			connect(choice, &QCheckBox::toggled, this, [this, key](bool enabled) { _preferences.setValue(key, enabled); });
+		}
+		searchOptions->addStretch();
+		pages->addWidget(searching);
 		auto *backup = new QGroupBox(backupLabel(IDC_BACKUPDIR_RESTORESESSION_GRP_STATIC), pages);
 		auto *options = new QVBoxLayout(backup);
 		auto *remember = new QCheckBox(backupLabel(IDC_CHECK_REMEMBERSESSION), backup);
@@ -3294,7 +3321,7 @@ void PreviewWindow::addWorkspacePanel()
 	_workspace = new WorkspacePanel(this, [this](const QString &path) { openPaths({path}); }, [this] {
 		const auto *page = currentDocument();
 		return page && page->doc->source == Source::File ? page->doc->path : QString();
-	});
+	}, [this](const QString &directory) { showFindFiles(directory); });
 	_workspace->tree()->setAllowSymlinks(_preferences.value(workspaceSymlinks, false).toBool());
 	addDockWidget(Qt::LeftDockWidgetArea, _workspace);
 	_workspace->hide();
@@ -3484,10 +3511,125 @@ QString PreviewWindow::findAll(const QByteArray &needle, unsigned mode, unsigned
 			return NppSearchMessages::text(error);
 		}
 	}
-	const auto count = _results->finishSearch(files.size());
+	return finishFindAll(files.size());
+}
+
+QString PreviewWindow::finishFindAll(qsizetype filesSearched)
+{
+	const auto count = _results->finishSearch(filesSearched);
 	for (int id : {IDM_FOCUS_ON_FOUND_RESULTS, IDM_SEARCH_GOTONEXTFOUND, IDM_SEARCH_GOTOPREVFOUND})
 		_menus.command(id)->setEnabled(true);
+	if (count && !_preferences.value(keepFindDialog, false).toBool())
+	{
+		_findDialog->hide();
+		activateWindow();
+		_results->focusResults();
+	}
 	return NppUiLanguage::port("search.results-count").arg(count);
+}
+
+void PreviewWindow::showFindFiles(const QString &directory)
+{
+	_menus.command(IDM_SEARCH_FINDNEXT)->setEnabled(true);
+	_menus.command(IDM_SEARCH_FINDPREV)->setEnabled(true);
+	_findDialog->showFiles(directory, textForFind(*currentDocument()));
+}
+
+// Closing the progress window must also work while a network mount is still
+// reading. Jobs only own their input and output; none retains a pointer to a widget.
+template <typename T>
+std::optional<T> awaitSearchJob(QFuture<T> future, QProgressDialog &progress)
+{
+	QFutureWatcher<T> job;
+	QEventLoop loop;
+	QObject::connect(&job, &QFutureWatcher<T>::finished, &loop, &QEventLoop::quit);
+	QObject::connect(&progress, &QProgressDialog::canceled, &loop, &QEventLoop::quit);
+	job.setFuture(future);
+	if (!job.isFinished() && !progress.wasCanceled())
+		loop.exec();
+	if (progress.wasCanceled() || !job.isFinished())
+		return std::nullopt;
+	return job.result();
+}
+
+QString PreviewWindow::findFiles(const FindDialog::FileRequest &request)
+{
+	const NppFindFiles::Request scope{request.directory, request.filters, request.recursive, request.hidden};
+	auto cancelled = std::make_shared<std::atomic_bool>(false);
+	const auto stopReading = qScopeGuard([cancelled] { cancelled->store(true); });
+	QProgressDialog progress(_findDialog);
+	progress.setObjectName("findFilesProgress");
+	progress.setWindowModality(Qt::ApplicationModal);
+	progress.setAutoClose(false);
+	progress.setAutoReset(false);
+	progress.setWindowTitle(NppUiLanguage::misc("discover-file-candidates-title"));
+	progress.setRange(0, 0);
+	progress.setLabelText(request.directory);
+	connect(&progress, &QProgressDialog::canceled, &progress, [cancelled] { cancelled->store(true); });
+	progress.show();
+	const auto files = awaitSearchJob(QtConcurrent::run([scope, cancelled] {
+		return NppFindFiles::candidates(scope, *cancelled);
+	}), progress);
+	if (!files || files->cancelled)
+		return {};
+	_findDialog->fileDirectoryChecked(files->validDirectory);
+	if (!files->validDirectory)
+		return {};
+
+	progress.setWindowTitle(NppUiLanguage::misc("find-in-files-progress-title"));
+	progress.setRange(0, qMax(1, static_cast<int>(qMin<qsizetype>(files->files.size(), std::numeric_limits<int>::max()))));
+	const bool useBuffers = !_preferences.value(preferSearchDisk, false).toBool();
+	QHash<QString, QPointer<DocumentPage>> open;
+	if (useBuffers)
+		for (auto *page : uniqueDocuments(_tabs))
+			if (page->doc->source == Source::File && !page->doc->unavailable)
+				open.insert(fileKey(page->doc->path), page);
+
+	ScintillaEditBase scratch;
+	scratch.send(SCI_SETCODEPAGE, SC_CP_UTF8);
+	const auto needle = request.pattern.toUtf8();
+	const auto flags = (request.flags | FindDialog::Wrap) & ~(FindDialog::InSelection | FindDialog::Backwards);
+	const auto options = readOptions(-1, NppNewDocument::settings(_preferences));
+	_results->beginSearch(request.pattern);
+	qsizetype searched = 0;
+	for (const auto &path : files->files)
+	{
+		progress.setLabelText(path);
+		progress.setValue(static_cast<int>(qMin<qsizetype>(searched, progress.maximum())));
+		if (progress.wasCanceled())
+			break;
+		auto *page = open.isEmpty() ? nullptr : open.value(fileKey(path)).data();
+		if (page)
+			scratch.send(SCI_SETDOCPOINTER, 0, page->send(SCI_GETDOCPOINTER));
+		else
+		{
+			const auto data = awaitSearchJob(QtConcurrent::run([loader = _fileLoader, path, options, cancelled] {
+				void *prepared = nullptr;
+				loader.prepare(QFile::encodeName(path).constData(), nullptr, cancelled.get(), options, &prepared);
+				return std::shared_ptr<void>(prepared, loader.release);
+			}), progress);
+			if (!data)
+				break;
+			DocumentInfo info{};
+			if (!*data || _fileLoader.install(&scratch, data->get(), &info, false))
+			{
+				++searched;
+				continue;
+			}
+		}
+		++searched;
+		_results->beginFile(page, path, path);
+		if (const auto *error = _matches(&scratch, static_cast<unsigned>(request.mode), flags,
+			needle.constData(), MatchDetails::LineExcerpt, _results, &SearchResults::receive))
+		{
+			_results->discardSearch();
+			return NppSearchMessages::text(error);
+		}
+	}
+	progress.hide();
+	const auto message = finishFindAll(searched);
+	statusBar()->showMessage(message);
+	return message;
 }
 
 QString PreviewWindow::markAll(const QByteArray &needle, unsigned mode, unsigned flags, QString &hint, bool &succeeded)
@@ -3538,8 +3680,12 @@ void PreviewWindow::addSearchMenu()
 			page = nullptr;
 		if (!page && !path.isEmpty())
 		{
-			openPaths({path});
 			page = findFile(path);
+			if (!page && QFileInfo(path).isFile())
+			{
+				openPaths({path});
+				page = findFile(path);
+			}
 		}
 		if (!page)
 		{
@@ -3550,6 +3696,7 @@ void PreviewWindow::addSearchMenu()
 		const auto length = page->send(SCI_GETLENGTH);
 		page->send(SCI_SETSEL, qMin(start, length), qMin(end, length));
 		page->send(SCI_SCROLLCARET);
+		activateWindow();
 		page->setFocus();
 	});
 	addDockWidget(Qt::BottomDockWidgetArea, _results);
@@ -3616,6 +3763,14 @@ void PreviewWindow::addSearchMenu()
 		if (auto *editor = currentDocument())
 			editor->setFocus();
 	}, selectedCharacters, &_preferences);
+	_findDialog = dialog;
+	dialog->setFileSearch([this](const FindDialog::FileRequest &request) { return findFiles(request); }, [this] {
+		const auto *page = currentDocument();
+		if (!page || page->doc->source != Source::File || !QFileInfo(page->doc->path).isFile())
+			return QString();
+		return QFileInfo(page->doc->path).absolutePath();
+	}, [this] { return Languages::fileFilters(currentDocument()->doc->language); });
+	onCommand(IDM_SEARCH_FINDINFILES, [this] { showFindFiles(); });
 	auto *next = onCommand(IDM_SEARCH_FINDNEXT, [dialog] { dialog->repeat(false, FindDialog::Query::Last); });
 	auto *previous = onCommand(IDM_SEARCH_FINDPREV, [dialog] { dialog->repeat(true, FindDialog::Query::Last); });
 	next->setEnabled(false);
@@ -3838,8 +3993,8 @@ void PreviewWindow::addLanguageActions()
 	}
 }
 
-PreviewWindow::PreviewWindow(Load load, Restore restore, Save save, Search search, FindMatches matches, CollectStats stats, NppLineSort::Sort sort, MonitorLoader monitorLoader) :
-	_load(load), _monitorLoader(monitorLoader), _restore(restore), _save(save), _search(search), _matches(matches), _stats(stats), _sort(sort), _menus(menuBar())
+PreviewWindow::PreviewWindow(Load load, Restore restore, Save save, Search search, FindMatches matches, CollectStats stats, NppLineSort::Sort sort, FileLoader fileLoader) :
+	_load(load), _fileLoader(fileLoader), _restore(restore), _save(save), _search(search), _matches(matches), _stats(stats), _sort(sort), _menus(menuBar())
 {
 	onCommand(IDM_FILE_NEW, [this] { addDocument(Source::Untitled); });
 	connect(qApp, &QGuiApplication::applicationStateChanged, this, [this](Qt::ApplicationState state) {
@@ -3994,7 +4149,7 @@ PreviewWindow::PreviewWindow(Load load, Restore restore, Save save, Search searc
 }
 }
 
-extern "C" int open_window(int argc, char **argv, Load load, Restore restore, Save save, Search search, FindMatches matches, CollectStats stats, NppLineSort::Sort sort, MonitorLoader monitorLoader)
+extern "C" int open_window(int argc, char **argv, Load load, Restore restore, Save save, Search search, FindMatches matches, CollectStats stats, NppLineSort::Sort sort, FileLoader fileLoader)
 {
 	const QLocale regionalFormats;
 	const auto &catalog = NppUiLanguage::catalog(QFile::decodeName(argv[0]));
@@ -4016,7 +4171,7 @@ extern "C" int open_window(int argc, char **argv, Load load, Restore restore, Sa
 	if (!locale.isEmpty() && qtBase.load(QLocale(locale), "qtbase", "_", QLibraryInfo::path(QLibraryInfo::TranslationsPath)))
 		app.installTranslator(&qtBase);
 	app.setWindowIcon(QIcon(":/app/npp.ico"));
-	PreviewWindow window(load, restore, save, search, matches, stats, sort, monitorLoader);
+	PreviewWindow window(load, restore, save, search, matches, stats, sort, fileLoader);
 	QStringList paths;
 	bool parseOptions = true, demo = false, noSession = false, openSession = false, monitor = false, foldersAsWorkspace = false;
 	for (const auto &arg : app.arguments().mid(1))
