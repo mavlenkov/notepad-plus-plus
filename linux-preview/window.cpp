@@ -12,6 +12,7 @@
 #include <QClipboard>
 #include <QCloseEvent>
 #include <QComboBox>
+#include <QContextMenuEvent>
 #include <QLibraryInfo>
 #include <QTranslator>
 
@@ -204,7 +205,10 @@ class DocumentPage final : public ScintillaEditBase
 {
 public:
 	explicit DocumentPage(QWidget *parent, std::shared_ptr<DocumentState> state = std::make_shared<DocumentState>()) :
-		ScintillaEditBase(parent), doc(std::move(state)) {}
+		ScintillaEditBase(parent), doc(std::move(state))
+	{
+		send(SCI_USEPOPUP, SC_POPUP_NEVER);
+	}
 	const std::shared_ptr<DocumentState> doc;
 	QPointer<QAction> volatileFindNext;
 
@@ -215,9 +219,9 @@ public:
 			case Source::File:
 				return QFileInfo(doc->path).fileName();
 			case Source::Example:
-				return tr("пример.rs");
+				return NppUiLanguage::port("document.example");
 			case Source::Untitled:
-				return NppUiLanguage::port("document.untitled").arg(doc->number);
+				return NppUiLanguage::misc("tab-untitled-string") + QString::number(doc->number);
 		}
 		return {};
 	}
@@ -227,7 +231,7 @@ public:
 		if (doc->source == Source::File)
 			return doc->path;
 		if (doc->source == Source::Example)
-			return tr("пример-копия.rs");
+			return NppUiLanguage::port("document.example-copy");
 		return name() + ".txt";
 	}
 
@@ -276,6 +280,52 @@ public:
 	}
 
 protected:
+	void contextMenuEvent(QContextMenuEvent *event) override
+	{
+		const bool mouse = event->reason() == QContextMenuEvent::Mouse;
+		setFocus(mouse ? Qt::MouseFocusReason : Qt::OtherFocusReason);
+		const qreal scale = NppBookmarks::coordinateScale(*this);
+		QPoint position = event->globalPos();
+		if (mouse)
+		{
+			// Let Scintilla keep selections under the pointer, including rectangular selections.
+			QContextMenuEvent hit(event->reason(), event->pos() * scale, position, event->modifiers());
+			ScintillaEditBase::contextMenuEvent(&hit);
+		}
+		else
+		{
+			const auto caret = send(SCI_GETCURRENTPOS);
+			const int x = send(SCI_POINTXFROMPOSITION, 0, caret);
+			const int y = send(SCI_POINTYFROMPOSITION, 0, caret) + send(SCI_TEXTHEIGHT, send(SCI_LINEFROMPOSITION, caret));
+			const auto point = QPoint(x, y) / scale;
+			const auto bounds = viewport()->rect();
+			position = viewport()->mapToGlobal(QPoint(qBound(0, point.x(), bounds.right()), qBound(0, point.y(), bounds.bottom())));
+		}
+		event->accept();
+
+		auto *menu = new QMenu(this);
+		menu->setObjectName(QStringLiteral("editorContextMenu"));
+		connect(menu, &QMenu::aboutToHide, menu, &QObject::deleteLater);
+		auto add = [&](int id, unsigned message, bool enabled) {
+			auto *action = menu->addAction(NppUiLanguage::menu("Commands", QString::number(id)));
+			action->setEnabled(enabled);
+			action->setData(id);
+			connect(action, &QAction::triggered, this, [this, message] { send(message); });
+		};
+		const bool write = !send(SCI_GETREADONLY);
+		const bool selected = !send(SCI_GETSELECTIONEMPTY);
+		add(IDM_EDIT_UNDO, SCI_UNDO, write && send(SCI_CANUNDO));
+		add(IDM_EDIT_REDO, SCI_REDO, write && send(SCI_CANREDO));
+		menu->addSeparator();
+		add(IDM_EDIT_CUT, SCI_CUT, write && selected);
+		add(IDM_EDIT_COPY, SCI_COPY, selected);
+		add(IDM_EDIT_PASTE, SCI_PASTE, write && send(SCI_CANPASTE));
+		add(IDM_EDIT_DELETE, SCI_CLEAR, write && selected);
+		menu->addSeparator();
+		add(IDM_EDIT_SELECTALL, SCI_SELECTALL, true);
+		menu->popup(position);
+	}
+
 	bool event(QEvent *event) override
 	{
 		const auto type = event->type();
@@ -304,6 +354,14 @@ protected:
 
 	void keyPressEvent(QKeyEvent *key) override
 	{
+		if ((key->key() == Qt::Key_Menu && key->modifiers() == Qt::NoModifier) ||
+			(key->key() == Qt::Key_F10 && key->modifiers() == Qt::ShiftModifier))
+		{
+			QContextMenuEvent menu(QContextMenuEvent::Keyboard, {}, {});
+			contextMenuEvent(&menu);
+			key->accept();
+			return;
+		}
 		const auto mode = send(SCI_GETSELECTIONMODE);
 		const bool rectangle = mode == SC_SEL_RECTANGLE || mode == SC_SEL_THIN;
 		if (key->key() == Qt::Key_Delete && key->modifiers() == Qt::NoModifier && NppEdit::deleteAtLineEnds(*this, rectangle))
@@ -675,7 +733,7 @@ NppSession::File PreviewWindow::sessionFileInfo(DocumentPage *page) const
 {
 	NppSession::File file;
 	file.filename = page->doc->source == Source::File ? page->doc->path : page->name();
-	file.lang = _menus.command(page->doc->language)->text().section('\t', 0, 0);
+	file.lang = Languages::label(page->doc->language);
 	auto *view = tabsFor(page);
 	file.tabPinned = view->isPinned(page);
 	file.tabColourId = TabColours::colourId(*view->tabBar(), view->indexOf(page));
@@ -685,15 +743,8 @@ NppSession::File PreviewWindow::sessionFileInfo(DocumentPage *page) const
 
 void PreviewWindow::applySessionFile(DocumentPage *page, const NppSession::File &file)
 {
-	for (int id : Languages::commands())
-	{
-		if (file.lang == _menus.command(id)->text().section('\t', 0, 0) || file.lang == Languages::label(id)
-			|| (id == IDM_LANG_TEXT && file.lang == QStringLiteral("Normal text")))
-		{
-			setDocumentLanguage(page, id);
-			break;
-		}
-	}
+	if (const int id = Languages::fromSessionName(file.lang))
+		setDocumentLanguage(page, id);
 	SessionView::restore(*page, file);
 	setDocumentWrap(page, file.wordWrap);
 	updateCaption(page, page->isDirty());
@@ -760,7 +811,7 @@ bool PreviewWindow::snapshot(bool includeChanges, QString &error)
 				const auto *bytes = reinterpret_cast<const char *>(page->send(SCI_GETCHARACTERPOINTER));
 				if (!bytes && length)
 				{
-					error = tr("Не удалось прочитать текст вкладки «%1».").arg(page->name());
+					error = NppUiLanguage::port("session.read-tab").arg(page->name());
 					return false;
 				}
 				item.contents = QByteArray(bytes, length);
@@ -786,20 +837,19 @@ void PreviewWindow::periodicSnapshot()
 		return;
 	QString error;
 	if (!snapshot(true, error) && error != _lastSessionError)
-		statusBar()->showMessage(tr("Не удалось сохранить снимок сессии. %1").arg(error));
+		statusBar()->showMessage(NppUiLanguage::port("session.snapshot-error").arg(error));
 	_lastSessionError = error;
 }
 
 void PreviewWindow::confirmRecoveredSession(const QString &diagnostic)
 {
-	QMessageBox dialog(QMessageBox::Warning, tr("Восстановление сессии"),
-		tr("Последний снимок сессии недоступен. Вкладки открыты из резервного снимка."), QMessageBox::NoButton, this);
+	QMessageBox dialog(QMessageBox::Warning, NppUiLanguage::port("session.recovery-title"),
+		NppUiLanguage::port("session.recovery-notice"), QMessageBox::NoButton, this);
 	dialog.setTextFormat(Qt::PlainText);
-	dialog.setInformativeText(tr("Чтобы продолжить автосохранение, используй восстановленную сессию. "
-		"Редактор предварительно скопирует файлы прежней сессии в отдельный каталог."));
+	dialog.setInformativeText(NppUiLanguage::port("session.recovery-options"));
 	dialog.setDetailedText(diagnostic);
-	auto *use = dialog.addButton(tr("Использовать восстановленную сессию"), QMessageBox::AcceptRole);
-	auto *openOnly = dialog.addButton(tr("Только открыть"), QMessageBox::RejectRole);
+	auto *use = dialog.addButton(NppUiLanguage::port("session.use-recovered"), QMessageBox::AcceptRole);
+	auto *openOnly = dialog.addButton(NppUiLanguage::port("session.open-only"), QMessageBox::RejectRole);
 	dialog.setDefaultButton(openOnly);
 	dialog.setEscapeButton(openOnly);
 	dialog.exec();
@@ -808,10 +858,10 @@ void PreviewWindow::confirmRecoveredSession(const QString &diagnostic)
 	QString archivePath, error;
 	if (_session->acceptRecovered(archivePath, error))
 		QTimer::singleShot(0, this, [this, archivePath] {
-			statusBar()->showMessage(tr("Сессия восстановлена. Архив прежних файлов: %1").arg(archivePath));
+			statusBar()->showMessage(NppUiLanguage::port("session.archive-location").arg(archivePath));
 		});
 	else
-		showFileError(tr("Не удалось возобновить автосохранение"), error, archivePath);
+		showFileError(NppUiLanguage::port("session.resume-failed"), error, archivePath);
 }
 
 bool PreviewWindow::startSession(bool bypass, bool demo)
@@ -871,11 +921,11 @@ bool PreviewWindow::startSession(bool bypass, bool demo)
 		}
 		_restoring = false;
 		if (_restoreIncomplete)
-			showFileError(tr("Восстановление сессии"), tr("Часть вкладок не удалось открыть. Предыдущая сессия сохранена для повторной попытки."), {});
+			showFileError(NppUiLanguage::port("session.recovery-title"), NppUiLanguage::port("session.restore-partial"), {});
 		else if (remember && status == SessionStore::Status::Recovered)
 			confirmRecoveredSession(message);
 		else if (status == SessionStore::Status::Error)
-			showFileError(tr("Восстановление сессии"), message, {});
+			showFileError(NppUiLanguage::port("session.recovery-title"), message, {});
 		else if (status == SessionStore::Status::Busy)
 			statusBar()->showMessage(message);
 		configureBackupTimer();
@@ -885,7 +935,7 @@ bool PreviewWindow::startSession(bool bypass, bool demo)
 
 void PreviewWindow::saveSessionFile()
 {
-	const auto path = QFileDialog::getSaveFileName(this, tr("Сохранить сессию"), {}, tr("Все файлы (*)"));
+	const auto path = QFileDialog::getSaveFileName(this, NppUiLanguage::commandCaption(IDM_FILE_SAVESESSION));
 	if (path.isEmpty())
 		return;
 	NppSession::Document session;
@@ -906,7 +956,7 @@ void PreviewWindow::saveSessionFile()
 	}
 	const auto error = NppSession::write(path, session);
 	if (!error.isEmpty())
-		showFileError(tr("Не удалось сохранить сессию"), error, path);
+		showFileError(NppUiLanguage::port("session.save-failed"), error, path);
 }
 
 void PreviewWindow::loadSessionFile(const QString &path)
@@ -915,7 +965,7 @@ void PreviewWindow::loadSessionFile(const QString &path)
 	const auto error = NppSession::read(path, session);
 	if (!error.isEmpty())
 	{
-		showFileError(tr("Не удалось загрузить Сессию"), error, path);
+		showFileError(NppUiLanguage::message("SessionFileInvalidError", "title"), error, path);
 		return;
 	}
 	auto *previous = currentDocument();
@@ -993,7 +1043,7 @@ void PreviewWindow::loadSessionFile(const QString &path)
 	_restoring = wasRestoring;
 	queueSnapshot();
 	if (!missing.isEmpty())
-		showFileError(tr("Файл недоступен"), tr("Не удалось открыть файлы из сессии."), missing.join('\n'));
+		showFileError(NppUiLanguage::message("FileInaccessibleUserSession", "title"), NppUiLanguage::port("session.files-missing"), missing.join('\n'));
 }
 
 void PreviewWindow::preparePage(DocumentPage &page)
@@ -1053,7 +1103,7 @@ bool PreviewWindow::addDocument(Source source, const QString &path, DocumentPage
 		: _load(page.get(), input, &page->doc->info);
 	if (error)
 	{
-		showFileError(tr("Не удалось открыть файл"), QString::fromUtf8(error), path);
+		showFileError(NppUiLanguage::message("OpenFileNoFolderError", "title"), NppUiLanguage::port(error), path);
 		return false;
 	}
 
@@ -1142,7 +1192,7 @@ DocumentPage *PreviewWindow::attachPage(std::unique_ptr<DocumentPage> page, Docu
 void PreviewWindow::openFiles()
 {
 	const QString currentPath = currentDocument()->doc->path;
-	const auto paths = QFileDialog::getOpenFileNames(this, tr("Открыть файл"),
+	const auto paths = QFileDialog::getOpenFileNames(this, NppUiLanguage::commandCaption(IDM_FILE_OPEN),
 		currentPath.isEmpty() ? QString() : QFileInfo(currentPath).absolutePath());
 	openPaths(paths);
 }
@@ -1169,8 +1219,8 @@ void PreviewWindow::reloadFile()
 	auto *page = currentDocument();
 	if (page->doc->source != Source::File)
 		return;
-	if (page->isDirty() && QMessageBox::question(this, tr("Обновить с диска"),
-		tr("Изменения в документе будут потеряны. Загрузить файл заново?"),
+	if (page->isDirty() && QMessageBox::question(this, NppUiLanguage::message("DocReloadWarning", "title"),
+		NppUiLanguage::message("DocReloadWarning", "message"),
 		QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes)
 		return;
 	QList<std::pair<DocumentPage *, NppSession::File>> positions;
@@ -1181,7 +1231,7 @@ void PreviewWindow::reloadFile()
 	const auto stamp = diskStamp(page->doc->path);
 	if (const char *error = _load(page, path.constData(), &page->doc->info))
 	{
-		showFileError(tr("Не удалось открыть файл"), QString::fromUtf8(error), page->doc->path);
+		showFileError(NppUiLanguage::message("OpenFileNoFolderError", "title"), NppUiLanguage::port(error), page->doc->path);
 		return;
 	}
 	page->doc->savedEncoding = page->doc->info.encoding;
@@ -1199,7 +1249,7 @@ void PreviewWindow::reloadFile()
 	updateActiveInfo(page);
 	_retirePrevious = true;
 	periodicSnapshot();
-	statusBar()->showMessage(tr("Файл загружен заново"));
+	statusBar()->showMessage(NppUiLanguage::port("file.reloaded"));
 }
 
 void PreviewWindow::updateSaveActions()
@@ -1219,10 +1269,11 @@ QWidget *PreviewWindow::multiEditingPage(QWidget *parent)
 {
 	auto *page = new QWidget(parent);
 	auto *layout = new QVBoxLayout(page);
-	auto *group = new QGroupBox(tr("Мультиредактирование"), page);
+	const auto caption = [](int id) { return NppUiLanguage::dialog("Preference/Scintillas2", id); };
+	auto *group = new QGroupBox(caption(IDC_GB_STATIC_MULTIEDITING), page);
 	auto *options = new QGridLayout(group);
-	auto *multi = new QCheckBox(tr("Включить (Ctrl + Мышь клик / выделение)"), group);
-	auto *column = new QCheckBox(tr("Включить Выделение Столбцом при Мультиредактировании"), group);
+	auto *multi = new QCheckBox(caption(IDC_CHECK_MULTISELECTION), group);
+	auto *column = new QCheckBox(caption(IDC_CHECK_COLUMN2MULTIEDITING), group);
 	multi->setObjectName("multiEdit");
 	column->setObjectName("columnToMultiEdit");
 	multi->setChecked(_preferences.value(multiSelectionKey, true).toBool());
@@ -1267,7 +1318,7 @@ void PreviewWindow::addPreferencesMenu()
 		layout->addWidget(pages, 0, 1);
 		auto *general = new QWidget(pages);
 		auto *generalLayout = new QVBoxLayout(general);
-		auto *languageLabel = new QLabel(NppUiLanguage::dialog("Preference/Global", 6123, "&Localization"), general);
+		auto *languageLabel = new QLabel(NppUiLanguage::dialog("Preference/Global", IDC_LOCALIZATION_GB_STATIC), general);
 		auto *languages = new QComboBox(general);
 		languages->setObjectName("uiLanguage");
 		languages->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
@@ -1291,10 +1342,11 @@ void PreviewWindow::addPreferencesMenu()
 		pages->addWidget(_tabPreferences->page(pages));
 		pages->addWidget(multiEditingPage(pages));
 		pages->addWidget(NppMarkStyles::preferencesPage(pages, _preferences));
-		auto *backup = new QGroupBox(tr("Снимок Сессии и Периодическое Резервное Копирование"), pages);
+		const auto backupLabel = [](int id) { return NppUiLanguage::dialog("Preference/Backup", id); };
+		auto *backup = new QGroupBox(backupLabel(IDC_BACKUPDIR_RESTORESESSION_GRP_STATIC), pages);
 		auto *options = new QVBoxLayout(backup);
-		auto *remember = new QCheckBox(tr("Запоминать текущую сессию для следующего запуска"), backup);
-		auto *periodic = new QCheckBox(tr("Включить периодическое резервное копирование"), backup);
+		auto *remember = new QCheckBox(backupLabel(IDC_CHECK_REMEMBERSESSION), backup);
+		auto *periodic = new QCheckBox(backupLabel(IDC_BACKUPDIR_RESTORESESSION_CHECK), backup);
 		auto *seconds = new QSpinBox(backup);
 		seconds->setRange(1, 86400);
 		seconds->setAlignment(Qt::AlignCenter);
@@ -1306,13 +1358,13 @@ void PreviewWindow::addPreferencesMenu()
 		options->addWidget(remember);
 		options->addWidget(periodic);
 		auto *intervalRow = new QHBoxLayout;
-		intervalRow->addWidget(new QLabel(tr("Запускать резервное копирование при изменении каждые"), backup));
+		intervalRow->addWidget(new QLabel(backupLabel(IDD_BACKUPDIR_RESTORESESSION_STATIC1), backup));
 		intervalRow->addWidget(seconds);
-		intervalRow->addWidget(new QLabel(tr("секунд"), backup));
+		intervalRow->addWidget(new QLabel(backupLabel(IDD_BACKUPDIR_RESTORESESSION_STATIC2), backup));
 		intervalRow->addStretch();
 		options->addLayout(intervalRow);
 		auto *pathRow = new QHBoxLayout;
-		pathRow->addWidget(new QLabel(tr("Путь копии:"), backup));
+		pathRow->addWidget(new QLabel(backupLabel(IDD_BACKUPDIR_RESTORESESSION_PATHLABEL_STATIC), backup));
 		auto *path = new QLineEdit(sessionDirectory(), backup);
 		path->setReadOnly(true);
 		path->setEnabled(seconds->isEnabled());
@@ -1340,7 +1392,7 @@ void PreviewWindow::addPreferencesMenu()
 		pages->addWidget(backup);
 		auto *misc = new QWidget(pages);
 		auto *miscLayout = new QVBoxLayout(misc);
-		auto *confirm = new QCheckBox(tr("Запрашивать подтверждение для команды 'Сохранить Все'"), misc);
+		auto *confirm = new QCheckBox(NppUiLanguage::dialog("Preference/MISC", IDC_CHECK_SAVEALLCONFIRM), misc);
 		confirm->setChecked(_preferences.value(saveAllConfirmation, true).toBool());
 		connect(confirm, &QCheckBox::toggled, &dialog, [this](bool checked) {
 			_preferences.setValue(saveAllConfirmation, checked);
@@ -1350,7 +1402,7 @@ void PreviewWindow::addPreferencesMenu()
 		pages->addWidget(misc);
 		connect(categories, &QListWidget::currentRowChanged, pages, &QStackedWidget::setCurrentIndex);
 		categories->setCurrentRow(_preferencePage < 0 ? pages->indexOf(misc) : _preferencePage);
-		auto *close = new QPushButton(NppUiLanguage::dialog("Preference", 6001, "Close"), &dialog);
+		auto *close = new QPushButton(NppUiLanguage::dialog("Preference", IDC_BUTTON_CLOSE), &dialog);
 		connect(close, &QPushButton::clicked, &dialog, &QDialog::accept);
 		layout->addWidget(close, 1, 1, Qt::AlignRight);
 		dialog.exec();
@@ -1363,13 +1415,13 @@ bool PreviewWindow::confirmSaveAll()
 	if (!_preferences.value(saveAllConfirmation, true).toBool())
 		return true;
 
-	QMessageBox dialog(QMessageBox::Question, tr("Подтверждение - Сохранить Все"),
-		tr("Вы уверены, что хотите сохранить все изменённые файлы?"), QMessageBox::NoButton, this);
-	dialog.setInformativeText(tr("Выберите \"Всегда Да\" если вы больше не хотите видеть это окно.\n"
-		"Вы можете повторно активировать это окно позже в Настройках."));
-	auto *yes = dialog.addButton(tr("&Да"), QMessageBox::YesRole);
-	auto *always = dialog.addButton(tr("&Всегда Да"), QMessageBox::YesRole);
-	auto *no = dialog.addButton(tr("&Нет"), QMessageBox::NoRole);
+	const auto caption = [](int id) { return NppUiLanguage::dialog("DoSaveAll", id); };
+	QMessageBox dialog(QMessageBox::Question, NppUiLanguage::attribute("DoSaveAll", "title"),
+		caption(1766), QMessageBox::NoButton, this);
+	dialog.setTextFormat(Qt::PlainText);
+	auto *yes = dialog.addButton(caption(6), QMessageBox::YesRole);
+	auto *always = dialog.addButton(caption(4), QMessageBox::YesRole);
+	auto *no = dialog.addButton(caption(7), QMessageBox::NoRole);
 	dialog.setDefaultButton(yes);
 	dialog.setEscapeButton(no);
 	dialog.exec();
@@ -1408,12 +1460,12 @@ void PreviewWindow::saveAll()
 		if (saveDocument(page))
 			++saved;
 	}
-	statusBar()->showMessage(tr("Сохранено %1 из %2").arg(saved).arg(dirty.size()));
+	statusBar()->showMessage(NppUiLanguage::port("file.saved-count").arg(saved).arg(dirty.size()));
 }
 
 bool PreviewWindow::saveAs(DocumentPage *page)
 {
-	const QString path = QFileDialog::getSaveFileName(this, tr("Сохранить как"), page->suggestedPath());
+	const QString path = QFileDialog::getSaveFileName(this, NppUiLanguage::commandCaption(IDM_FILE_SAVEAS), page->suggestedPath());
 	return !path.isEmpty() && writeFile(page, path);
 }
 
@@ -1421,8 +1473,8 @@ bool PreviewWindow::writeFile(DocumentPage *page, const QString &path, bool copy
 {
 	if (!copy && page->doc->source == Source::File && path == page->doc->path && diskStamp(path) != page->doc->diskStamp)
 	{
-		QMessageBox dialog(QMessageBox::Warning, tr("Файл изменился на диске"),
-			tr("Файл был изменён или удалён другой программой. Записать содержимое этой вкладки по прежнему пути?"),
+		QMessageBox dialog(QMessageBox::Warning, NppUiLanguage::port("file.changed-on-disk"),
+			NppUiLanguage::port("file.confirm-overwrite"),
 			QMessageBox::Yes | QMessageBox::No, this);
 		dialog.setTextFormat(Qt::PlainText);
 		dialog.setInformativeText(path);
@@ -1432,7 +1484,7 @@ bool PreviewWindow::writeFile(DocumentPage *page, const QString &path, bool copy
 	}
 	if (auto *existing = findFile(path, copy ? nullptr : page))
 	{
-		showFileError(tr("Не удалось сохранить файл"), tr("Этот файл уже открыт в редакторе."), path);
+		showFileError(NppUiLanguage::message("FileLockedWarning", "title"), NppUiLanguage::message("FileAlreadyOpenedInNpp", "message"), path);
 		activatePage(existing);
 		return false;
 	}
@@ -1441,14 +1493,14 @@ bool PreviewWindow::writeFile(DocumentPage *page, const QString &path, bool copy
 	if (const char *error = _save(page, &destination, &page->doc->info, !copy))
 	{
 		const auto reason = destination.error() == QFileDevice::NoError
-			? QString::fromUtf8(error) : destination.errorString();
-		showFileError(tr("Не удалось сохранить файл"), reason, path);
+			? NppUiLanguage::port(error) : destination.errorString();
+		showFileError(NppUiLanguage::message("FileLockedWarning", "title"), reason, path);
 		return false;
 	}
 
 	if (copy)
 	{
-		statusBar()->showMessage(tr("Копия сохранена"));
+		statusBar()->showMessage(NppUiLanguage::port("file.copy-saved"));
 		return true;
 	}
 	page->doc->savedEncoding = page->doc->info.encoding;
@@ -1467,7 +1519,7 @@ bool PreviewWindow::writeFile(DocumentPage *page, const QString &path, bool copy
 	if (currentDocument() && page->doc == currentDocument()->doc)
 		updateActiveInfo(currentDocument());
 	periodicSnapshot();
-	statusBar()->showMessage(styled ? tr("Файл сохранён") : tr("Файл сохранён. Не удалось переключить подсветку."));
+	statusBar()->showMessage(styled ? NppUiLanguage::port("file.saved") : NppUiLanguage::port("file.saved-language-error"));
 	return true;
 }
 
@@ -1479,15 +1531,16 @@ bool PreviewWindow::mayClose(DocumentPage *page, CloseChoice *remaining)
 		return saveDocument(page);
 
 	activatePage(page);
-	QMessageBox dialog(QMessageBox::Question, tr("Сохранить изменения?"),
-		tr("Сохранить изменения в документе «%1»?").arg(page->name()), QMessageBox::NoButton, this);
+	const auto caption = [](int id) { return NppUiLanguage::dialog("DoSaveOrNot", id); };
+	QMessageBox dialog(QMessageBox::Question, NppUiLanguage::attribute("DoSaveOrNot", "title"),
+		caption(1761).replace("$STR_REPLACE$", page->name()), QMessageBox::NoButton, this);
 	dialog.setTextFormat(Qt::PlainText);
 	dialog.setInformativeText(page->doc->path);
-	auto *save = dialog.addButton(tr("Сохранить"), QMessageBox::AcceptRole);
-	auto *discard = dialog.addButton(tr("Отбросить правки"), QMessageBox::DestructiveRole);
-	auto *saveAll = remaining ? dialog.addButton(tr("Сохранить все"), QMessageBox::YesRole) : nullptr;
-	auto *discardAll = remaining ? dialog.addButton(tr("Отбросить все"), QMessageBox::NoRole) : nullptr;
-	auto *keep = dialog.addButton(tr("Продолжить редактирование"), QMessageBox::RejectRole);
+	auto *save = dialog.addButton(caption(6), QMessageBox::AcceptRole);
+	auto *discard = dialog.addButton(caption(7), QMessageBox::DestructiveRole);
+	auto *saveAll = remaining ? dialog.addButton(caption(4), QMessageBox::YesRole) : nullptr;
+	auto *discardAll = remaining ? dialog.addButton(caption(5), QMessageBox::NoRole) : nullptr;
+	auto *keep = dialog.addButton(caption(2), QMessageBox::RejectRole);
 	dialog.setDefaultButton(keep);
 	dialog.setEscapeButton(keep);
 	dialog.exec();
@@ -1616,8 +1669,8 @@ void PreviewWindow::closeEvent(QCloseEvent *event)
 			event->accept();
 			return;
 		}
-		showFileError(tr("Не удалось сохранить снимок сессии"), error,
-			tr("Для изменённых вкладок можно выбрать сохранение файла или вернуться в редактор."));
+		showFileError(NppUiLanguage::port("session.snapshot-title"), error,
+			NppUiLanguage::port("session.save-tabs-or-return"));
 	}
 	// Keep every page alive until all decisions are made.
 	CloseChoice remaining = CloseChoice::Ask;
@@ -1638,12 +1691,12 @@ void PreviewWindow::closeEvent(QCloseEvent *event)
 	{
 		_retirePrevious = true;
 		if (!snapshot(false, error))
-			showFileError(tr("Не удалось сохранить список вкладок"), error, {});
+			showFileError(NppUiLanguage::port("session.tab-list-error"), error, {});
 	}
 	else
 	{
 		if (ownsSession && !_session->clear(error))
-			showFileError(tr("Не удалось очистить сохранённую сессию"), error, {});
+			showFileError(NppUiLanguage::port("session.clear-error"), error, {});
 		for (auto it = documents.crbegin(); it != documents.crend(); ++it)
 			_recentFiles->closed((*it)->doc->path);
 	}
@@ -1679,14 +1732,8 @@ void PreviewWindow::addEditMenu()
 			updateEditActions();
 		})->setCheckable(true);
 	onCommand(IDM_EDIT_COLUMNMODETIP, [this] {
-		QMessageBox::information(this, tr("Режим выделения Столбца"),
-			tr("Существует 3 способа выделения в режиме выбора столбцом:\n\n"
-				"1. (Клавиатура и Мышь)\n     Удерживайте Alt во время выделения Левой Кнопкой Мыши\n\n"
-				"2. (Только Клавиатура)\n     Удерживайте Alt+Shift во время выделения Клавишами со Стрелками\n\n"
-				"3. (Клавиатура или Мышь)\n     Поместите курсор в желаемое место начала блока столбца, выполните\n"
-				"       команду \"Выделение Столбца Начало/Конец\"\n"
-				"     Переместите курсор в желаемое место конца блока столбца, снова\n"
-				"       выполните команду \"Выделение Столбца Начало/Конец\"."));
+		QMessageBox::information(this, NppUiLanguage::message("ColumnModeTip", "title"),
+			NppUiLanguage::message("ColumnModeTip", "message").trimmed());
 	});
 	onCommand(IDM_EDIT_COLUMNMODE, [this] {
 		if (!_columnDialog)
@@ -1821,11 +1868,12 @@ void PreviewWindow::addViewMenu()
 
 void PreviewWindow::showSummary()
 {
+	using NppUiLanguage::misc;
 	auto *page = currentDocument();
 	DocumentStats stats{};
 	if (!_stats(page, &stats))
 	{
-		showFileError(tr("Информация о Файле"), tr("Не удалось прочитать текст из редактора."), page->doc->path);
+		showFileError(misc("summary"), NppUiLanguage::port("summary.read-error"), page->doc->path);
 		return;
 	}
 	QStringList rows;
@@ -1833,19 +1881,19 @@ void PreviewWindow::showSummary()
 	if (page->doc->source == Source::File)
 	{
 		const QFileInfo file(page->doc->path);
-		rows << tr("Полный путь к файлу :  ") + page->doc->path;
+		rows << misc("summary-filepath") + page->doc->path;
 		if (file.birthTime().isValid())
-			rows << tr("Создан :  ") + locale.toString(file.birthTime(), QLocale::ShortFormat);
+			rows << misc("summary-filecreatetime") + locale.toString(file.birthTime(), QLocale::ShortFormat);
 		if (file.lastModified().isValid())
-			rows << tr("Изменён :  ") + locale.toString(file.lastModified(), QLocale::ShortFormat);
+			rows << misc("summary-filemodifytime") + locale.toString(file.lastModified(), QLocale::ShortFormat);
 	}
-	rows << tr("Символов (без окончания строки) :  ") + locale.toString(stats.characters)
-	     << tr("Слов :  ") + locale.toString(stats.words)
-	     << tr("Строк :  ") + locale.toString(stats.lines)
-	     << tr("Длина :  ") + locale.toString(stats.bytes)
-	     << tr("%1 выделенных символов (%2 байт) в %3 диапазоне(ах)")
-	            .arg(locale.toString(stats.selectedCharacters), locale.toString(stats.selectedBytes), locale.toString(stats.selectedRanges));
-	QMessageBox dialog(QMessageBox::NoIcon, tr("Информация о Файле"), rows.join('\n'), QMessageBox::Ok, this);
+	rows << misc("summary-nbchar") + locale.toString(stats.characters)
+	     << misc("summary-nbword") + locale.toString(stats.words)
+	     << misc("summary-nbline") + locale.toString(stats.lines)
+	     << misc("summary-nbbyte") + locale.toString(stats.bytes)
+	     << locale.toString(stats.selectedCharacters) + misc("summary-nbsel1") + locale.toString(stats.selectedBytes)
+	            + misc("summary-nbsel2") + locale.toString(stats.selectedRanges) + misc("summary-nbrange");
+	QMessageBox dialog(QMessageBox::NoIcon, misc("summary"), rows.join('\n'), QMessageBox::Ok, this);
 	dialog.setTextFormat(Qt::PlainText);
 	dialog.exec();
 }
@@ -1939,7 +1987,7 @@ void PreviewWindow::addSearchMenu()
 		}
 		if (!page)
 		{
-			statusBar()->showMessage(tr("Документ закрыт"));
+			statusBar()->showMessage(NppUiLanguage::port("search.document-closed"));
 			return;
 		}
 		activatePage(page);
@@ -2153,7 +2201,7 @@ PreviewWindow::PreviewWindow(Load load, Restore restore, Save save, Search searc
 	onCommand(IDM_FILE_OPEN, &PreviewWindow::openFiles);
 	onCommand(IDM_FILE_SAVESESSION, &PreviewWindow::saveSessionFile);
 	onCommand(IDM_FILE_LOADSESSION, [this] {
-		const auto path = QFileDialog::getOpenFileName(this, tr("Загрузить сессию"), {}, tr("Все файлы (*)"));
+		const auto path = QFileDialog::getOpenFileName(this, NppUiLanguage::commandCaption(IDM_FILE_LOADSESSION));
 		if (!path.isEmpty())
 			loadSessionFile(path);
 	});
@@ -2161,7 +2209,7 @@ PreviewWindow::PreviewWindow(Load load, Restore restore, Save save, Search searc
 	onCommand(IDM_FILE_SAVEAS, [this] { saveAs(currentDocument()); });
 	onCommand(IDM_FILE_SAVECOPYAS, [this] {
 		auto *page = currentDocument();
-		const auto path = QFileDialog::getSaveFileName(this, tr("Сохранить копию как"), page->suggestedPath());
+		const auto path = QFileDialog::getSaveFileName(this, NppUiLanguage::commandCaption(IDM_FILE_SAVECOPYAS), page->suggestedPath());
 		if (!path.isEmpty())
 			writeFile(page, path, true);
 	});
@@ -2284,17 +2332,23 @@ PreviewWindow::PreviewWindow(Load load, Restore restore, Save save, Search searc
 
 extern "C" int open_window(int argc, char **argv, Load load, Restore restore, Save save, Search search, FindMatches matches, CollectStats stats, NppLineSort::Sort sort)
 {
-	QApplication app(argc, argv);
-	const auto &catalog = NppUiLanguage::catalog();
+	const QLocale regionalFormats;
+	const auto &catalog = NppUiLanguage::catalog(QFile::decodeName(argv[0]));
 	if (!catalog.ready)
 	{
 		qCritical("Cannot load the Notepad++ interface language pack (ui-languages.rcc).");
 		return 1;
 	}
 	const auto language = catalog.languages.value(catalog.id).toObject();
+	const auto locale = language.value("locale").toString();
+	// KDE's platform theme loads button translations while QApplication is constructed.
+	// KIO also reads LANGUAGE when the user opens the native file chooser.
+	const auto platformLocale = locale.isEmpty() ? QStringLiteral("en_US") : QLocale(locale).name();
+	qputenv("LANGUAGE", platformLocale == "en_US" ? QByteArray("en_US") : platformLocale.toLatin1() + ":en_US");
+	QApplication app(argc, argv);
+	QLocale::setDefault(regionalFormats);
 	app.setLayoutDirection(language.value("rtl").toBool() ? Qt::RightToLeft : Qt::LeftToRight);
 	QTranslator qtBase;
-	const auto locale = language.value("locale").toString();
 	if (!locale.isEmpty() && qtBase.load(QLocale(locale), "qtbase", "_", QLibraryInfo::path(QLibraryInfo::TranslationsPath)))
 		app.installTranslator(&qtBase);
 	app.setWindowIcon(QIcon(":/app/npp.ico"));

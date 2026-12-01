@@ -18,6 +18,31 @@ def literal(value):
     return json.dumps(value, ensure_ascii=False)
 
 
+def session_names(labels, commands):
+    # Notepad++ writes a language's menu caption in the session XML.
+    menu = (SRC / "Notepad_plus.rc").read_text()
+    canonical = {cmd: name for name, cmd in re.findall(r'MENUITEM\s+"([^"]+)"\s*,\s*(IDM_LANG_\w+)', menu)
+                 if cmd in commands.values()}
+    header = (SRC / "menuCmdID.h").read_text()
+    menu_base = int(re.search(r"#define\s+IDM\s+(\d+)", header)[1])
+    first = menu_base + int(re.search(r"#define\s+IDM_LANG\s+\(IDM\s*\+\s*(\d+)\)", header)[1])
+    command_ids = {str(first + int(offset)): cmd for cmd, offset in
+                   re.findall(r"#define\s+(IDM_LANG_\w+)\s+\(IDM_LANG\s*\+\s*(\d+)\)", header) if cmd in canonical}
+    names = {}
+    for lang, cmd in commands.items():
+        for name in (labels[lang][1], canonical[cmd]):
+            names.setdefault(name, set()).add(cmd)
+    names.setdefault("Текст", set()).add(commands["L_TEXT"])  # Legacy Linux session name.
+    for path in sorted((SRC.parent / "installer/nativeLang").glob("*.xml")):
+        for item in ET.parse(path).findall("./Native-Langue/Menu/Main/Commands/Item"):
+            cmd = command_ids.get(item.get("id"))
+            name = item.get("name")
+            if cmd and name:
+                names.setdefault(name, set()).add(cmd)
+    unique = {name: next(iter(ids)) for name, ids in names.items() if len(ids) == 1}
+    return canonical, unique
+
+
 def parse_rows(xml_file, section):
     return {row.attrib["name"]: row for row in ET.parse(xml_file).find(section)}
 
@@ -183,6 +208,7 @@ def generate():
     dark, dark_base = theme(SRC.parent / "installer/themes/DarkModeDefault.xml")
     stylers = parse_rows(styles_path, "LexerStyles")
     labels, commands, setups, cpp = language_sources()
+    canonical, session_aliases = session_names(labels, commands)
     by_key = {labels[lang][0]: (lang, cmd) for lang, cmd in commands.items()}
     texts = {}
     styles, keywords, substyles, properties, fills = (Table() for _ in range(5))
@@ -206,7 +232,7 @@ def generate():
         if key not in by_key:
             continue
         lang, command = by_key[key]
-        _, label, lexer, description = labels[lang]
+        _, _, lexer, description = labels[lang]
         if key in MARKUP:
             lexer = labels["L_HTML"][2]
         names, lists, groups, props, eol, chars = config(key, lang, setups, cpp)
@@ -224,7 +250,7 @@ def generate():
             for offset in range(size):
                 if item := get_words(source, f"substyle{first+offset}"):
                     words.append((first_style+offset, item))
-        definitions.append((command, literal(label if lang!="L_TEXT" else "Текст"), literal(description), literal(lexer),
+        definitions.append((command, literal(canonical[command]), literal(description), literal(lexer),
                             literal(language.get("ext","")), literal(chars),
                             styles.add(merge_styles(light,names)), styles.add(merge_styles(dark,names)),
                             keywords.add(words), substyles.add(alloc),
@@ -233,6 +259,10 @@ def generate():
         raise ValueError(f"Missing built-in local language models: {set(by_key) - set(xml)}")
 
     print("// Generated from Notepad++ model XML, menu command mapping and lexer configuration.")
+    print("inline constexpr Detection sessionNames[] = {")
+    for name, cmd in sorted(session_aliases.items()):
+        print(f"    {{{literal(name)}, {cmd}}},")
+    print("};")
     for value, symbol in texts.items():
         print(f"inline constexpr char {symbol}[] = {literal(value)};")
     print(f"inline constexpr int baseColours[][2] = {{{{{light_base[0]}, {light_base[1]}}}, {{{dark_base[0]}, {dark_base[1]}}}}};")

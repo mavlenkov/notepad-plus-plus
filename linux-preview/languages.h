@@ -102,6 +102,15 @@ inline QString label(int command)
 	return language ? QString::fromUtf8(language->label) : QString();
 }
 
+inline int fromSessionName(const QString &name)
+{
+	const auto utf8 = name.toUtf8();
+	for (const auto &entry : Detail::sessionNames)
+		if (utf8 == entry.pattern)
+			return entry.command;
+	return 0;
+}
+
 inline QString description(int command)
 {
 	const auto *language = Detail::definition(command);

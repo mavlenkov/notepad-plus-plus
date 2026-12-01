@@ -17,6 +17,32 @@ printf '\xFF\xFE\x2F\x04\x3C\xD8\x0D\xDF\x0D\x00\x0A\x00' > unicode.txt
 touch second.txt
 # ld.so treats spaces in LD_PRELOAD as separators even when the shell quotes the path.
 probe_env=(env LD_LIBRARY_PATH="$case_dir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" LD_PRELOAD=test.so)
+if [[ $probe == platform-language ]]; then
+    if ! command -v dbus-run-session >/dev/null; then
+        echo "SKIP KDE language check (dbus-run-session unavailable)"
+        exit 0
+    fi
+    mkdir -m 700 home runtime
+    export XDG_CACHE_HOME="$case_dir/home/.cache" XDG_DATA_HOME="$case_dir/home/.local/share" XDG_STATE_HOME="$case_dir/home/.local/state"
+    export XDG_RUNTIME_DIR="/proc/$$/cwd/runtime" TMPDIR="/proc/$$/cwd/runtime" XDG_CURRENT_DESKTOP=KDE QT_QPA_PLATFORMTHEME=kde
+    for language in english russian; do
+        desktop=ru_RU
+        [[ $language == english ]] || desktop=en_US
+        timeout 20s env HOME="$case_dir/home" dbus-run-session -- "${probe_env[@]}" LC_ALL="$desktop.UTF-8" LANGUAGE="$desktop" \
+            NPP_UI_LANGUAGE="$language" "$preview/work/npp-linux-preview" -nosession
+    done
+    exit 0
+fi
+if [[ $probe == preferences-language || $probe == file-language || $probe == editor-context ]]; then
+    languages=(english russian)
+    if [[ $probe == preferences-language ]]; then
+        languages+=(german welsh)
+    fi
+    for language in "${languages[@]}"; do
+        timeout 30s "${probe_env[@]}" NPP_UI_LANGUAGE="$language" "$preview/work/npp-linux-preview" -nosession second.txt unicode.txt
+    done
+    exit 0
+fi
 if [[ $probe == ui-language ]]; then
     unset NPP_UI_LANGUAGE LANGUAGE
     for expected in german russian welsh arabic english; do

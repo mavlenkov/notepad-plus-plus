@@ -24,6 +24,7 @@
 #include <QVBoxLayout>
 
 #include "column-edit.h"
+#include "ui-language.h"
 
 class ColumnDialog : public QDialog
 {
@@ -32,7 +33,8 @@ public:
 		QDialog(parent), _prefs(prefs), _apply(std::move(apply))
 	{
 		setObjectName("columnEditor");
-		setWindowTitle(tr("Генератор Столбца"));
+		setWindowTitle(NppUiLanguage::attribute("ColumnEditor", "title"));
+		const auto controlText = [](int id) { return NppUiLanguage::dialog("ColumnEditor", id); };
 		setWindowFlag(Qt::WindowContextHelpButtonHint, false);
 		// Breeze omits its normal input frame at compact dialog-unit heights.
 		setStyleSheet("QLineEdit { border: 1px solid palette(mid); border-radius: 2px;"
@@ -49,8 +51,8 @@ public:
 		layout->setColumnStretch(0, 124);
 		layout->setColumnStretch(1, 70);
 
-		_textMode = new QRadioButton(tr("Текст для вставки"), this);
-		auto *numberMode = new QRadioButton(tr("Числа для вставки"), this);
+		_textMode = new QRadioButton(controlText(2023), this);
+		auto *numberMode = new QRadioButton(controlText(2033), this);
 		_textMode->setObjectName("columnTextMode");
 		numberMode->setObjectName("columnNumberMode");
 		auto *modes = new QButtonGroup(this);
@@ -64,13 +66,13 @@ public:
 		_text = new QLineEdit(textBox);
 		_text->setFixedHeight(lineHeight + 5);
 		_text->setObjectName("columnText");
-		_text->setAccessibleName(_textMode->text());
+		_text->setAccessibleName(NppUiLanguage::plainCaption(_textMode->text()));
 		textLayout->addWidget(_text);
 		layout->addWidget(textBox, 1, 0);
 
 		auto *buttons = new QVBoxLayout;
-		_ok = new QPushButton(tr("О&К"), this);
-		auto *cancel = new QPushButton(tr("&Отмена"), this);
+		_ok = new QPushButton(controlText(1), this);
+		auto *cancel = new QPushButton(controlText(2), this);
 		_ok->setObjectName("columnOk");
 		cancel->setObjectName("columnCancel");
 		_ok->setDefault(true);
@@ -89,7 +91,7 @@ public:
 		auto *numberLayout = new QVBoxLayout(_numberBox);
 		numberLayout->setContentsMargins(11, 8, 11, 8);
 		numberLayout->setSpacing(8);
-		auto *format = new QGroupBox(tr("Формат"), _numberBox);
+		auto *format = new QGroupBox(controlText(2032), _numberBox);
 		format->setAlignment(Qt::AlignHCenter);
 		format->setMinimumWidth(digit * 40);
 		auto *formats = new QGridLayout(format);
@@ -104,13 +106,13 @@ public:
 			_bases->addButton(button, base);
 			formats->addWidget(button, row, column);
 		};
-		addBase(tr("Десятич."), "columnDecimal", 10, 0, 0);
-		addBase(tr("Шестн."), "columnHex", 16, 0, 1);
-		addBase(tr("Восьм."), "columnOctal", 8, 1, 0);
-		addBase(tr("Двоич."), "columnBinary", 2, 1, 1);
+		addBase(controlText(2024), "columnDecimal", 10, 0, 0);
+		addBase(controlText(2026), "columnHex", 16, 0, 1);
+		addBase(controlText(2025), "columnOctal", 8, 1, 0);
+		addBase(controlText(2027), "columnBinary", 2, 1, 1);
 		_hexCase = new QComboBox(format);
 		_hexCase->setObjectName("columnHexCase");
-		_hexCase->setAccessibleName(tr("Регистр шестнадцатеричных цифр"));
+		_hexCase->setAccessibleName(NppUiLanguage::port("column.hex-case"));
 		_hexCase->addItems({"a-f", "A-F"});
 		_hexCase->setFixedHeight(lineHeight + 6);
 		formats->addWidget(_hexCase, 0, 2);
@@ -122,10 +124,11 @@ public:
 		const auto addRow = [&](int row, const QString &label, QWidget *field) {
 			auto *caption = new QLabel(label, _numberBox);
 			caption->setBuddy(field);
+			field->setAccessibleName(NppUiLanguage::plainCaption(label));
 			fields->addWidget(caption, row, 0, Qt::AlignRight | Qt::AlignVCenter);
 			fields->addWidget(field, row, 1, Qt::AlignLeft);
 		};
-		const std::array captions{tr("Исходное число :"), tr("Увеличение на :"), tr("Повторений :")};
+		const std::array captions{controlText(2030), controlText(2031), controlText(2036)};
 		for (int i = 0; i < 3; ++i)
 		{
 			auto &field = _numbers[i];
@@ -139,13 +142,13 @@ public:
 		}
 		_leading = new QComboBox(_numberBox);
 		_leading->setObjectName("columnLeading");
-		_leading->addItem(tr("Нет"), "none");
-		_leading->addItem(tr("Нулями"), "zeros");
-		_leading->addItem(tr("Пробелами"), "spaces");
+		_leading->addItem(NppUiLanguage::combo("ColumnEditor", 2039, 0), "none");
+		_leading->addItem(NppUiLanguage::combo("ColumnEditor", 2039, 1), "zeros");
+		_leading->addItem(NppUiLanguage::combo("ColumnEditor", 2039, 2), "spaces");
 		_leading->setMinimumContentsLength(13);
 		_leading->setMinimumWidth(digit * 20 + 6);
 		_leading->setFixedHeight(lineHeight + 6);
-		addRow(3, tr("&Заполнение :"), _leading);
+		addRow(3, controlText(2038), _leading);
 		fields->setColumnStretch(2, 1);
 		numberLayout->addLayout(fields);
 
@@ -371,14 +374,15 @@ private:
 		QString hint;
 		switch (_bases->checkedId())
 		{
-			case 16: hint = tr("Допустимы цифры 0–9 и буквы A–F."); break;
-			case 8: hint = tr("Допустимы цифры от 0 до 7."); break;
-			case 2: hint = tr("Допустимы цифры 0 и 1."); break;
-			default: hint = tr("Допустимы цифры от 0 до 9."); break;
+			case 16: hint = NppUiLanguage::port("column.hex-digits"); break;
+			case 8: hint = NppUiLanguage::port("column.octal-digits"); break;
+			case 2: hint = NppUiLanguage::port("column.binary-digits"); break;
+			default: hint = NppUiLanguage::port("column.decimal-digits"); break;
 		}
 		if (field == _numbers[2].edit && text.startsWith('-'))
-			hint = tr("Число повторений должно быть неотрицательным.");
-		const auto message = tr("<b>Недопустимое число</b><br>«%1»<br>%2").arg(text.toHtmlEscaped(), hint);
+			hint = NppUiLanguage::port("column.repeat-nonnegative");
+		const auto message = QStringLiteral("<b>%1</b><br>%2<br>%3").arg(NppUiLanguage::port("column.invalid-number").toHtmlEscaped(),
+			NppUiLanguage::port("column.entered-value").arg(text).toHtmlEscaped(), hint.toHtmlEscaped());
 		_warning.start(3500);
 		QToolTip::showText(field->mapToGlobal(QPoint(0, field->height())), message, field, {}, 3500);
 	}

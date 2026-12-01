@@ -20,7 +20,6 @@
 #include <QMessageBox>
 #include <QPushButton>
 #include <QRadioButton>
-#include <QRegularExpression>
 #include <QShortcut>
 #include <QSignalBlocker>
 #include <QSettings>
@@ -108,7 +107,6 @@ private:
 	FindHistoryField *makeField(const QString &caption, QSettings *prefs, bool replacement);
 	void bindPreferences(QSettings &prefs, QRadioButton *normal);
 	static QString label(int id, const QString &english) { return NppUiLanguage::dialog("Find", id, english); }
-	static QString accessibleCaption(QString text);
 	QPushButton *makeButton(const QString &text, bool wrap = false);
 	void setTab(int index);
 	void showPage(int index, const QString &selectedText, std::optional<qsizetype> initialSelection);
@@ -162,7 +160,7 @@ inline FindDialog::FindDialog(QWidget *owner, Handler handler, std::function<voi
 	_swap = new QToolButton(this);
 	_swap->setText(QStringLiteral("⇅"));
 	const auto swapText = label(IDC_SWAP_FIND_REPLACE, "⇅ Swap Find with Replace");
-	_swap->setAccessibleName(accessibleCaption(swapText.startsWith(u'⇅') ? swapText.mid(1) : swapText));
+	_swap->setAccessibleName(NppUiLanguage::plainCaption(swapText.startsWith(u'⇅') ? swapText.mid(1) : swapText));
 	_swap->setToolTip(_swap->accessibleName());
 	auto *swapMenu = new QMenu(_swap);
 	auto swapFields = [this] {
@@ -182,11 +180,11 @@ inline FindDialog::FindDialog(QWidget *owner, Handler handler, std::function<voi
 
 	_next = makeButton(label(1, "Find Next"));
 	_next->setObjectName("findNext");
-	_next->setAccessibleName(accessibleCaption(_next->text()));
+	_next->setAccessibleName(NppUiLanguage::plainCaption(_next->text()));
 	_next->setDefault(true);
 	_previous = makeButton(label(IDC_FINDPREV, "▲"));
 	_previous->setObjectName("findPrevious");
-	_previous->setAccessibleName(accessibleCaption(NppUiLanguage::menu("Commands", QStringLiteral("43010"), "Find &Previous")));
+	_previous->setAccessibleName(NppUiLanguage::plainCaption(NppUiLanguage::menu("Commands", QStringLiteral("43010"), "Find &Previous")));
 	_previous->setToolTip(_previous->accessibleName() + " (" + QKeySequence(Qt::SHIFT | Qt::Key_F3).toString(QKeySequence::NativeText) + ')');
 	auto *directions = new QHBoxLayout;
 	directions->setSpacing(3);
@@ -287,7 +285,7 @@ inline FindDialog::FindDialog(QWidget *owner, Handler handler, std::function<voi
 	_opacity = new QSlider(Qt::Horizontal, _transparency);
 	_opacity->setRange(20, 200);
 	_opacity->setValue(150);
-	_opacity->setAccessibleName(accessibleCaption(_transparency->title()));
+	_opacity->setAccessibleName(NppUiLanguage::plainCaption(_transparency->title()));
 	opacityLayout->addWidget(inactive);
 	opacityLayout->addWidget(_always);
 	opacityLayout->addWidget(_opacity);
@@ -340,16 +338,9 @@ inline FindDialog::FindDialog(QWidget *owner, Handler handler, std::function<voi
 	resize(675, sizeHint().height());
 }
 
-inline QString FindDialog::accessibleCaption(QString text)
-{
-	// Win32 and Qt use "&X" and the CJK "(&X)" for mnemonics and "&&" for a literal ampersand.
-	static const QRegularExpression mnemonic(QStringLiteral(R"(\(&.\)|&(&?))"));
-	return text.replace(mnemonic, QStringLiteral("\\1")).trimmed();
-}
-
 inline FindHistoryField *FindDialog::makeField(const QString &caption, QSettings *prefs, bool replacement)
 {
-	auto name = accessibleCaption(caption);
+	auto name = NppUiLanguage::plainCaption(caption);
 	if (name.endsWith(u':') || name.endsWith(u'：'))
 		name.chop(1);
 	name = name.trimmed();

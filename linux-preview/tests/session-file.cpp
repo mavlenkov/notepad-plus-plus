@@ -1,5 +1,6 @@
 #include "../session-file.h"
 
+#include <QCoreApplication>
 #include <cstdio>
 #include <cstdlib>
 
@@ -29,6 +30,7 @@ static QByteArray contents(const QString &path)
 
 int main(int argc, char **argv)
 {
+	QCoreApplication app(argc, argv);
 	require(argc == 2, "expected private test directory");
 	const QDir dir(QFile::decodeName(argv[1]));
 	const auto input = dir.filePath("ручная сессия");

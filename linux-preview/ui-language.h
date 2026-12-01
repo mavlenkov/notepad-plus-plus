@@ -3,11 +3,14 @@
 #include <QCoreApplication>
 #include <QDir>
 #include <QFile>
+#include <QFileInfo>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLocale>
+#include <QRegularExpression>
 #include <QResource>
 #include <QSettings>
+#include <QStandardPaths>
 
 namespace NppUiLanguage
 {
@@ -27,10 +30,15 @@ struct Catalog
 	QString id;
 	bool ready = false;
 
-	Catalog()
+	explicit Catalog(const QString &executable)
 	{
-		const auto path = qEnvironmentVariable("NPP_UI_CATALOGS",
-			QDir(QCoreApplication::applicationDirPath()).filePath("ui-languages.rcc"));
+		auto path = qEnvironmentVariable("NPP_UI_CATALOGS");
+		if (path.isEmpty())
+		{
+			const auto directory = executable.isEmpty() ? QCoreApplication::applicationDirPath()
+				: QFileInfo(executable.contains('/') ? executable : QStandardPaths::findExecutable(executable)).canonicalPath();
+			path = QDir(directory).filePath("ui-languages.rcc");
+		}
 		if (!QResource::registerResource(path))
 			return;
 		const auto index = read("languages");
@@ -71,9 +79,9 @@ struct Catalog
 	}
 };
 
-inline const Catalog &catalog()
+inline const Catalog &catalog(const QString &executable = {})
 {
-	static const Catalog current;
+	static const Catalog current(executable);
 	return current;
 }
 
@@ -87,9 +95,31 @@ inline QString attribute(const char *section, const char *name, const QString &f
 	return catalog().lookup(QStringLiteral("dialog/") + section + "/@" + name, fallback);
 }
 
+inline QString plainCaption(QString text)
+{
+	// Win32 and Qt use "&X" and the CJK "(&X)" for mnemonics and "&&" for a literal ampersand.
+	static const QRegularExpression mnemonic(QStringLiteral(R"(\(&.\)|&(&?))"));
+	return text.replace(mnemonic, QStringLiteral("\\1")).trimmed();
+}
+
+inline QString commandCaption(int id)
+{
+	auto text = plainCaption(menu("Commands", QString::number(id)));
+	if (text.endsWith("..."))
+		text.chop(3);
+	else if (text.endsWith(u'…'))
+		text.chop(1);
+	return text.trimmed();
+}
+
 inline QString dialog(const char *section, int id, const QString &fallback = {})
 {
 	return catalog().lookup(QStringLiteral("dialog/") + section + '/' + QString::number(id), fallback);
+}
+
+inline QString combo(const char *section, int id, int index)
+{
+	return catalog().lookup(QStringLiteral("dialog/") + section + '/' + QString::number(id) + '/' + QString::number(index), {});
 }
 
 inline QString misc(const char *key, const QString &fallback = {})

@@ -14,10 +14,10 @@ class EditorToolBar final : public QToolBar
 {
 public:
 	explicit EditorToolBar(const UpstreamMenu &menus, QWidget *parent = nullptr) :
-		QToolBar(tr("Панель Инструментов"), parent)
+		QToolBar(NppUiLanguage::attribute("Preference/Toolbar", "title"), parent)
 	{
 		setObjectName("editorToolBar");
-		setAccessibleName(windowTitle());
+		setAccessibleName(NppUiLanguage::plainCaption(windowTitle()));
 		setMovable(false);
 		setFloatable(false);
 		setAllowedAreas(Qt::TopToolBarArea);
@@ -34,7 +34,7 @@ public:
 			auto *action = menus.command(entry.command);
 			if (!action)
 				continue;
-			const auto label = action->text().section('\t', 0, 0).remove('&');
+			const auto label = NppUiLanguage::plainCaption(action->text().section('\t', 0, 0));
 			action->setIconVisibleInMenu(false);
 			action->setToolTip(label);
 			addAction(action);

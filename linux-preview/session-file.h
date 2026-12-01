@@ -14,8 +14,18 @@
 #include <QXmlStreamReader>
 #include <QXmlStreamWriter>
 
+#include "ui-language.h"
+
 namespace NppSession
 {
+// The parser's public API reserves an empty string for success, even when
+// standalone callers have not loaded the interface catalog.
+inline QString diagnostic(const char *key)
+{
+	const auto text = NppUiLanguage::port(key);
+	return text.isEmpty() ? QString::fromLatin1(key) : text;
+}
+
 struct File
 {
 	QString filename, lang;
@@ -88,7 +98,7 @@ inline bool readFile(QXmlStreamReader &xml, File &output)
 {
 	if (!xml.isStartElement() || xml.qualifiedName() != QLatin1String("File"))
 	{
-		xml.raiseError(QStringLiteral("Ожидался элемент File."));
+		xml.raiseError(NppSession::diagnostic("session.xml-expected-file"));
 		return false;
 	}
 	File file;
@@ -99,7 +109,7 @@ inline bool readFile(QXmlStreamReader &xml, File &output)
 	file.filename = attrs.take("filename");
 	if (file.filename.isEmpty())
 	{
-		xml.raiseError(QStringLiteral("У элемента File отсутствует имя файла."));
+		xml.raiseError(NppSession::diagnostic("session.xml-missing-filename"));
 		return false;
 	}
 	file.lang = attrs.take("lang");
@@ -222,7 +232,7 @@ inline void readSession(QXmlStreamReader &xml, Document &session)
 			const bool main = name == QLatin1String("mainView");
 			if (std::exchange(main ? mainSeen : subSeen, true))
 			{
-				xml.raiseError(QStringLiteral("Группа вкладок указана дважды."));
+				xml.raiseError(NppSession::diagnostic("session.xml-duplicate-view"));
 				return;
 			}
 			readView(xml, main ? session.mainView : session.subView);
@@ -241,26 +251,26 @@ inline QString parse(QXmlStreamReader &xml, Document &output)
 	{
 		xml.readNext();
 		if (xml.isDTD())
-			xml.raiseError(QStringLiteral("Формат сессии не содержит определения DTD."));
+			xml.raiseError(NppSession::diagnostic("session.xml-forbidden-dtd"));
 	}
 	if (!xml.hasError() && (xml.qualifiedName() != QLatin1String("NotepadPlus") || !xml.namespaceUri().isEmpty()))
-		xml.raiseError(QStringLiteral("Ожидался корневой элемент NotepadPlus."));
+		xml.raiseError(NppSession::diagnostic("session.xml-expected-root"));
 	bool seen = false;
 	while (!xml.hasError() && xml.readNextStartElement())
 	{
 		if (xml.qualifiedName() != QLatin1String("Session"))
 			xml.skipCurrentElement();
 		else if (std::exchange(seen, true))
-			xml.raiseError(QStringLiteral("Элемент Session указан дважды."));
+			xml.raiseError(NppSession::diagnostic("session.xml-duplicate-session"));
 		else
 			readSession(xml, session);
 	}
 	if (!xml.hasError() && !seen)
-		xml.raiseError(QStringLiteral("В файле отсутствует элемент Session."));
+		xml.raiseError(NppSession::diagnostic("session.xml-missing-session"));
 	while (!xml.atEnd())
 		xml.readNext();
 	if (xml.hasError())
-		return QStringLiteral("%1 (строка %2, столбец %3).").arg(xml.errorString()).arg(xml.lineNumber()).arg(xml.columnNumber());
+		return NppSession::diagnostic("session.xml-error-location").arg(xml.errorString(), QString::number(xml.lineNumber()), QString::number(xml.columnNumber()));
 	output = std::move(session);
 	return {};
 }
@@ -312,7 +322,7 @@ inline QString write(const QString &sessionPath, const Document &session)
 	}
 	xml.writeEndDocument();
 	if (xml.hasError())
-		return QStringLiteral("Не удалось сформировать XML сессии.");
+		return NppSession::diagnostic("session.xml-write");
 	// Verify before replacing a previous session, including on Qt versions that
 	// do not report every invalid XML character at write time.
 	QXmlStreamReader verification(data);

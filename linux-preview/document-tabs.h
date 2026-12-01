@@ -30,7 +30,7 @@ public:
 	explicit DocumentTabs(QWidget *parent = nullptr) : QTabWidget(parent), _switcher(new QListWidget(this))
 	{
 		_switcher->hide();
-		_switcher->setAccessibleName(tr("Последние посещённые вкладки"));
+		_switcher->setAccessibleName(NppUiLanguage::plainCaption(NppUiLanguage::dialog("Preference/MISC", 6324)));
 		_switcher->setFocusPolicy(Qt::NoFocus);
 		_switcher->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
 		_switcher->setTextElideMode(Qt::ElideMiddle);
@@ -285,8 +285,9 @@ private:
 				label = NppUiLanguage::menu("TabBar", QString::number(IDM_PINTAB) + "/alternativeName", QStringLiteral("Unpin Tab"));
 			else
 				label = NppUiLanguage::menu("TabBar", QString::number(IDM_PINTAB), QStringLiteral("Pin Tab"));
-			setAccessibleName(label);
-			setToolTip(label);
+			const auto caption = NppUiLanguage::plainCaption(label);
+			setAccessibleName(caption);
+			setToolTip(caption);
 			const bool available = !_pin || !_tabs._onlyPinned || pinned;
 			setEnabled(available);
 			setAttribute(Qt::WA_TransparentForMouseEvents, !available);

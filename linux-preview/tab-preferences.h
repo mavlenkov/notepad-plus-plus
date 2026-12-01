@@ -1,6 +1,8 @@
 #pragma once
 
+#include "../PowerEditor/src/WinControls/Preference/preference_rc.h"
 #include "document-tabs.h"
+#include "ui-language.h"
 
 #include <QCheckBox>
 #include <QGroupBox>
@@ -24,14 +26,14 @@ public:
 	{
 		auto *page = new QWidget(parent);
 		auto *layout = new QVBoxLayout(page);
-		auto group = [layout, page](const QString &name) {
-			auto *box = new QGroupBox(name, page);
+		auto group = [layout, page](int id) {
+			auto *box = new QGroupBox(NppUiLanguage::dialog("Preference/Tabbar", id), page);
 			layout->addWidget(box);
 			return new QVBoxLayout(box);
 		};
-		auto checkbox = [this, page](QVBoxLayout *group, const QString &label, Setting option,
+		auto checkbox = [this, page](QVBoxLayout *group, int id, Setting option,
 			void (TabPreferences::*apply)(), bool inverted = false) {
-			auto *box = new QCheckBox(label, group->parentWidget());
+			auto *box = new QCheckBox(NppUiLanguage::dialog("Preference/Tabbar", id), group->parentWidget());
 			box->setChecked(value(option) != inverted);
 			group->addWidget(box);
 			QObject::connect(box, &QCheckBox::toggled, page, [this, option, apply, inverted](bool checked) {
@@ -41,15 +43,15 @@ public:
 			return box;
 		};
 
-		auto *behavior = group(QObject::tr("Поведение"));
-		checkbox(behavior, QObject::tr("Запретить перетаскивание"), dragAndDrop, &TabPreferences::applyDrag, true);
-		auto *appearance = group(QObject::tr("Внешний Вид и Эргономика"));
-		checkbox(appearance, QObject::tr("Сменить цвет неактивной вкладки"), drawInactive, &TabPreferences::applyAppearance);
-		checkbox(appearance, QObject::tr("Оранжевая линия над активной"), drawTopBar, &TabPreferences::applyAppearance);
-		auto *close = checkbox(appearance, QObject::tr("Кнопка закрытия"), closeButton, &TabPreferences::applyButtons);
-		auto *pin = checkbox(appearance, QObject::tr("Возможность закрепления вкладки"), pinButton, &TabPreferences::applyButtons);
-		auto *only = checkbox(appearance, QObject::tr("Отображать только закрепленные кнопки"), onlyPinned, &TabPreferences::applyButtons);
-		auto *inactive = checkbox(appearance, QObject::tr("Отображать кнопки неактивных вкладок"), inactiveButtons, &TabPreferences::applyButtons);
+		auto *behavior = group(IDC_GB_BEHAVIOR);
+		checkbox(behavior, IDC_CHECK_LOCK, dragAndDrop, &TabPreferences::applyDrag, true);
+		auto *appearance = group(IDC_GB_LOOKFEEL);
+		checkbox(appearance, IDC_CHECK_DRAWINACTIVE, drawInactive, &TabPreferences::applyAppearance);
+		checkbox(appearance, IDC_CHECK_ORANGE, drawTopBar, &TabPreferences::applyAppearance);
+		auto *close = checkbox(appearance, IDC_CHECK_ENABLETABCLOSE, closeButton, &TabPreferences::applyButtons);
+		auto *pin = checkbox(appearance, IDC_CHECK_ENABLETABPIN, pinButton, &TabPreferences::applyButtons);
+		auto *only = checkbox(appearance, IDC_CHECK_SHOWONLYPINNEDBUTTON, onlyPinned, &TabPreferences::applyButtons);
+		auto *inactive = checkbox(appearance, IDC_CHECK_INACTTABDRAWBUTTON, inactiveButtons, &TabPreferences::applyButtons);
 		auto updateControls = [close, pin, only, inactive] {
 			only->setEnabled(pin->isChecked());
 			const bool hasButtons = pin->isChecked() || close->isChecked();

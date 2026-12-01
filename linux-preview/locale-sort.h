@@ -11,6 +11,7 @@
 #include <QMessageBox>
 
 #include "edit-commands.h"
+#include "ui-language.h"
 
 namespace NppLocaleSort
 {
@@ -30,8 +31,8 @@ inline void execute(ScintillaEditBase &editor, bool descending)
 	const bool rectangular = mode == SC_SEL_RECTANGLE || mode == SC_SEL_THIN;
 	if (!rectangular && selections != 1)
 	{
-		QMessageBox::warning(editor.window(), QObject::tr("Сортировка не выполнена"),
-			QObject::tr("Сортировка при мультивыборе не поддерживается."));
+		QMessageBox::warning(editor.window(), NppUiLanguage::message("SortLocaleMultiple", "title"),
+			NppUiLanguage::message("SortLocaleMultiple", "message"));
 		return;
 	}
 	const auto anchor = editor.send(rectangular ? SCI_GETRECTANGULARSELECTIONANCHOR : SCI_GETANCHOR);
@@ -119,8 +120,8 @@ inline void execute(ScintillaEditBase &editor, bool descending)
 		editor.send(SCI_SETSTATUS, SC_STATUS_OK);
 		if (status != SC_STATUS_OK && status < SC_STATUS_WARN_START)
 		{
-			QMessageBox::critical(editor.window(), QObject::tr("Сортировка не удалась"),
-				QObject::tr("Не удалось обновить документ."));
+			QMessageBox::critical(editor.window(), NppUiLanguage::message("SortLocaleExcept", "title"),
+				NppUiLanguage::message("SortLocaleExcept", "message").replace("$STR_REPLACE$", NppUiLanguage::port("sorting.update-error")));
 			return;
 		}
 		if (rectangular)
@@ -142,8 +143,8 @@ inline void execute(ScintillaEditBase &editor, bool descending)
 	}
 	catch (const std::bad_alloc &)
 	{
-		QMessageBox::critical(editor.window(), QObject::tr("Сортировка не удалась"),
-			QObject::tr("Недостаточно памяти для сортировки строк."));
+		QMessageBox::critical(editor.window(), NppUiLanguage::message("SortLocaleExcept", "title"),
+			NppUiLanguage::message("SortLocaleExcept", "message").replace("$STR_REPLACE$", NppUiLanguage::port("sorting.out-of-memory")));
 	}
 }
 }

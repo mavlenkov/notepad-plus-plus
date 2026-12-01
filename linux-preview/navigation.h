@@ -25,11 +25,12 @@ public:
 	NppNavigation(QWidget *owner, UpstreamMenu &menus, ActiveEditor active) :
 		QDialog(owner), _active(std::move(active))
 	{
-		setWindowTitle(tr("Перейти к..."));
+		setWindowTitle(NppUiLanguage::attribute("GoToLine", "title"));
+		const auto controlText = [](int id) { return NppUiLanguage::dialog("GoToLine", id); };
 		setWindowFlag(Qt::WindowContextHelpButtonHint, false);
 		auto *layout = new QGridLayout(this);
-		_line = new QRadioButton(tr("Строка"), this);
-		auto *offset = new QRadioButton(tr("Символ"), this);
+		_line = new QRadioButton(controlText(2007), this);
+		auto *offset = new QRadioButton(controlText(2008), this);
 		_line->setChecked(true);
 		layout->addWidget(_line, 0, 0);
 		layout->addWidget(offset, 0, 1);
@@ -44,14 +45,15 @@ public:
 		const auto addRow = [&](int row, const QString &label, QWidget *field) {
 			auto *caption = new QLabel(label, this);
 			caption->setBuddy(field);
+			field->setAccessibleName(NppUiLanguage::plainCaption(label));
 			layout->addWidget(caption, row, 0);
 			layout->addWidget(field, row, 1);
 		};
-		addRow(1, tr("Вы здесь:"), _current);
-		addRow(2, tr("Перейти к:"), _target);
-		addRow(3, tr("Максимальное значение:"), _limit);
-		auto *go = new QPushButton(tr("Вперед!"), this);
-		auto *cancel = new QPushButton(tr("&Отмена"), this);
+		addRow(1, controlText(2004), _current);
+		addRow(2, controlText(2005), _target);
+		addRow(3, controlText(2006), _limit);
+		auto *go = new QPushButton(controlText(1), this);
+		auto *cancel = new QPushButton(controlText(2), this);
 		go->setDefault(true);
 		cancel->setAutoDefault(false);
 		layout->addWidget(go, 2, 2);

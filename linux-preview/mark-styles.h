@@ -11,10 +11,12 @@
 #include <QVBoxLayout>
 #include <functional>
 
+#include "../PowerEditor/src/WinControls/Preference/preference_rc.h"
 #include "edit-commands.h"
 #include "find-dialog.h"
 #include "mark.h"
 #include "search-results.h"
+#include "ui-language.h"
 #include "upstream-menu.h"
 
 namespace NppMarkStyles
@@ -53,17 +55,17 @@ inline QWidget *preferencesPage(QWidget *parent, QSettings &settings)
 {
 	auto *page = new QWidget(parent);
 	auto *layout = new QVBoxLayout(page);
-	auto *group = new QGroupBox(QObject::tr("Пометить все Совпадения"), page);
+	auto *group = new QGroupBox(NppUiLanguage::dialog("Preference/Highlighting", IDC_MARKALL_STATIC), page);
 	auto *options = new QVBoxLayout(group);
-	auto checkbox = [&](const QString &label, const char *name, const char *key, bool initial) {
-		auto *box = new QCheckBox(label, group);
+	auto checkbox = [&](int id, const char *name, const char *key, bool initial) {
+		auto *box = new QCheckBox(NppUiLanguage::dialog("Preference/Highlighting", id), group);
 		box->setObjectName(name);
 		box->setChecked(settings.value(key, initial).toBool());
 		options->addWidget(box);
 		QObject::connect(box, &QCheckBox::toggled, page, [&settings, key](bool checked) { settings.setValue(key, checked); });
 	};
-	checkbox(QObject::tr("Учитывать регистр"), "markAllMatchCase", matchCaseKey, false);
-	checkbox(QObject::tr("Только целые слова"), "markAllWholeWordOnly", wholeWordKey, true);
+	checkbox(IDC_CHECK_MARKALLCASESENSITIVE, "markAllMatchCase", matchCaseKey, false);
+	checkbox(IDC_CHECK_MARKALLWHOLEWORDONLY, "markAllWholeWordOnly", wholeWordKey, true);
 	layout->addWidget(group);
 	layout->addStretch();
 	return page;

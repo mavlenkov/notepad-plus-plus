@@ -54,10 +54,12 @@ int main(int argc, char **argv)
 		auto *button = qobject_cast<QToolButton *>(bar->widgetForAction(action));
 		require(button && button->defaultAction() == action, "native toolbar button bound to command");
 		require(!action->icon().pixmap(16).isNull(), "icon available");
-		const auto label = action->text().section('\t', 0, 0).remove('&');
+		const auto label = NppUiLanguage::plainCaption(action->text().section('\t', 0, 0));
 		auto *accessible = QAccessible::queryAccessibleInterface(button);
 		require(accessible && accessible->text(QAccessible::Name) == label, "accessible localized button name");
 		require(button->toolTip() == label, "tooltip uses the original translated label");
+		if (id == IDM_FILE_OPEN && NppUiLanguage::catalog().id == "japanese")
+			require(button->toolTip() == QStringLiteral("開く..."), "Japanese accelerator omitted from the tooltip and accessible name");
 	}
 	require(order == expected, "32 built-in commands and 9 separators in upstream order");
 	auto *save = menus.activate(IDM_FILE_SAVE);

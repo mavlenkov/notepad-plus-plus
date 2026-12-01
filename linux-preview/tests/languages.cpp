@@ -164,7 +164,12 @@ int main(int argc, char **argv)
 		ScintillaEditBase editor;
 		editor.send(SCI_SETCODEPAGE, SC_CP_UTF8);
 		for (int command : Languages::commands())
+		{
 			require(Languages::apply(editor, command), "Could not install " + Languages::label(command));
+			require(Languages::fromSessionName(Languages::label(command)) == command, "Session language name did not round trip");
+		}
+		for (const auto *name : {"Normal text", "Текст", "Обычный Текст", "Aucun (Texte normal)"})
+			require(Languages::fromSessionName(QString::fromUtf8(name)) == IDM_LANG_TEXT, "Cannot import a localized or legacy session name");
 		require(Languages::commands().size() == 94, "Unexpected number of built-in commands");
 		require(!Languages::apply(editor, IDM_LANG_USER), "UDL unexpectedly advertised");
 		std::printf("PASS %lld built-in menu commands install their Lexilla engine\n", static_cast<long long>(Languages::commands().size()));

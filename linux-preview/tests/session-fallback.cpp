@@ -61,7 +61,7 @@ void verifyEditor()
 		QTimer::singleShot(1800, main, [main] {
 			QTimer::singleShot(0, main, [] {
 				auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
-				require(box && box->windowTitle() == QStringLiteral("Сохранить изменения?"), "explicit discard prompt");
+				require(box && box->windowTitle() == QStringLiteral("Сохранение..."), "explicit discard prompt");
 				for (auto *button : box->buttons())
 					if (box->buttonRole(button) == QMessageBox::DestructiveRole)
 					{

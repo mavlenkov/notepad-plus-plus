@@ -77,7 +77,7 @@ fn line_endings(text: &[u8], default_mode: u32) -> (u32, &'static CStr) {
         };
         let first_mode = *first.get_or_insert(mode);
         if first_mode != mode {
-            return (first_mode, c"Смешанные");
+            return (first_mode, c"mixed");
         }
     }
     match first {
@@ -85,24 +85,24 @@ fn line_endings(text: &[u8], default_mode: u32) -> (u32, &'static CStr) {
         Some(SC_EOL_CR) => (SC_EOL_CR, c"CR"),
         Some(_) => (SC_EOL_LF, c"LF"),
         None => match default_mode {
-            SC_EOL_CRLF => (SC_EOL_CRLF, c"CRLF при вводе"),
-            SC_EOL_CR => (SC_EOL_CR, c"CR при вводе"),
-            _ => (SC_EOL_LF, c"LF при вводе"),
+            SC_EOL_CRLF => (SC_EOL_CRLF, c"CRLF-input"),
+            SC_EOL_CR => (SC_EOL_CR, c"CR-input"),
+            _ => (SC_EOL_LF, c"LF-input"),
         },
     }
 }
 
 fn read_error(error: std::io::Error) -> &'static CStr {
     match error.kind() {
-        ErrorKind::NotFound => c"Файл не найден.",
-        ErrorKind::PermissionDenied => c"Нет доступа к чтению файла.",
-        _ => c"Не удалось прочитать файл.",
+        ErrorKind::NotFound => c"io.file-not-found",
+        ErrorKind::PermissionDenied => c"io.read-permission",
+        _ => c"io.read-file",
     }
 }
 
 fn read_file(path: &Path) -> Result<Vec<u8>, &'static CStr> {
     if !fs::metadata(path).map_err(read_error)?.is_file() {
-        return Err(c"Выбери обычный текстовый файл.");
+        return Err(c"io.regular-file");
     }
     fs::read(path).map_err(read_error)
 }
@@ -150,7 +150,7 @@ extern "C" fn restore_document(
         unsafe { slice::from_raw_parts(bytes, length) }
     };
     if std::str::from_utf8(text).is_err() {
-        return c"Некорректный UTF-8 в резервной копии.".as_ptr();
+        return c"io.backup-utf8".as_ptr();
     }
     install_text(view, text, encoding, mode, info)
 }
@@ -164,7 +164,7 @@ fn install_text(
 ) -> *const c_char {
     let (eol, endings) = line_endings(text, default_mode);
     if !unsafe { install_document(view, text.as_ptr(), text.len()) } {
-        return c"Не удалось создать документ в редакторе.".as_ptr();
+        return c"io.create-document".as_ptr();
     }
 
     let send = |id, value, data| unsafe { send_message(view, id, value, data) };
@@ -190,7 +190,7 @@ extern "C" fn save_document(
 ) -> *const c_char {
     let send = |id, value, data| unsafe { send_message(view, id, value, data) };
     let Ok(length) = usize::try_from(send(SCI_GETLENGTH, 0, 0)) else {
-        return c"Не удалось получить размер документа.".as_ptr();
+        return c"io.document-size".as_ptr();
     };
     let default_mode = send(SCI_GETEOLMODE, 0, 0) as u32;
     // Scintilla owns this buffer. Read it synchronously before sending another message.
@@ -199,12 +199,12 @@ extern "C" fn save_document(
     } else {
         let data = send(SCI_GETCHARACTERPOINTER, 0, 0) as *const u8;
         if data.is_null() {
-            return c"Не удалось прочитать текст из редактора.".as_ptr();
+            return c"io.read-editor".as_ptr();
         }
         unsafe { slice::from_raw_parts(data, length) }
     };
     let Ok(source) = std::str::from_utf8(text) else {
-        return c"Текст содержит некорректные байты UTF-8.".as_ptr();
+        return c"io.buffer-utf8".as_ptr();
     };
     let info = unsafe { &mut *info };
     let bytes = info.encoding.encode(source);
@@ -218,7 +218,7 @@ extern "C" fn save_document(
             prefix.len(),
         )
     } {
-        return c"Не удалось записать документ.".as_ptr();
+        return c"io.write-document".as_ptr();
     }
     if mark_saved {
         let (eol, endings) = line_endings(text, default_mode);
@@ -309,19 +309,13 @@ mod tests {
         );
         assert_eq!(
             line_endings(b"a\r\nb\nc", SC_EOL_LF),
-            (SC_EOL_CRLF, c"Смешанные")
+            (SC_EOL_CRLF, c"mixed")
         );
-        assert_eq!(
-            line_endings(b"a\nb\rc", SC_EOL_LF),
-            (SC_EOL_LF, c"Смешанные")
-        );
+        assert_eq!(line_endings(b"a\nb\rc", SC_EOL_LF), (SC_EOL_LF, c"mixed"));
         assert_eq!(
             line_endings(b"one line", SC_EOL_LF),
-            (SC_EOL_LF, c"LF при вводе")
+            (SC_EOL_LF, c"LF-input")
         );
-        assert_eq!(
-            line_endings(b"", SC_EOL_CRLF),
-            (SC_EOL_CRLF, c"CRLF при вводе")
-        );
+        assert_eq!(line_endings(b"", SC_EOL_CRLF), (SC_EOL_CRLF, c"CRLF-input"));
     }
 }

@@ -26,12 +26,11 @@ impl Encoding {
                 continue;
             };
             let text = match encoding {
-                Self::Utf8 | Self::Utf8Bom => Cow::Borrowed(
-                    std::str::from_utf8(body)
-                        .map_err(|_| c"Некорректный UTF-8. Для UTF-16 нужна метка BOM.")?,
-                ),
+                Self::Utf8 | Self::Utf8Bom => {
+                    Cow::Borrowed(std::str::from_utf8(body).map_err(|_| c"io.invalid-utf8")?)
+                }
                 Self::Utf16Le | Self::Utf16Be => {
-                    let error = c"Некорректный текст UTF-16.";
+                    let error = c"io.invalid-utf16";
                     let units = body.chunks_exact(2);
                     if !units.remainder().is_empty() {
                         return Err(error);

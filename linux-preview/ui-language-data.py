@@ -22,6 +22,19 @@ def language_codes():
     return codes
 
 
+def native_language(path):
+    # NppXml::loadFileNativeLang keeps line breaks and tabs inside attributes.
+    # ElementTree normalizes literal whitespace, but preserves character references.
+    def preserve_whitespace(match):
+        if match[1] is None:
+            return match[0]  # XML comment
+        value = match[3].replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+        return match[1] + match[2] + value.replace(b"\n", b"&#10;").replace(b"\t", b"&#9;") + match[2]
+
+    xml = re.sub(rb"""<!--.*?-->|(=\s*)(["'])(.*?)\2""", preserve_whitespace, path.read_bytes(), flags=re.S)
+    return ET.fromstring(xml).find("Native-Langue")
+
+
 def catalog(root):
     data = {}
 
@@ -47,6 +60,9 @@ def catalog(root):
             elif child.tag == "Menu":
                 for item in child.iter("Item"):
                     put(f"dialog/{section}/{item.get('id')}", item.get("name"))
+            elif child.tag == "ComboBox" and child.get("id"):
+                for index, element in enumerate(child.findall("Element")):
+                    put(f"dialog/{section}/{child.get('id')}/{index}", element.get("name"))
             else:
                 read_dialog(child, section + "/" + child.tag)
 
@@ -85,12 +101,12 @@ def generate(output):
     codes = language_codes()
     output.mkdir(exist_ok=True, parents=True)
     directory = upstream / "installer/nativeLang"
-    english = catalog(ET.parse(directory / "english.xml").find("Native-Langue"))
+    english = catalog(native_language(directory / "english.xml"))
     english.update(port_strings("english"))
     placeholders = re.compile(r"\$[A-Z][A-Z0-9_]*\$|%[1-9][0-9]?")
     expected_tokens = {key: set(placeholders.findall(value)) for key, value in english.items() if placeholders.search(value)}
     for path in sorted(directory.glob("*.xml")):
-        root = ET.parse(path).find("Native-Langue")
+        root = native_language(path)
         if root is None:
             raise ValueError(f"Missing Native-Langue in {path}")
         key = path.stem

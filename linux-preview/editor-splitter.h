@@ -171,8 +171,8 @@ private:
 		{
 			_rotationMenu = new QMenu(this);
 			_rotationMenu->setObjectName("splitterContext");
-			_rotationMenu->addAction(tr("Вращение вправо"), this, [this] { rotate(true); });
-			_rotationMenu->addAction(tr("Вращение влево"), this, [this] { rotate(false); });
+			_rotationMenu->addAction(NppUiLanguage::misc("splitter-rotate-right"), this, [this] { rotate(true); });
+			_rotationMenu->addAction(NppUiLanguage::misc("splitter-rotate-left"), this, [this] { rotate(false); });
 		}
 		// Both a KDE splitter overlay and Qt can deliver context events for
 		// one click. A single menu must own the mouse grab across rotations.

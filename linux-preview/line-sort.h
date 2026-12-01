@@ -12,6 +12,7 @@
 #include <QMessageBox>
 
 #include "edit-commands.h"
+#include "ui-language.h"
 
 namespace NppLineSort
 {
@@ -76,8 +77,8 @@ inline void sortRange(ScintillaEditBase &editor, NppEdit::Range range, Sort sort
 		const auto error = sort(lines.data(), lengths.data(), count, kind, descending, fromColumn, toColumn, order.data());
 		if (error != -1)
 		{
-			QMessageBox::information(editor.window(), QObject::tr("Ошибка сортировки"),
-				QObject::tr("Невозможно выполнить числовую сортировку из-за строки %1.").arg(range.start + error + 1));
+			QMessageBox::information(editor.window(), NppUiLanguage::message("SortingError", "title"),
+				NppUiLanguage::message("SortingError", "message").replace("$INT_REPLACE$", QString::number(range.start + error + 1)));
 			return;
 		}
 	}

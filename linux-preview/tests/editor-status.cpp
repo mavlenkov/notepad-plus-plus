@@ -32,6 +32,11 @@ void contents(ScintillaEditBase &editor, const QByteArray &text)
 
 void test()
 {
+	const auto selected = qEnvironmentVariable("NPP_UI_LANGUAGE");
+	check((selected == "russian" || selected == "english") && NppUiLanguage::catalog().id == selected, "load the requested language");
+	const auto expected = [&](const char *english, const char *russian) {
+		return QString::fromUtf8(selected == "russian" ? russian : english);
+	};
 	QLocale::setDefault(QLocale(QLocale::English, QLocale::UnitedStates));
 	QMainWindow window;
 	QTabWidget tabs;
@@ -68,55 +73,55 @@ void test()
 	}
 	check(label("statusLanguage")->text() == plain && label("statusEndings")->text() == "Windows (CR LF)", "CRLF and type");
 	check(label("statusCharset")->text() == "UTF-8-BOM" && label("statusTyping")->text() == "INS", "encoding and insert");
-	check(label("statusSize")->text() == "длина: 14    строк: 3", "UTF-8 length and last empty line");
-	check(position() == "Стр: 1    Кол: 1    Поз: 1", "initial position");
+	check(label("statusSize")->text() == expected("length: 14    lines: 3", "длина: 14    строк: 3"), "UTF-8 length and last empty line");
+	check(position() == expected("Ln: 1    Col: 1    Pos: 1", "Стр: 1    Кол: 1    Поз: 1"), "initial position");
 	first.send(SCI_GOTOPOS, 7);
 	bar.refresh(first);
-	check(position() == "Стр: 1    Кол: 6    Поз: 8", "tab, emoji and UTF-8 byte position");
+	check(position() == expected("Ln: 1    Col: 6    Pos: 8", "Стр: 1    Кол: 6    Поз: 8"), "tab, emoji and UTF-8 byte position");
 	first.send(SCI_SETSEL, 0, 9);
 	bar.refresh(first);
-	check(position() == "Стр: 2    Кол: 1    Выд: 5 | 1", "CRLF counts as two selected characters and one touched line");
+	check(position() == expected("Ln: 2    Col: 1    Sel: 5 | 1", "Стр: 2    Кол: 1    Выд: 5 | 1"), "CRLF counts as two selected characters and one touched line");
 	first.send(SCI_SETSEL, 10, 0);
 	bar.refresh(first);
-	check(position() == "Стр: 1    Кол: 1    Выд: 6 | 2", "reversed selection with two lines");
+	check(position() == expected("Ln: 1    Col: 1    Sel: 6 | 2", "Стр: 1    Кол: 1    Выд: 6 | 2"), "reversed selection with two lines");
 	first.send(SCI_SETMULTIPLESELECTION, 1);
 	first.send(SCI_SETSELECTION, 11, 9);
 	first.send(SCI_ADDSELECTION, 7, 3);
 	first.send(SCI_ADDSELECTION, 2, 0);
 	bar.refresh(first);
-	check(position().endsWith("Выд 3 : 4 | 2"), "overlapping lines must only be counted once");
+	check(position().endsWith(expected("Sel 3 : 4 | 2", "Выд 3 : 4 | 2")), "overlapping lines must only be counted once");
 
 	contents(first, "xx\nx\nxx");
 	first.send(SCI_SETRECTANGULARSELECTIONANCHOR, 0);
 	first.send(SCI_SETRECTANGULARSELECTIONCARET, 7);
 	bar.refresh(first);
-	check(position().endsWith("Выд: 3x2 -> 5"), "ragged rectangular selection");
+	check(position().endsWith(expected("Sel: 3x2 -> 5", "Выд: 3x2 -> 5")), "ragged rectangular selection");
 	contents(first, "xx\nxx\nxx");
 	first.send(SCI_SETRECTANGULARSELECTIONANCHOR, 0);
 	first.send(SCI_SETRECTANGULARSELECTIONCARET, 8);
 	bar.refresh(first);
-	check(position().endsWith("Выд: 3x2 = 6"), "regular rectangular selection");
+	check(position().endsWith(expected("Sel: 3x2 = 6", "Выд: 3x2 = 6")), "regular rectangular selection");
 
 	contents(first, QByteArray(3004, 'x'));
 	first.send(SCI_SETSELECTION, 1, 0);
 	for (int i = 1; i < 100; ++i)
 		first.send(SCI_ADDSELECTION, 3 * i + 1, 3 * i);
 	bar.refresh(first);
-	check(label("statusSize")->text() == "длина: 3,004    строк: 1", "grouping uses locale");
-	check(position().endsWith("Выд 100 : 100 | ..."), "large multiselection");
+	check(label("statusSize")->text() == expected("length: 3,004    lines: 1", "длина: 3,004    строк: 1"), "grouping uses locale");
+	check(position().endsWith(expected("Sel 100 : 100 | ...", "Выд 100 : 100 | ...")), "large multiselection");
 
 	tabs.setCurrentWidget(&second);
 	contents(second, "ё🚀\n");
 	second.send(SCI_SETEOLMODE, SC_EOL_LF);
 	bar.setDocument(second, rust, 2, "LF");
-	check(label("statusSize")->text() == "длина: 7    строк: 2" && label("statusCharset")->text() == "UTF-16 LE BOM", "UTF-16 files use decoded Scintilla byte positions");
-	check(label("statusEndings")->text() == "Unix (LF)" && label("statusLanguage")->text() == rust && position().endsWith("Поз: 1"), "tab switch updates all panes");
+	check(label("statusSize")->text() == expected("length: 7    lines: 2", "длина: 7    строк: 2") && label("statusCharset")->text() == "UTF-16 LE BOM", "UTF-16 files use decoded Scintilla byte positions");
+	check(label("statusEndings")->text() == "Unix (LF)" && label("statusLanguage")->text() == rust && position().endsWith(expected("Pos: 1", "Поз: 1")), "tab switch updates all panes");
 	second.send(SCI_SETEOLMODE, SC_EOL_CR);
-	bar.setDocument(second, rust, 3, "Смешанные");
+	bar.setDocument(second, rust, 3, "mixed");
 	check(label("statusCharset")->text() == "UTF-16 BE BOM", "big-endian UTF-16");
-	check(label("statusEndings")->text() == "Смешанные" && label("statusEndings")->toolTip().contains("Macintosh (CR)"), "mixed endings editing mode");
-	bar.setDocument(second, plain, 0, "CR при вводе");
-	check(label("statusEndings")->text() == "Macintosh (CR)" && label("statusEndings")->toolTip().contains("при вводе"), "single-line editing mode");
+	check(label("statusEndings")->text() == expected("Mixed", "Смешанные") && label("statusEndings")->toolTip().contains("Macintosh (CR)"), "mixed endings editing mode");
+	bar.setDocument(second, plain, 0, "CR-input");
+	check(label("statusEndings")->text() == "Macintosh (CR)" && label("statusEndings")->toolTip().contains(expected("New lines", "при вводе")), "single-line editing mode");
 	check(label("statusCharset")->text() == "UTF-8", "charset change");
 
 	auto *typing = label("statusTyping");
@@ -126,7 +131,7 @@ void test()
 	bar.setDocument(first, plain, 1, "CRLF");
 	check(typing->text() == "OVR" && first.send(SCI_GETOVERTYPE), "overtype follows the editor view across tabs");
 	tabs.setCurrentWidget(&second);
-	bar.setDocument(second, plain, 0, "CR при вводе");
+	bar.setDocument(second, plain, 0, "CR-input");
 	QTest::keyClick(&second, Qt::Key_Insert);
 	bar.refresh(second);
 	check(typing->text() == "INS" && !second.send(SCI_GETMODIFY), "Insert key updates OVR without editing");

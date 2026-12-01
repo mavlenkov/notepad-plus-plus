@@ -15,6 +15,7 @@
 #include <QTimer>
 
 #include "ScintillaEditBase.h"
+#include "ui-language.h"
 
 class EditorStatus final : public QStatusBar
 {
@@ -66,13 +67,15 @@ public:
 		field(Part::Language)->setText(description);
 		const QString eol = eolName(page.send(SCI_GETEOLMODE));
 		// Preserve the preview's distinction between mixed endings and the editing mode.
-		const QString detail = QString::fromUtf8(endings ? endings : "");
+		const QByteArrayView detail(endings ? endings : "");
 		auto *format = field(Part::Endings);
-		format->setText(detail == QStringLiteral("Смешанные") ? detail : eol);
-		format->setToolTip(detail == QStringLiteral("Смешанные")
-			? tr("Смешанные окончания строк. При вводе: %1").arg(eol) : eol);
-		if (detail.contains(QStringLiteral("при вводе")))
-			format->setToolTip(tr("Перевод строки при вводе: %1").arg(eol));
+		format->setText(detail == "mixed" ? NppUiLanguage::port("status.mixed-endings") : eol);
+		if (detail == "mixed")
+			format->setToolTip(NppUiLanguage::port("status.mixed-endings-tip").arg(eol));
+		else if (detail.endsWith("-input"))
+			format->setToolTip(NppUiLanguage::port("status.input-ending-tip").arg(eol));
+		else
+			format->setToolTip(eol);
 		static constexpr std::array<const char *, 4> charsets{"UTF-8", "UTF-8-BOM", "UTF-16 LE BOM", "UTF-16 BE BOM"};
 		field(Part::Charset)->setText(encoding < charsets.size() ? QString::fromLatin1(charsets[encoding]) : QString());
 		refresh(page);
@@ -80,10 +83,10 @@ public:
 
 	void refresh(const ScintillaEditBase &page)
 	{
-		field(Part::Size)->setText(tr("длина: %1    строк: %2").arg(number(page.send(SCI_GETLENGTH)), number(page.send(SCI_GETLINECOUNT))));
+		field(Part::Size)->setText(twoNumbers("statusbar-length-lines", page.send(SCI_GETLENGTH), page.send(SCI_GETLINECOUNT)));
 		const auto pos = page.send(SCI_GETCURRENTPOS);
-		field(Part::Position)->setText(tr("Стр: %1    Кол: %2    %3").arg(number(page.send(SCI_LINEFROMPOSITION, pos) + 1),
-			number(page.send(SCI_GETCOLUMN, pos) + 1), selection(page, pos)));
+		field(Part::Position)->setText(twoNumbers("statusbar-Ln-Col", page.send(SCI_LINEFROMPOSITION, pos) + 1,
+			page.send(SCI_GETCOLUMN, pos) + 1) + "    " + selection(page, pos));
 		_overType = page.send(SCI_GETOVERTYPE) != 0;
 		field(Part::Typing)->setText(_overType ? QStringLiteral("OVR") : QStringLiteral("INS"));
 	}
@@ -159,6 +162,10 @@ private:
 
 	Field *field(Part part) const { return _fields[static_cast<size_t>(part)]; }
 	static QString number(qintptr value) { return QLocale().toString(static_cast<qlonglong>(value)); }
+	static QString twoNumbers(const char *key, qintptr first, qintptr second)
+	{
+		return NppUiLanguage::misc(key).replace("$STR_REPLACE1$", number(first)).replace("$STR_REPLACE2$", number(second));
+	}
 
 	static QString eolName(qintptr mode)
 	{
@@ -175,7 +182,7 @@ private:
 	{
 		const auto count = page.send(SCI_GETSELECTIONS);
 		if (count == 1 && page.send(SCI_GETSELECTIONEMPTY))
-			return tr("Поз: %1").arg(number(pos + 1));
+			return NppUiLanguage::misc("statusbar-Pos") + number(pos + 1);
 
 		const bool rectangle = count > 1 && page.send(SCI_SELECTIONISRECTANGLE);
 		// The upstream formatter omits the line tally after 99 stream selections.
@@ -204,7 +211,8 @@ private:
 			}
 		}
 		if (rectangle)
-			return tr("Выд: %1x%2%3%4").arg(number(count), number(width), equalWidths ? QStringLiteral(" = ") : QStringLiteral(" -> "), number(characters));
+			return NppUiLanguage::misc("statusbar-Sel") + number(count) + 'x' + number(width)
+				+ (equalWidths ? " = " : " -> ") + number(characters);
 
 		std::sort(ranges.begin(), ranges.end());
 		qintptr lines = 0, previous = -1;
@@ -214,7 +222,8 @@ private:
 			previous = std::max(previous, last);
 		}
 		if (count == 1)
-			return tr("Выд: %1 | %2").arg(number(characters), number(lines));
-		return tr("Выд %1 : %2 | %3").arg(number(count), number(characters), countLines ? number(lines) : QStringLiteral("..."));
+			return NppUiLanguage::misc("statusbar-Sel") + number(characters) + " | " + number(lines);
+		return NppUiLanguage::misc("statusbar-Sel-number") + ' ' + number(count) + " : " + number(characters)
+			+ " | " + (countLines ? number(lines) : QStringLiteral("..."));
 	}
 };

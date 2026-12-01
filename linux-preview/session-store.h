@@ -64,31 +64,31 @@ public:
 		message.clear();
 		if (!_configured || _dir >= 0 || _root == QDir::rootPath() || _root == QDir::homePath())
 		{
-			message = QStringLiteral("Недопустимый или уже открытый каталог автосессии.");
+			message = NppSession::diagnostic("session.invalid-directory");
 			return Status::Error;
 		}
 		const auto rootPath = QFile::encodeName(_root);
 		if (!QDir().mkpath(QFileInfo(_root).absolutePath()) ||
 			(::mkdir(rootPath.constData(), 0700) && errno != EEXIST))
-			return failure(message, "Не удалось создать каталог автосессии");
+			return failure(message, "session.directory-create");
 		_dir = ::open(rootPath.constData(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
 		struct stat dirInfo{};
 		if (_dir < 0 || ::fstat(_dir, &dirInfo) || dirInfo.st_uid != ::geteuid() ||
 			((dirInfo.st_mode & 0777) != 0700 && ::fchmod(_dir, 0700)))
-			return failure(message, "Не удалось открыть приватный каталог автосессии");
+			return failure(message, "session.directory-open");
 		_lock = ::openat(_dir, ".lock", O_RDWR | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0600);
 		struct stat lockInfo{};
 		if (_lock < 0 || !privateFile(_lock, lockInfo))
-			return failure(message, "Не удалось открыть файл блокировки автосессии");
+			return failure(message, "session.lock-open");
 		if (::flock(_lock, LOCK_EX | LOCK_NB))
 		{
 			if (errno != EWOULDBLOCK)
-				return failure(message, "Ошибка блокировки автосессии");
-			message = QStringLiteral("Автосессию уже использует другое окно Notepad++.");
+				return failure(message, "session.lock-error");
+			message = NppSession::diagnostic("session.busy");
 			return Status::Busy;
 		}
 		if ((lockInfo.st_mode & 0777) != 0600 && ::fchmod(_lock, 0600))
-			return failure(message, "Не удалось защитить файл блокировки автосессии");
+			return failure(message, "session.lock-permissions");
 		QByteArray reset;
 		bool found = false;
 		if (!readBytes(resetName, reset, found, message))
@@ -97,7 +97,7 @@ public:
 		{
 			if (reset != resetContent)
 			{
-				message = QStringLiteral("Повреждён маркер очистки автосессии. Файлы сохранены.");
+				message = NppSession::diagnostic("session.invalid-reset-marker");
 				return Status::Error;
 			}
 			if (!finishReset(message))
@@ -147,8 +147,8 @@ public:
 			_refs = std::move(refs);
 			_primaryWasPresent = sawCurrent;
 			_primaryAtRecovery = std::move(current);
-			message = QStringLiteral("Автосессия недоступна. Открыта предыдущая версия. Автозапись приостановлена: %1")
-				.arg(primaryError.isEmpty() ? QStringLiteral("отсутствует session.xml") : primaryError);
+			message = NppSession::diagnostic("session.previous-loaded")
+				.arg(primaryError.isEmpty() ? NppSession::diagnostic("session.missing-manifest") : primaryError);
 			return Status::Recovered;
 		}
 		if (!sawCurrent && !sawPrevious && primaryError.isEmpty() && secondaryError.isEmpty() && backupFiles().isEmpty())
@@ -157,7 +157,7 @@ public:
 			_writable = true;
 			return Status::Empty;
 		}
-		message = QStringLiteral("Не удалось восстановить автосессию. Содержимое каталога %1 сохранено. %2 %3")
+		message = NppSession::diagnostic("session.recovery-failed")
 			.arg(_root, primaryError, secondaryError).trimmed();
 		return Status::Error;
 	}
@@ -169,7 +169,7 @@ public:
 		error.clear();
 		if (_recoverySource.isEmpty() || _writable)
 		{
-			error = QStringLiteral("Нет восстановленной автосессии для подтверждения.");
+			error = NppSession::diagnostic("session.no-recovery");
 			return false;
 		}
 		const auto validate = [&] {
@@ -186,7 +186,7 @@ public:
 			}
 			if (changed)
 			{
-				error = QStringLiteral("Файлы сессии изменились после восстановления. Требуется повторное открытие сессии.");
+				error = NppSession::diagnostic("session.recovery-changed");
 				return false;
 			}
 			for (const auto &name : _refs)
@@ -198,7 +198,7 @@ public:
 			return false;
 		if (!validate() || (_recoverySource == checkpointName ? !finishCheckpoint(_xml, error) : !atomicWrite(currentName, _xml, error)))
 		{
-			error += QStringLiteral(" Исходные файлы сохранены в %1.").arg(archivePath);
+			error += u' ' + NppSession::diagnostic("session.originals-preserved").arg(archivePath);
 			return false;
 		}
 		collectUnused(_refs, {});
@@ -244,7 +244,7 @@ public:
 			const auto name = text ? backupName(*text) : _refs.value(entry->id);
 			if (!validName(name))
 			{
-				error = QStringLiteral("Для изменённой вкладки «%1» нет резервного текста.").arg(entry->filename);
+				error = NppSession::diagnostic("session.missing-tab-backup").arg(entry->filename);
 				return false;
 			}
 			if (!ensureBackup(name, text, error))
@@ -342,7 +342,7 @@ public:
 			struct stat st{};
 			if (::fstatat(_dir, name.constData(), &st, AT_SYMLINK_NOFOLLOW) == 0 && S_ISDIR(st.st_mode))
 			{
-				error = QStringLiteral("Вместо файла %1 находится каталог. Автосессия не очищена.").arg(QString::fromLatin1(name));
+				error = NppSession::diagnostic("session.directory-instead-of-file").arg(QString::fromLatin1(name));
 				return false;
 			}
 		}
@@ -374,14 +374,15 @@ private:
 	struct Fingerprint { ino_t inode; off_t size; timespec mtime, ctime; };
 	QMap<QByteArray, Fingerprint> _verified;
 
-	Status failure(QString &error, const char *what) const
+	Status failure(QString &error, const char *key) const
 	{
-		error = QStringLiteral("%1 (%2): %3").arg(QString::fromUtf8(what), _root, QString::fromLocal8Bit(std::strerror(errno)));
+		const auto reason = QString::fromLocal8Bit(std::strerror(errno));
+		error = QStringLiteral("%1 (%2): %3").arg(NppSession::diagnostic(key), _root, reason);
 		return Status::Error;
 	}
 	static bool invalid(QString &error)
 	{
-		error = QStringLiteral("Некорректные данные автосессии.");
+		error = NppSession::diagnostic("session.invalid-data");
 		return false;
 	}
 	static bool sameDocument(const Entry &a, const Entry &b)
@@ -449,14 +450,14 @@ private:
 		QTemporaryDir archive(anchored() + "/recovery-" + stamp + "-XXXXXX"); // Creates a new directory, mode 0700.
 		if (!archive.isValid())
 		{
-			error = QStringLiteral("Не удалось создать архив восстановления: %1").arg(archive.errorString());
+			error = NppSession::diagnostic("session.create-archive").arg(archive.errorString());
 			return false;
 		}
 		QList<QByteArray> names = resetFiles();
 		names.append(resetName);
 		QMap<QByteArray, Fingerprint> copied;
 		auto problem = [&](const QByteArray &name, const QString &reason) {
-			error = QStringLiteral("Не удалось создать безопасную копию %1: %2").arg(QString::fromLatin1(name), reason);
+			error = NppSession::diagnostic("session.copy-file").arg(QString::fromLatin1(name), reason);
 			return false;
 		};
 		for (const auto &name : names)
@@ -474,7 +475,7 @@ private:
 			}
 			struct stat before{}, after{};
 			if (!privateFile(fd, before))
-				return problem(name, QStringLiteral("ожидался обычный приватный файл"));
+				return problem(name, NppSession::diagnostic("session.expected-private-file"));
 			// Do not validate damaged contents as text: preserve their exact original bytes.
 			QFile out(archive.filePath(QString::fromLatin1(name)));
 			if (!out.open(QIODevice::WriteOnly | QIODevice::NewOnly))
@@ -489,15 +490,15 @@ private:
 			if (size < 0)
 				return problem(name, in.errorString());
 			if (!out.flush() || ::fsync(out.handle()))
-				return problem(name, QStringLiteral("не удалось зафиксировать копию на диске"));
+				return problem(name, NppSession::diagnostic("session.sync-copy"));
 			if (!privateFile(fd, after) || !matches(fingerprint(before), after))
-				return problem(name, QStringLiteral("файл изменился во время копирования"));
+				return problem(name, NppSession::diagnostic("session.file-changed-during-copy"));
 			copied.insert(name, fingerprint(after));
 		}
 		auto now = resetFiles();
 		now.append(resetName);
 		if (now != names)
-			return problem("session.xml", QStringLiteral("изменился состав файлов во время копирования"));
+			return problem("session.xml", NppSession::diagnostic("session.files-changed-during-copy"));
 		for (const auto &name : now)
 		{
 			struct stat current{};
@@ -505,7 +506,7 @@ private:
 			if (::fstatat(_dir, name.constData(), &current, AT_SYMLINK_NOFOLLOW) == 0)
 			{
 				if (it == copied.cend() || !matches(*it, current))
-					return problem(name, QStringLiteral("исходный файл изменился"));
+					return problem(name, NppSession::diagnostic("session.source-changed"));
 			}
 			else if (errno != ENOENT || it != copied.cend())
 				return problem(name, QString::fromLocal8Bit(std::strerror(errno)));
@@ -517,7 +518,7 @@ private:
 		const bool durable = ::fsync(dir) == 0 && ::fsync(_dir) == 0;
 		::close(dir);
 		if (!durable)
-			return problem("session.xml", QStringLiteral("не удалось зафиксировать каталог архива на диске"));
+			return problem("session.xml", NppSession::diagnostic("session.sync-archive-directory"));
 		archive.setAutoRemove(false); // Later saves and an explicit reset leave recovery archives intact.
 		path = QDir(_root).filePath(leaf);
 		return true;
@@ -562,7 +563,8 @@ private:
 			::close(fd);
 			errno = saved;
 		}
-		error = QStringLiteral("Не удалось прочитать %1: %2").arg(QString::fromLatin1(name), QString::fromLocal8Bit(std::strerror(errno)));
+		const auto reason = QString::fromLocal8Bit(std::strerror(errno));
+		error = NppSession::diagnostic("session.read-error").arg(QString::fromLatin1(name), reason);
 		return false;
 	}
 	bool atomicWrite(const QByteArray &name, const QByteArray &bytes, QString &error)
@@ -573,7 +575,7 @@ private:
 		QSaveFile file(anchored() + '/' + QString::fromLatin1(stage));
 		file.setDirectWriteFallback(false);
 		auto failed = [&](const QString &reason) {
-			error = QStringLiteral("Не удалось записать %1: %2").arg(QString::fromLatin1(name), reason);
+			error = NppSession::diagnostic("session.write-error").arg(QString::fromLatin1(name), reason);
 			return false;
 		};
 		if (!file.open(QIODevice::WriteOnly))
@@ -590,7 +592,7 @@ private:
 		{
 			const auto reason = QString::fromLocal8Bit(std::strerror(errno));
 			::unlinkat(_dir, stage.constData(), 0);
-			error = QStringLiteral("Не удалось зафиксировать %1: %2").arg(QString::fromLatin1(name), reason);
+			error = NppSession::diagnostic("session.commit-error").arg(QString::fromLatin1(name), reason);
 			return false;
 		}
 		return true;
@@ -600,7 +602,7 @@ private:
 		error.clear();
 		if (!_writable)
 		{
-			error = QStringLiteral("Автозапись сессии недоступна.");
+			error = NppSession::diagnostic("session.write-unavailable");
 			return false;
 		}
 		QByteArray now;
@@ -608,7 +610,7 @@ private:
 		if (!readBytes(currentName, now, exists, error) || exists != !_xml.isEmpty() || now != _xml)
 		{
 			if (error.isEmpty())
-				error = QStringLiteral("Файл автосессии изменился извне. Автозапись приостановлена.");
+				error = NppSession::diagnostic("session.manifest-changed");
 			_writable = false;
 			return false;
 		}
@@ -620,7 +622,7 @@ private:
 			return false;
 		if (::unlinkat(_dir, checkpointName, 0) || ::fsync(_dir))
 		{
-			failure(error, "Не удалось завершить фиксацию автосессии");
+			failure(error, "session.commit-session");
 			return false;
 		}
 		return true;
@@ -647,13 +649,14 @@ private:
 		{
 			if (::unlinkat(_dir, name.constData(), 0) && errno != ENOENT)
 			{
-				error = QStringLiteral("Не удалось завершить очистку %1: %2").arg(QString::fromLatin1(name), QString::fromLocal8Bit(std::strerror(errno)));
+				const auto reason = QString::fromLocal8Bit(std::strerror(errno));
+				error = NppSession::diagnostic("session.clear-file").arg(QString::fromLatin1(name), reason);
 				return false;
 			}
 		}
 		if (::fsync(_dir) || ::unlinkat(_dir, resetName, 0) || ::fsync(_dir))
 		{
-			failure(error, "Не удалось завершить очистку автосессии");
+			failure(error, "session.clear-store");
 			return false;
 		}
 		return true;
@@ -674,7 +677,7 @@ private:
 		bool exists = false;
 		if (!validName(name))
 		{
-			error = QStringLiteral("Недопустимая ссылка на резервный текст автосессии.");
+			error = NppSession::diagnostic("session.invalid-backup-reference");
 			return false;
 		}
 		Fingerprint observed{};
@@ -682,7 +685,7 @@ private:
 			return false;
 		if (!exists || backupName(text) != name || !text.isValidUtf8())
 		{
-			error = QStringLiteral("Резервный текст %1 отсутствует или повреждён.").arg(QString::fromLatin1(name));
+			error = NppSession::diagnostic("session.damaged-backup").arg(QString::fromLatin1(name));
 			return false;
 		}
 		_verified.insert(name, observed);
@@ -698,8 +701,8 @@ inline bool SessionStore::decode(const QByteArray &xml, Snapshot &out, QMap<QStr
 	QMap<QString, QByteArray> backups;
 	QMap<QString, qsizetype> mainEntries;
 	auto reject = [&] {
-		error = reader.hasError() ? QStringLiteral("Ошибка XML, строка %1: %2").arg(reader.lineNumber()).arg(reader.errorString())
-			: QStringLiteral("Неверная структура файла автосессии.");
+		error = reader.hasError() ? NppSession::diagnostic("session.xml-error-line").arg(reader.lineNumber()).arg(reader.errorString())
+			: NppSession::diagnostic("session.invalid-manifest");
 		return false;
 	};
 	if (!reader.readNextStartElement() || reader.name() != QLatin1String("NotepadPlus") ||
