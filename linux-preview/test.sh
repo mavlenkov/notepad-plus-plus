@@ -21,6 +21,8 @@ c++ -std=c++17 -fPIC -Wall -Wextra "$preview/tests/window-order.cpp" "@$work/qt-
 "$work/window-order-tests"
 c++ -std=c++17 -fPIC -Wall -Wextra "$preview/tests/log-monitor.cpp" "@$work/qt-widgets.flags" -o "$work/log-monitor-tests"
 "$work/log-monitor-tests"
+c++ -std=c++17 -fPIC -Wall -Wextra "$preview/tests/file-rename.cpp" "@$work/qt-widgets.flags" -o "$work/file-rename-tests"
+"$work/file-rename-tests"
 python3 "$preview/tests/startup.py"
 "$preview/tests/documents.sh"
 "$preview/tests/documents.sh" line-sort
@@ -50,6 +52,7 @@ python3 "$preview/tests/startup.py"
 "$preview/tests/documents.sh" manual-session
 python3 "$preview/tests/sessions.py"
 python3 "$preview/tests/absent-files.py"
+python3 "$preview/tests/rename.py"
 python3 "$preview/tests/session-fallback.py"
 python3 "$preview/tests/pinned-tabs.py"
 python3 "$preview/tests/split-views.py"

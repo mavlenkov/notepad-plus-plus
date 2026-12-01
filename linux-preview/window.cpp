@@ -25,6 +25,7 @@
 #include "ui-language.h"
 #include <QDateTime>
 #include <QDialog>
+#include <QDialogButtonBox>
 #include <QDir>
 #include <QEventLoop>
 #include <QFile>
@@ -46,6 +47,7 @@
 #include <QMessageBox>
 #include <QPointer>
 #include <QPushButton>
+#include <QRegularExpressionValidator>
 #include <QSaveFile>
 #include <QScreen>
 #include <QScopedValueRollback>
@@ -73,6 +75,7 @@
 #include "new-document-preferences.h"
 #include "editor-toolbar.h"
 #include "find-dialog.h"
+#include "file-rename.h"
 #include "file-status.h"
 #include "file-status-preferences.h"
 #include "absent-files.h"
@@ -290,6 +293,7 @@ struct DocumentState
 	Source source = Source::Untitled;
 	int number = 0;
 	QString contentTitle;
+	bool tabRenamed = false;
 	QString path;
 	DocumentInfo info{};
 	Encoding savedEncoding = Encoding::Utf8;
@@ -337,6 +341,8 @@ public:
 
 	QString name() const
 	{
+		if (doc->source != Source::File && !doc->contentTitle.isEmpty())
+			return doc->contentTitle;
 		switch (doc->source)
 		{
 			case Source::File:
@@ -344,8 +350,7 @@ public:
 			case Source::Example:
 				return NppUiLanguage::port("document.example");
 			case Source::Untitled:
-				return doc->contentTitle.isEmpty() ? NppUiLanguage::misc("tab-untitled-string") + QString::number(doc->number)
-					: doc->contentTitle;
+				return NppUiLanguage::misc("tab-untitled-string") + QString::number(doc->number);
 		}
 		return {};
 	}
@@ -354,10 +359,10 @@ public:
 	{
 		if (doc->source == Source::File)
 			return doc->path;
-		if (doc->source == Source::Example)
+		if (doc->source == Source::Example && !doc->tabRenamed)
 			return NppUiLanguage::port("document.example-copy");
 		const QString title = name();
-		if (!doc->contentTitle.isEmpty() && !QFileInfo(title).suffix().isEmpty())
+		if (!doc->contentTitle.isEmpty() && title.contains('.'))
 			return title;
 		const auto extension = Languages::defaultExtension(doc->language);
 		return extension.isEmpty() ? title : title + '.' + extension;
@@ -367,6 +372,8 @@ public:
 	{
 		return doc->source == Source::Untitled && !isDirty() && send(SCI_GETLENGTH) == 0;
 	}
+
+	bool isReplaceableDraft() const { return !doc->tabRenamed && isUnchangedEmptyDraft(); }
 
 	bool isDirty() const
 	{
@@ -534,7 +541,11 @@ QString fileKey(const QString &path)
 {
 	const QFileInfo file(path);
 	const auto canonical = file.canonicalFilePath();
-	return canonical.isEmpty() ? QDir::cleanPath(file.absoluteFilePath()) : canonical;
+	if (!canonical.isEmpty())
+		return canonical;
+	// A missing tab can still be reached through a symlink to its parent directory.
+	const auto parent = file.dir().canonicalPath();
+	return parent.isEmpty() ? QDir::cleanPath(file.absoluteFilePath()) : QDir(parent).filePath(file.fileName());
 }
 
 bool confirmFileChange(QMessageBox &dialog, QMessageBox::StandardButton defaultButton = QMessageBox::No,
@@ -626,7 +637,7 @@ private:
 	static DocumentPage *singleEmptyDraft(DocumentTabs *view)
 	{
 		auto *page = static_cast<DocumentPage *>(view->currentWidget());
-		return view->count() == 1 && page && page->isUnchangedEmptyDraft() ? page : nullptr;
+		return view->count() == 1 && page && page->isReplaceableDraft() ? page : nullptr;
 	}
 	DocumentTabs *otherView(DocumentTabs *view) const { return _views[view == _views[0] ? 1 : 0]; }
 	DocumentTabs *tabsFor(const DocumentPage *page) const;
@@ -648,6 +659,9 @@ private:
 	void updateCaption(DocumentPage *page, bool dirty);
 	void updateWindowTitle(DocumentPage *page);
 	void updateContentTitle(DocumentPage *page);
+	bool tabNameInUse(const QString &title) const;
+	void setTemporaryTitle(DocumentPage *page, const QString &title, bool manual);
+	void renameTab(DocumentPage *page);
 	void updateActiveInfo(DocumentPage *page);
 	void showFileError(const QString &title, const QString &reason, const QString &path);
 	void openFiles();
@@ -680,6 +694,7 @@ private:
 	void saveAll();
 	bool saveAs(DocumentPage *page);
 	bool writeFile(DocumentPage *page, const QString &path, bool copy = false);
+	void renameDocument();
 	bool mayClose(DocumentPage *page, CloseChoice *remaining = nullptr);
 	void closeGroup(int command);
 	void closePages(const QList<DocumentPage *> &targets, bool allOrCancel);
@@ -861,7 +876,7 @@ int PreviewWindow::freeNumber(const DocumentPage *replaced) const
 	const QString prefix = NppUiLanguage::misc("tab-untitled-string").toCaseFolded();
 	QSet<QString> used;
 	for (const auto *page : allPages())
-		if (page != replaced && page->doc->source == Source::Untitled)
+		if (page != replaced && page->doc->source != Source::File)
 			used.insert(page->name().toCaseFolded());
 	int number = 1;
 	while (used.contains(prefix + QString::number(number)))
@@ -951,25 +966,107 @@ QString firstLineTitle(ScintillaEditBase &page)
 
 void PreviewWindow::updateContentTitle(DocumentPage *page)
 {
-	const auto title = firstLineTitle(*page);
-	if (title.isEmpty() || page->name() == title)
+	if (page->doc->tabRenamed)
 		return;
-	// The original compares full paths, so two untitled documents cannot share a name.
+	const auto title = firstLineTitle(*page);
+	if (title.isEmpty() || page->name() == title || tabNameInUse(title))
+		return;
+	setTemporaryTitle(page, title, false);
+}
+
+bool PreviewWindow::tabNameInUse(const QString &title) const
+{
+	// DocTabView compares full names. A disk file's basename can match a draft.
 	for (const auto *other : allPages())
-		if (other->doc->source == Source::Untitled && title.compare(other->name(), Qt::CaseInsensitive) == 0)
-			return;
+		if (other->doc->source != Source::File && title.compare(other->name(), Qt::CaseInsensitive) == 0)
+			return true;
+	return false;
+}
+
+void PreviewWindow::setTemporaryTitle(DocumentPage *page, const QString &title, bool manual)
+{
 	const int oldLanguage = page->doc->language;
 	page->doc->contentTitle = title;
+	page->doc->tabRenamed = manual;
 	if (!page->doc->manualLanguage)
 		setDocumentLanguage(page, Languages::detect(title));
 	updateCaption(page, page->isDirty());
 	if (auto *active = currentDocument(); active && active->doc == page->doc)
 	{
-		if (oldLanguage == page->doc->language)
+		if (!manual && oldLanguage == page->doc->language)
 			updateWindowTitle(active);
 		else
 			updateActiveInfo(active);
 	}
+}
+
+void PreviewWindow::renameTab(DocumentPage *page)
+{
+	if (!page || page->doc->unavailable)
+		return;
+	QPointer<DocumentPage> guard(page);
+	const auto oldPath = page->doc->path;
+	const auto oldName = page->name();
+	QDialog dialog(this);
+	dialog.setObjectName("renameTabDialog");
+	dialog.setWindowTitle(NppUiLanguage::misc("tabrename-title"));
+	auto *layout = new QVBoxLayout(&dialog);
+	auto *group = new QGroupBox(NppUiLanguage::misc("tabrename-newname"), &dialog);
+	group->setAlignment(Qt::AlignHCenter);
+	auto *field = new QLineEdit(group);
+	field->setObjectName("renameTabName");
+	field->setAccessibleName(group->title());
+	field->setMaxLength(SessionStore::maxContentTitleLength);
+	field->setValidator(new QRegularExpressionValidator(SessionStore::tabNamePattern(), field));
+	field->setText(oldName);
+	field->selectAll();
+	(new QVBoxLayout(group))->addWidget(field);
+	layout->addWidget(group);
+	auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
+	buttons->button(QDialogButtonBox::Ok)->setText(NppUiLanguage::misc("common-ok"));
+	buttons->button(QDialogButtonBox::Cancel)->setText(NppUiLanguage::misc("common-cancel"));
+	buttons->setCenterButtons(true);
+	layout->addWidget(buttons);
+	connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+	connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+	field->setFocus();
+	if (dialog.exec() != QDialog::Accepted || !guard || !tabsFor(page) || !field->hasAcceptableInput())
+		return;
+	auto title = field->text();
+	if (title == (page->doc->source == Source::File ? oldPath : oldName))
+		return;
+	// StringDlg forbids tabs; Notepad++ trims only ordinary ASCII spaces.
+	qsizetype start = 0, end = title.size();
+	while (start < end && title[start] == ' ')
+		++start;
+	while (start < end && title[end - 1] == ' ')
+		--end;
+	title = title.mid(start, end - start);
+	const char *error = title.isEmpty() ? "RenameTabTemporaryNameIsEmpty" : tabNameInUse(title) ? "RenameTabTemporaryNameAlreadyInUse" : nullptr;
+	if (error)
+	{
+		QMessageBox::critical(this, NppUiLanguage::message(error, "title"), NppUiLanguage::message(error, "message"));
+		return;
+	}
+	auto &doc = *page->doc;
+	if (doc.source == Source::File)
+	{
+		if (doc.path != oldPath || NppFileStatus::inspect(oldPath).state != NppFileStatus::State::Missing)
+			return;
+		setMonitoring(page, false);
+		doc.number = freeNumber(nullptr);
+		doc.source = Source::Untitled;
+		doc.path.clear();
+		doc.diskStamp.clear();
+		doc.acknowledgedChange.clear();
+		doc.diskEncoding = -1;
+		doc.needsBackup = true;
+		if (page->send(SCI_GETLENGTH) && !page->send(SCI_GETMODIFY))
+			page->send(SCI_SETUNDOSAVEPOINT, static_cast<uintptr_t>(-1));
+		setDiskReadOnly(page, false);
+	}
+	setTemporaryTitle(page, title, true);
+	queueSnapshot();
 }
 
 void PreviewWindow::updateWindowTitle(DocumentPage *page)
@@ -1083,7 +1180,8 @@ bool PreviewWindow::snapshot(bool includeChanges, QString &error)
 		for (int i = 0; i < tabs->count(); ++i)
 		{
 			auto *page = static_cast<DocumentPage *>(tabs->widget(i));
-			if (page->isUnchangedEmptyDraft() || (!includeChanges && page->doc->source != Source::File))
+			const bool omitEmpty = page->doc->source == Source::Untitled && (page->doc->tabRenamed || !page->isDirty()) && !page->send(SCI_GETLENGTH);
+			if (omitEmpty || (!includeChanges && page->doc->source != Source::File))
 				continue;
 			if (i <= tabs->currentIndex())
 				view.activeIndex = view.files.size();
@@ -1092,7 +1190,8 @@ bool PreviewWindow::snapshot(bool includeChanges, QString &error)
 			item.id = page->doc->sessionId;
 			item.kind = page->doc->source;
 			item.number = page->doc->number;
-			item.contentNamed = !page->doc->contentTitle.isEmpty() && item.kind == Source::Untitled;
+			item.tabRenamed = page->doc->tabRenamed && item.kind != Source::File;
+			item.contentNamed = !item.tabRenamed && !page->doc->contentTitle.isEmpty() && item.kind == Source::Untitled;
 			item.diskStamp = page->doc->diskStamp;
 			if (includeChanges)
 				item.acknowledgedChange = page->doc->acknowledgedChange;
@@ -1505,7 +1604,8 @@ bool PreviewWindow::addDocument(Source source, const QString &path, DocumentPage
 	if (entry)
 	{
 		page->doc->sessionId = entry->id;
-		if (entry->contentNamed)
+		page->doc->tabRenamed = entry->tabRenamed;
+		if (entry->contentNamed || entry->tabRenamed)
 			page->doc->contentTitle = entry->filename;
 		if (entry->ansiMode)
 			page->doc->ansiMode = static_cast<int>(page->doc->info.encoding) == NppEncodings::systemAnsi();
@@ -2010,7 +2110,7 @@ void PreviewWindow::updateSaveActions()
 	const auto *current = currentDocument();
 	const bool available = current && !current->doc->unavailable;
 	_menus.command(IDM_FILE_RELOAD)->setEnabled(current && current->doc->source == Source::File && (available || current->doc->availableForReload));
-	for (int id : {IDM_FILE_SAVEAS, IDM_FILE_SAVECOPYAS})
+	for (int id : {IDM_FILE_SAVEAS, IDM_FILE_SAVECOPYAS, IDM_FILE_RENAME})
 		_menus.command(id)->setEnabled(available);
 	bool dirty = current && current->isDirty();
 	_saveAction->setEnabled(dirty);
@@ -2256,6 +2356,90 @@ bool PreviewWindow::saveAs(DocumentPage *page)
 	return !path.isEmpty() && writeFile(page, path);
 }
 
+void PreviewWindow::renameDocument()
+{
+	QPointer<DocumentPage> page = currentDocument();
+	if (!page || page->doc->unavailable)
+		return;
+	auto &doc = *page->doc;
+	const QString source = doc.path;
+	if (doc.source != Source::File || NppFileStatus::inspect(source).state == NppFileStatus::State::Missing)
+	{
+		renameTab(page);
+		return;
+	}
+
+	const QString caption = NppUiLanguage::commandCaption(IDM_FILE_RENAME);
+	const QString target = QFileDialog::getSaveFileName(this, caption, source, Languages::fileDialogFilters().join(";;"),
+		nullptr, QFileDialog::DontConfirmOverwrite | QFileDialog::DontResolveSymlinks);
+	if (target.isEmpty() || !page || !tabsFor(page) || doc.path != source || QDir::cleanPath(source) == QDir::cleanPath(target))
+		return;
+	const auto errorTitle = NppUiLanguage::message("RenameTabTemporaryNameAlreadyInUse", "title");
+	if (QPointer<DocumentPage> other = findFile(target, page))
+	{
+		showFileError(errorTitle, NppUiLanguage::message("FileAlreadyOpenedInNpp", "message"), target);
+		if (other && tabsFor(other))
+			activatePage(other);
+		return;
+	}
+
+	const auto approved = NppFileRename::inspect(target);
+	if (approved.error)
+	{
+		showFileError(errorTitle, QString::fromLocal8Bit(std::strerror(approved.error)), target);
+		return;
+	}
+	if (approved.exists())
+	{
+		QMessageBox confirm(QMessageBox::Question, caption,
+			QFileDialog::tr("%1 already exists.\nDo you want to replace it?").arg(target), QMessageBox::Yes | QMessageBox::No, this);
+		if (!confirmFileChange(confirm) || !page || !tabsFor(page) || doc.path != source)
+			return;
+	}
+
+	auto before = NppFileStatus::inspect(source);
+	const bool saved = NppFileStatus::matchesRevision(source, before, doc.diskStamp);
+	const bool acknowledged = !doc.acknowledgedChange.isEmpty() && NppFileStatus::matchesRevision(source, before, doc.acknowledgedChange);
+	if (saved && doc.diskStamp.section(':', 7).isEmpty())
+		doc.diskStamp = NppFileStatus::revision(source, before);
+	if (acknowledged && doc.acknowledgedChange.section(':', 7).isEmpty())
+		doc.acknowledgedChange = NppFileStatus::revision(source, before);
+	const auto moved = NppFileRename::move(source, target, approved);
+	if (moved.error)
+	{
+		QString reason = QString::fromLocal8Bit(std::strerror(moved.error));
+		if (moved.copyLeft)
+			reason = NppUiLanguage::port("file.rename-copy-left").arg(moved.retainedSource.isEmpty() ? source : moved.retainedSource, target, reason);
+		showFileError(errorTitle, reason, target);
+		return;
+	}
+
+	// Moving a file changes its stat stamp, especially across filesystems. Retain
+	// the previous save baseline when the on-disk contents had changed independently.
+	if (before.state == NppFileStatus::State::Present && before.stamp == moved.sourceStamp && !moved.destinationStamp.isEmpty())
+	{
+		auto rebase = [&](QString &stamp) {
+			const auto digest = stamp.section(':', 7);
+			stamp = digest.isEmpty() ? moved.destinationStamp : moved.destinationStamp + ':' + digest;
+		};
+		if (saved)
+			rebase(doc.diskStamp);
+		if (acknowledged)
+			rebase(doc.acknowledgedChange);
+	}
+	doc.path = target;
+	if (doc.monitoring)
+		doc.monitoring->setPath(target);
+	_recentFiles->opened(target);
+	if (!doc.manualLanguage)
+		setDocumentLanguage(page, page->detectLanguage(target));
+	setDiskReadOnly(page, NppFileStatus::inspect(target).readOnly);
+	updateCaption(page, page->isDirty());
+	updateActiveInfo(page);
+	_retirePrevious = true;
+	periodicSnapshot();
+}
+
 bool PreviewWindow::writeFile(DocumentPage *page, const QString &path, bool copy)
 {
 	if (page->doc->unavailable)
@@ -2405,7 +2589,7 @@ bool PreviewWindow::closeTab(int index)
 	if (!page)
 		return false;
 	// Closing the last empty draft dismisses the Windows dialog but leaves the editor's blank page.
-	if (allPages().size() == 1 && page->isUnchangedEmptyDraft())
+	if (allPages().size() == 1 && page->isReplaceableDraft())
 		return true;
 	if (!peerIn(page, otherView(_tabs)) && !mayClose(page))
 		return false;
@@ -2433,7 +2617,7 @@ void PreviewWindow::closeGroup(int command)
 			continue;
 		targets.append(page);
 	}
-	if (targets.size() == 1 && pages.size() == 1 && targets.first()->isUnchangedEmptyDraft())
+	if (targets.size() == 1 && pages.size() == 1 && targets.first()->isReplaceableDraft())
 		return;
 	if (command == IDM_FILE_CLOSEALL_TOLEFT || command == IDM_FILE_CLOSEALL_TORIGHT || command == IDM_FILE_CLOSEALL_UNCHANGED
 		|| command == IDM_FILE_CLOSEALL_BUT_PINNED)
@@ -2832,7 +3016,7 @@ void PreviewWindow::addDocumentListPanel()
 				if (tabsFor(page))
 					targets.append(page);
 			}
-			if (targets.isEmpty() || (targets.size() == 1 && targets.first()->isUnchangedEmptyDraft() && allPages().size() == 1))
+			if (targets.isEmpty() || (targets.size() == 1 && targets.first()->isReplaceableDraft() && allPages().size() == 1))
 				return;
 			closePages(targets, false);
 		},
@@ -3348,6 +3532,7 @@ PreviewWindow::PreviewWindow(Load load, Restore restore, Save save, Search searc
 	});
 	_saveAction = onCommand(IDM_FILE_SAVE, [this] { saveDocument(currentDocument()); });
 	onCommand(IDM_FILE_SAVEAS, [this] { saveAs(currentDocument()); });
+	onCommand(IDM_FILE_RENAME, &PreviewWindow::renameDocument);
 	onCommand(IDM_FILE_SAVECOPYAS, [this] {
 		auto *page = currentDocument();
 		const auto path = QFileDialog::getSaveFileName(this, NppUiLanguage::commandCaption(IDM_FILE_SAVECOPYAS), page->suggestedPath());

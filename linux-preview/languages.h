@@ -5,11 +5,13 @@
 #include <numeric>
 
 #include <QByteArray>
+#include <QCoreApplication>
 #include <QFileInfo>
 #include <QHash>
 #include <QList>
 #include <QPalette>
 #include <QString>
+#include <QStringList>
 
 #include "ScintillaEditBase.h"
 #include "ILexer.h"
@@ -141,6 +143,21 @@ inline QString description(int command)
 {
 	const auto *language = Detail::definition(command);
 	return language ? QString::fromUtf8(language->description) : QString();
+}
+
+inline QStringList fileDialogFilters()
+{
+	QStringList filters{QCoreApplication::translate("QFileDialog", "All Files (*)")};
+	for (const auto &language : Detail::definitions)
+	{
+		auto extensions = QString::fromLatin1(language.extensions).split(' ', Qt::SkipEmptyParts);
+		if (extensions.isEmpty())
+			continue;
+		for (auto &ext : extensions)
+			ext.prepend("*.");
+		filters.append(QString::fromUtf8(language.description) + " (" + extensions.join(' ') + ')');
+	}
+	return filters;
 }
 
 inline int detect(const QString &path, const QByteArray &firstLine = {})

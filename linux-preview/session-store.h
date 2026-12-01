@@ -18,6 +18,7 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QMap>
+#include <QRegularExpression>
 #include <QSaveFile>
 #include <QSet>
 #include <QTemporaryDir>
@@ -34,6 +35,12 @@ class SessionStore final
 {
 public:
 	static constexpr int maxContentTitleLength = 63;
+	static const QRegularExpression &tabNamePattern()
+	{
+		static const QRegularExpression pattern(QRegularExpression::anchoredPattern(
+			QStringLiteral(R"re([^<>:"/\\|?*\x00-\x1f\x{fffe}\x{ffff}]*)re")));
+		return pattern;
+	}
 	enum class Kind { Example, Untitled, File };
 	enum class Status { Empty, Loaded, Recovered, Busy, Error };
 	struct Entry : NppSession::File
@@ -42,7 +49,7 @@ public:
 		Kind kind = Kind::File;
 		int number = 0, language = 0, currentEncoding = 0, savedEncoding = 0, eolMode = 2;
 		int diskEncoding = -1, nonRoundtripEncoding = 0;
-		bool contentNamed = false, ansiMode = false, manualLanguage = false, dirty = false, textDirty = false;
+		bool contentNamed = false, tabRenamed = false, ansiMode = false, manualLanguage = false, dirty = false, textDirty = false;
 		// Absent on an unchanged dirty tab reuses its last committed generation.
 		// An engaged, zero-size value represents an edit deleting the entire text.
 		std::optional<QByteArray> contents;
@@ -287,6 +294,8 @@ public:
 				a["linuxNumber"] = QString::number(entry.number);
 				if (entry.contentNamed)
 					a["linuxContentNamed"] = "yes";
+				if (entry.tabRenamed)
+					a["untitleTabRenamed"] = "yes";
 				a["linuxLanguage"] = QString::number(entry.language);
 				a["linuxCurrentEncoding"] = QString::number(entry.currentEncoding);
 				a["linuxSavedEncoding"] = QString::number(entry.savedEncoding);
@@ -413,7 +422,7 @@ private:
 		// These fields describe one logical buffer; caret, scroll and folds belong to each view.
 		const auto fields = [](const Entry &e) {
 			return std::tie(e.filename, e.kind, e.number, e.language, e.currentEncoding, e.savedEncoding,
-				e.diskEncoding, e.nonRoundtripEncoding, e.contentNamed, e.ansiMode, e.eolMode, e.endings, e.manualLanguage, e.dirty, e.textDirty, e.diskStamp, e.acknowledgedChange);
+				e.diskEncoding, e.nonRoundtripEncoding, e.contentNamed, e.tabRenamed, e.ansiMode, e.eolMode, e.endings, e.manualLanguage, e.dirty, e.textDirty, e.diskStamp, e.acknowledgedChange);
 		};
 		return fields(a) == fields(b);
 	}
@@ -423,7 +432,9 @@ private:
 		const int kind = static_cast<int>(e.kind);
 		return kind >= 0 && kind <= 2 && !e.id.isEmpty() && !e.filename.isEmpty() &&
 			(e.kind != Kind::File || QDir::isAbsolutePath(e.filename)) && e.number >= 0 &&
-			(!e.contentNamed || (e.kind == Kind::Untitled && e.filename.size() <= maxContentTitleLength &&
+			(!e.contentNamed || e.kind == Kind::Untitled) &&
+			(!e.tabRenamed || (e.kind != Kind::File && tabNamePattern().match(e.filename).hasMatch())) &&
+			(!(e.contentNamed || e.tabRenamed) || (e.filename.size() <= maxContentTitleLength &&
 				!e.filename.contains('/') && !e.filename.contains('\\'))) &&
 			NppEncodings::supported(e.currentEncoding) && NppEncodings::supported(e.savedEncoding) &&
 			(e.diskEncoding == -1 || NppEncodings::supported(e.diskEncoding)) &&
@@ -779,6 +790,8 @@ inline bool SessionStore::decode(const QByteArray &xml, Snapshot &out, QMap<QStr
 			entry.number = integer("linuxNumber");
 			if (a.contains("linuxContentNamed"))
 				entry.contentNamed = flag("linuxContentNamed");
+			if (a.contains("untitleTabRenamed"))
+				entry.tabRenamed = flag("untitleTabRenamed");
 			entry.language = integer("linuxLanguage");
 			entry.currentEncoding = integer("linuxCurrentEncoding");
 			entry.savedEncoding = integer("linuxSavedEncoding");

@@ -16,6 +16,7 @@
   "file.confirm-overwrite": "Another program changed or deleted this file. Save the contents of this tab to the original path?",
   "file.copy-saved": "Copy saved",
   "file.reloaded": "File reloaded",
+  "file.rename-copy-left": "The file was copied to %2. Removing the original at %1 failed. %3",
   "file.saved": "File saved",
   "file.saved-count": "Saved %1 of %2",
   "file.saved-language-error": "File saved. Could not switch syntax highlighting.",
