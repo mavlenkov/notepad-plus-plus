@@ -1,5 +1,6 @@
 """Exercise Folder as Workspace in real editor processes on a private X11 display."""
 
+import os
 from pathlib import Path
 import sys
 
@@ -46,6 +47,16 @@ def exercise(root, env):
         cli.mkdir()
         notes = profile.directory / NOTES
         notes.write_text("Заметки к проекту.\n")
+        bin_dir = profile.directory / "test-bin"
+        bin_dir.mkdir()
+        terminal = bin_dir / "xdg-terminal-exec"
+        terminal.write_text('#!/bin/sh\nprintf "%s\\0" "$PWD" "$#" "$@" > "$NPP_TEST_TERMINAL_LOG"\n')
+        terminal.chmod(0o700)
+        pwsh = bin_dir / "pwsh"
+        pwsh.write_text("#!/bin/sh\nexit 0\n")
+        pwsh.chmod(0o700)
+        profile.env.update(NPP_TEST_TERMINAL_LOG=str(profile.directory / "terminal.log"), NPP_TEST_PWSH=str(pwsh),
+                           PATH=str(bin_dir) + os.pathsep + profile.env.get("PATH", ""))
 
         profile.run("workspace-create", str(notes), str(project / "README.md"))
         print(f"PASS {language}: workspace menus, toolbar, folder chooser, roots, external changes and opening files", flush=True)

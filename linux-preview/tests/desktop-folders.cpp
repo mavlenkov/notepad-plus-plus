@@ -109,19 +109,28 @@ QMenu &context(QTabWidget &view, int index)
 	return *menu;
 }
 
-QAction &contextCommand(QMenu &menu, bool terminal)
+QAction &contextCommand(QMenu &menu, int position, const QString &text)
 {
-	const auto text = terminal ? label("Open Containing Folder in cmd", "Открыть папку файла в cmd")
-		: label("Open Containing Folder in Explorer", "Открыть папку файла");
 	for (auto *entry : menu.actions())
 		if (auto *group = entry->menu(); group && plain(group->title()) == label("Open into", "Открыть папку файла"))
 		{
 			// The Russian submenu and its first action have the same caption.
-			auto *item = group->actions().value(terminal ? 1 : 0);
+			auto *item = group->actions().value(position);
 			check(item && !item->menu() && plain(item->text()) == text, "localized tab submenu item and position");
 			return *item;
 		}
 	qFatal("Desktop folder commands: missing tab item %s", qPrintable(text));
+}
+
+QAction &contextCommand(QMenu &menu, bool terminal)
+{
+	return contextCommand(menu, terminal ? 1 : 0, terminal ? label("Open Containing Folder in cmd", "Открыть папку файла в cmd")
+		: label("Open Containing Folder in Explorer", "Открыть папку файла"));
+}
+
+QAction &contextPowerShell(QMenu &menu)
+{
+	return contextCommand(menu, 2, label("Open Containing Folder in PowerShell", "Открыть папку файла в PowerShell"));
 }
 
 QByteArray readBytes(const QString &path)
@@ -138,11 +147,15 @@ void verify(QMainWindow &window, QTabWidget &main, QTabWidget &sub)
 {
 	auto &reveal = command(window, IDM_FILE_OPEN_FOLDER);
 	auto &terminal = command(window, IDM_FILE_OPEN_CMD);
+	auto &powerShell = command(window, IDM_FILE_OPEN_POWERSHELL);
 	auto *menu = qobject_cast<QMenu *>(reveal.parent());
-	check(menu && terminal.parent() == menu && menu->actions().value(0) == &reveal && menu->actions().value(1) == &terminal
-		&& plain(menu->title()) == label("Open Containing Folder", "Открыть папку файла"), "first two original items under File / Open Containing Folder");
+	check(menu && terminal.parent() == menu && powerShell.parent() == menu && menu->actions().value(0) == &reveal &&
+		menu->actions().value(1) == &terminal && menu->actions().value(2) == &powerShell
+		&& plain(menu->title()) == label("Open Containing Folder", "Открыть папку файла"), "first three original items under File / Open Containing Folder");
 	check(plain(reveal.text()) == label("Explorer", "Открыть папку файла") && plain(terminal.text()) == label("cmd", "Открыть папку в консоли cmd")
-		&& reveal.shortcuts().isEmpty() && terminal.shortcuts().isEmpty(), "localized main menu labels and default shortcuts");
+		&& plain(powerShell.text()) == label("PowerShell", "PowerShell")
+		&& reveal.shortcuts().isEmpty() && terminal.shortcuts().isEmpty() && powerShell.shortcuts().isEmpty(),
+		"localized main menu labels and default shortcuts");
 
 	const auto address = qEnvironmentVariable("NPP_TEST_FOLDER_BUS");
 	check(address.startsWith("unix:abstract=npp-folders-") && qEnvironmentVariable("DBUS_SESSION_BUS_ADDRESS") == address,
@@ -193,6 +206,20 @@ void verify(QMainWindow &window, QTabWidget &main, QTabWidget &sub)
 	const auto expectedLog = bytes + '\0' + "1" + '\0' + "--dir=" + bytes + '\0';
 	waitFor([&] { return readBytes(qEnvironmentVariable("NPP_TEST_TERMINAL_LOG")) == expectedLog; },
 		"terminal runs in the exact containing directory and receives it as a single argument");
+	check(contextPowerShell(terminalMenu).isEnabled(), "PowerShell keeps its third position in the tab submenu");
+	terminalMenu.hide();
+	const auto shell = QFile::encodeName(qEnvironmentVariable("NPP_TEST_PWSH"));
+	const auto expectedPowerShell = bytes + '\0' + "3" + '\0' + "--dir=" + bytes + '\0' + "--" + '\0' + shell + '\0';
+	check(QFile::remove(qEnvironmentVariable("NPP_TEST_TERMINAL_LOG")), "clear the terminal recorder before PowerShell");
+	powerShell.trigger();
+	waitFor([&] { return readBytes(qEnvironmentVariable("NPP_TEST_TERMINAL_LOG")) == expectedPowerShell; },
+		"main menu PowerShell runs pwsh in a terminal with the document directory");
+	check(QFile::remove(qEnvironmentVariable("NPP_TEST_TERMINAL_LOG")), "clear the terminal recorder before the tab PowerShell action");
+	auto &powerMenu = context(sub, 0);
+	contextPowerShell(powerMenu).trigger();
+	powerMenu.hide();
+	waitFor([&] { return readBytes(qEnvironmentVariable("NPP_TEST_TERMINAL_LOG")) == expectedPowerShell; },
+		"tab PowerShell forwards to the same document command");
 
 	manager.reject = true;
 	reveal.trigger();
@@ -207,13 +234,13 @@ void verify(QMainWindow &window, QTabWidget &main, QTabWidget &sub)
 	check(QFile::rename(source, hold), "external source temporarily unavailable");
 	focus(main, 0);
 	focus(sub, 0);
-	check(!reveal.isEnabled() && !terminal.isEnabled(), "commands disabled for a named file that has disappeared");
+	check(!reveal.isEnabled() && !terminal.isEnabled() && !powerShell.isEnabled(), "commands disabled for a named file that has disappeared");
 	auto &missing = context(sub, 0);
-	check(!contextCommand(missing, false).isEnabled() && !contextCommand(missing, true).isEnabled(), "tab context actions also disabled for the missing file");
+	check(!contextCommand(missing, false).isEnabled() && !contextCommand(missing, true).isEnabled() && !contextPowerShell(missing).isEnabled(), "tab context actions also disabled for the missing file");
 	missing.hide();
 	check(QFile::rename(hold, source), "source returned with original contents");
 	command(window, IDM_FILE_NEW).trigger();
-	check(!reveal.isEnabled() && !terminal.isEnabled(), "an untitled document has no containing folder");
+	check(!reveal.isEnabled() && !terminal.isEnabled() && !powerShell.isEnabled(), "an untitled document has no containing folder");
 	command(window, IDM_FILE_CLOSE).trigger();
 	check(readBytes(source) == disk && contents(first) == disk + "unsaved" && contents(peer) == contents(first)
 		&& peer->send(SCI_GETMODIFY), "opening external helpers preserves pending edits and on-disk bytes");

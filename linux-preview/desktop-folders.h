@@ -65,12 +65,25 @@ inline QString terminalForExecutable(const QString &program)
 	return !name.isEmpty() ? name : terminalProgram(QFileInfo(QFileInfo(program).canonicalFilePath()).fileName());
 }
 
-inline bool start(const QString &name, QStringList args, const QString &directory)
+inline bool start(const QString &name, QStringList args, const QString &directory, const QString &commandToRun = {})
 {
 	const auto program = QStandardPaths::findExecutable(name);
 	if (program.isEmpty())
 		return false;
 	const auto binary = terminalForExecutable(program);
+	if (!commandToRun.isEmpty())
+	{
+		if (name == QLatin1String("xdg-terminal-exec"))
+			args << QStringLiteral("--") << commandToRun;
+		else if (name == QLatin1String("xdg-terminal"))
+			args << commandToRun;
+		else if (binary == QLatin1String("konsole"))
+			args << QStringLiteral("-e") << commandToRun;
+		else if (binary == QLatin1String("kgx") || binary == QLatin1String("gnome-terminal"))
+			args << QStringLiteral("--") << commandToRun;
+		else
+			args << QStringLiteral("-e") << commandToRun;
+	}
 	if (binary == QLatin1String("konsole"))
 	{
 		args.prepend(directory);
@@ -107,11 +120,11 @@ inline QString kdePreference(const QString &reader, const QString &key)
 }
 }
 
-inline bool openTerminal(const QString &directory)
+inline bool openTerminal(const QString &directory, const QString &commandToRun = {})
 {
-	if (directory.contains(QChar::Null) || !QFileInfo(directory).isAbsolute() || !QFileInfo(directory).isDir())
+	if (directory.contains(QChar::Null) || commandToRun.contains(QChar::Null) || !QFileInfo(directory).isAbsolute() || !QFileInfo(directory).isDir())
 		return false;
-	if (detail::start(QStringLiteral("xdg-terminal-exec"), {QStringLiteral("--dir=") + directory}, directory))
+	if (detail::start(QStringLiteral("xdg-terminal-exec"), {QStringLiteral("--dir=") + directory}, directory, commandToRun))
 		return true;
 	const auto desktops = qEnvironmentVariable("XDG_CURRENT_DESKTOP").split(':', Qt::SkipEmptyParts);
 	if (desktops.contains(QStringLiteral("KDE"), Qt::CaseInsensitive))
@@ -128,13 +141,13 @@ inline bool openTerminal(const QString &directory)
 			if (!command.isEmpty())
 			{
 				const auto program = command.takeFirst();
-				return detail::start(program, command, directory);
+				return detail::start(program, command, directory, commandToRun);
 			}
 		}
 		// D-Bus activated terminal windows may otherwise inherit the older process's cwd.
-		if (!selected.isEmpty() && detail::start(selected, {}, directory))
+		if (!selected.isEmpty() && detail::start(selected, {}, directory, commandToRun))
 			return true;
-		if (!service.isEmpty())
+		if (!service.isEmpty() && commandToRun.isEmpty())
 		{
 			const auto desktop = QStandardPaths::locate(QStandardPaths::GenericDataLocation, QStringLiteral("applications/") + service);
 			if (!desktop.isEmpty())
@@ -142,21 +155,27 @@ inline bool openTerminal(const QString &directory)
 					detail::start(QStringLiteral("gtk-launch"), {service}, directory);
 		}
 		// KDE also falls back to Konsole if its configured desktop service is no longer installed.
-		if (detail::start(QStringLiteral("konsole"), {}, directory))
+		if (detail::start(QStringLiteral("konsole"), {}, directory, commandToRun))
 			return true;
 	}
 	if (desktops.contains(QStringLiteral("GNOME"), Qt::CaseInsensitive) &&
-		(detail::start(QStringLiteral("kgx"), {}, directory) || detail::start(QStringLiteral("gnome-terminal"), {}, directory)))
+		(detail::start(QStringLiteral("kgx"), {}, directory, commandToRun) || detail::start(QStringLiteral("gnome-terminal"), {}, directory, commandToRun)))
 		return true;
 	// xdg-utils knows how to launch these desktops' configured terminals. Its generic
 	// branch only guesses an emulator from $TERM, which is often just a terminal type.
 	for (const auto *desktop : {"XFCE", "MATE", "X-Cinnamon", "LXDE", "LXQt", "Enlightenment", "Deepin"})
-		if (desktops.contains(QLatin1String(desktop), Qt::CaseInsensitive) && detail::start(QStringLiteral("xdg-terminal"), {}, directory))
+		if (desktops.contains(QLatin1String(desktop), Qt::CaseInsensitive) && detail::start(QStringLiteral("xdg-terminal"), {}, directory, commandToRun))
 			return true;
 	const auto terminal = qEnvironmentVariable("TERMINAL");
-	if (!terminal.isEmpty() && (!terminal.contains('/') || QFileInfo(terminal).isAbsolute()) && detail::start(terminal, {}, directory))
+	if (!terminal.isEmpty() && (!terminal.contains('/') || QFileInfo(terminal).isAbsolute()) && detail::start(terminal, {}, directory, commandToRun))
 		return true;
-	return detail::start(QStringLiteral("x-terminal-emulator"), {}, directory) ||
-		detail::start(QStringLiteral("xterm"), {}, directory);
+	return detail::start(QStringLiteral("x-terminal-emulator"), {}, directory, commandToRun) ||
+		detail::start(QStringLiteral("xterm"), {}, directory, commandToRun);
+}
+
+inline bool openPowerShell(const QString &directory)
+{
+	const auto shell = QStandardPaths::findExecutable(QStringLiteral("pwsh"));
+	return !shell.isEmpty() && openTerminal(directory, shell);
 }
 }

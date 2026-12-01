@@ -2120,7 +2120,7 @@ void PreviewWindow::refreshDiskActions(bool recheckViewer)
 	const QFileInfo file(path);
 	const bool exists = !path.isEmpty() && file.isFile();
 	_menus.command(IDM_FILE_DELETE)->setEnabled(exists || (!path.isEmpty() && file.isSymLink() && !file.isDir()));
-	for (int command : {IDM_FILE_OPEN_FOLDER, IDM_FILE_OPEN_CMD, IDM_FILE_CONTAININGFOLDERASWORKSPACE})
+	for (int command : {IDM_FILE_OPEN_FOLDER, IDM_FILE_OPEN_CMD, IDM_FILE_OPEN_POWERSHELL, IDM_FILE_CONTAININGFOLDERASWORKSPACE})
 		_menus.command(command)->setEnabled(exists);
 	const auto viewerPath = exists ? path : QString();
 	if (recheckViewer || viewerPath != _viewerPath)
@@ -2649,6 +2649,8 @@ void PreviewWindow::openContainingFolder(int command)
 	};
 	if (command == IDM_FILE_OPEN_FOLDER)
 		NppDesktopFolders::revealFile(path, this, failed);
+	else if (command == IDM_FILE_OPEN_POWERSHELL)
+		NppDesktopFolders::openPowerShell(directory);
 	else if (!NppDesktopFolders::openTerminal(directory))
 		failed();
 }
@@ -4137,7 +4139,7 @@ PreviewWindow::PreviewWindow(Load load, Restore restore, Save save, Search searc
 			showFileError(NppUiLanguage::commandCaption(IDM_FILE_OPEN_DEFAULT_VIEWER),
 				NppUiLanguage::port("file.viewer-open-failed").arg(error->code).arg(error->message), path);
 	})->setEnabled(false);
-	for (int command : {IDM_FILE_OPEN_FOLDER, IDM_FILE_OPEN_CMD})
+	for (int command : {IDM_FILE_OPEN_FOLDER, IDM_FILE_OPEN_CMD, IDM_FILE_OPEN_POWERSHELL})
 		onCommand(command, [this, command] { openContainingFolder(command); });
 	connect(qobject_cast<QMenu *>(_menus.command(IDM_FILE_OPEN_FOLDER)->parent()), &QMenu::aboutToShow, this, [this] { refreshDiskActions(); });
 	onCommand(IDM_FILE_SAVECOPYAS, [this] {

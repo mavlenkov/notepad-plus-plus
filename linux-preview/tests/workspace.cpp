@@ -1,5 +1,6 @@
 #include "ScintillaEditBase.h"
 #include "menuCmdID.h"
+#include "../../PowerEditor/src/WinControls/FileBrowser/fileBrowser_rc.h"
 
 #include <QAbstractButton>
 #include <QAction>
@@ -14,6 +15,7 @@
 #include <QLineEdit>
 #include <QListWidget>
 #include <QMainWindow>
+#include <QMenu>
 #include <QMessageBox>
 #include <QMimeData>
 #include <QMouseEvent>
@@ -183,6 +185,34 @@ QByteArray contents(ScintillaEditBase &page)
 	return {reinterpret_cast<const char *>(page.send(SCI_GETCHARACTERPOINTER)), page.send(SCI_GETLENGTH)};
 }
 
+QByteArray readBytes(const QString &file)
+{
+	QFile input(file);
+	return input.open(QIODevice::ReadOnly) ? input.readAll() : QByteArray();
+}
+
+void powerShellHere(QTreeWidget &tree, const QString &name, const QString &directory)
+{
+	select(tree, name);
+	key(tree, Qt::Key_Menu);
+	auto *menu = qobject_cast<QMenu *>(QApplication::activePopupWidget());
+	check(menu && menu->objectName() == "workspaceContext", "workspace keyboard context menu for PowerShell");
+	QAction *powerShell = nullptr;
+	for (auto *item : menu->actions())
+		if (item->data().toInt() == IDM_FILEBROWSER_POWERSHELLHERE)
+			powerShell = item;
+	check(powerShell && powerShell->isEnabled() && caption(*powerShell) == tr("PowerShell here", "PowerShell здесь"),
+		"localized enabled PowerShell command in the workspace menu");
+	const QString log = qEnvironmentVariable("NPP_TEST_TERMINAL_LOG");
+	check(!QFile::exists(log) || QFile::remove(log), "clear the terminal recorder before workspace PowerShell");
+	powerShell->trigger();
+	const auto bytes = QFile::encodeName(absolute(directory));
+	const auto shell = QFile::encodeName(qEnvironmentVariable("NPP_TEST_PWSH"));
+	const auto expected = bytes + '\0' + "3" + '\0' + "--dir=" + bytes + '\0' + "--" + '\0' + shell + '\0';
+	waitFor([&] { return readBytes(qEnvironmentVariable("NPP_TEST_TERMINAL_LOG")) == expected; },
+		"workspace PowerShell runs pwsh in the exact folder");
+}
+
 void verify(QMainWindow &w, QDockWidget &dock, QTreeWidget &tree, QTabWidget &tabs)
 {
 	auto &open = action(w, IDM_FILE_OPENFOLDERASWORKSPACE);
@@ -230,6 +260,9 @@ void verify(QMainWindow &w, QDockWidget &dock, QTreeWidget &tree, QTabWidget &ta
 	auto &root = row(tree, project);
 	check(root.childCount() >= 3 && root.child(0)->data(0, Qt::UserRole + 1).toBool() &&
 		find(tree, project + "/.editorconfig") && !find(tree, project + QStringLiteral("/.скрытая")), "directories first, dotfile visible, hidden directory omitted");
+
+	powerShellHere(tree, src, src);
+	powerShellHere(tree, source, sensors);
 
 	select(tree, sensors);
 	key(tree, Qt::Key_Return);

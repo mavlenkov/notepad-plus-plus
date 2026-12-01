@@ -193,7 +193,6 @@ private:
 			}
 			auto *action = _context->addAction(menuLabel(id));
 			action->setData(id);
-			action->setEnabled(id != IDM_FILEBROWSER_POWERSHELLHERE);
 			connect(action, &QAction::triggered, this, [this, id, path, folder] { execute(id, path, folder); });
 		}
 		_context->popup(global);
@@ -211,6 +210,12 @@ private:
 			case IDM_FILEBROWSER_SHELLEXECUTE: NppDefaultViewer::open(path, NppDefaultViewer::Source::Workspace); break;
 			case IDM_FILEBROWSER_COPYPATH: QApplication::clipboard()->setText(path); break;
 			case IDM_FILEBROWSER_COPYFILENAME: QApplication::clipboard()->setText(QFileInfo(path).fileName()); break;
+			case IDM_FILEBROWSER_POWERSHELLHERE:
+			{
+				const QString directory = folder ? path : QFileInfo(path).absolutePath();
+				NppDesktopFolders::openPowerShell(directory);
+				break;
+			}
 			case IDM_FILEBROWSER_EXPLORERHERE:
 			case IDM_FILEBROWSER_CMDHERE:
 			{

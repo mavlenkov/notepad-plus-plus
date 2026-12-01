@@ -94,19 +94,22 @@ def exercise(root, env):
                 terminal = bin_dir / "xdg-terminal-exec"
                 terminal.write_text('#!/bin/sh\nprintf "%s\\0" "$PWD" "$#" "$@" > "$NPP_TEST_TERMINAL_LOG"\n')
                 terminal.chmod(0o700)
+                pwsh = bin_dir / "pwsh"
+                pwsh.write_text("#!/bin/sh\nexit 0\n")
+                pwsh.chmod(0o700)
                 logfile = p.directory / "terminal.log"
                 p.env.update(DBUS_SESSION_BUS_ADDRESS=address, NPP_TEST_FOLDER_BUS=address, NPP_UI_LANGUAGE=language,
                              NPP_TEST_FILE_URI=named.as_uri(), NPP_TEST_LEFT_URI=left.as_uri(), NPP_TEST_TERMINAL_LOG=str(logfile),
-                             PATH=str(bin_dir), TERMINAL=str(terminal))
+                             NPP_TEST_PWSH=str(pwsh), PATH=str(bin_dir), TERMINAL=str(terminal))
                 p.run("desktop-folders", "-openSession", str(xml))
                 assert named.read_bytes() == BODY and left.read_text() == LEFT and right.read_text() == RIGHT
-                assert logfile.read_bytes().split(b'\0') == [os.fsencode(named.parent), b"1", os.fsencode("--dir=" + str(named.parent)), b""]
+                assert logfile.read_bytes().split(b'\0') == [os.fsencode(named.parent), b"3", os.fsencode("--dir=" + str(named.parent)), b"--", os.fsencode(pwsh), b""]
                 records = ET.parse(p.session / "session.xml").findall("./Session/*/File")
                 clones = [f for f in records if f.get("filename") == str(named)]
                 assert len(clones) == 2 and clones[0].get("linuxId") == clones[1].get("linuxId")
                 ref = clones[0].get("backupFilePath")
                 assert ref and (p.session / ref).read_bytes() == BODY + b"unsaved"
-                print(f"PASS {language}: native menu and secondary tab, encoded file URI, private DBus error and missing-service fallback, terminal directory, disabled commands and unchanged disk bytes", flush=True)
+                print(f"PASS {language}: native menu and secondary tab, encoded file URI, private DBus error and missing-service fallback, terminal and PowerShell directories, disabled commands and unchanged disk bytes", flush=True)
                 if language == "russian":
                     check_kde_terminals(p, named, terminal, logfile)
         finally:
