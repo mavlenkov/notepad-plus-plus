@@ -46,16 +46,19 @@
 #include <QMenuBar>
 #include <QMessageBox>
 #include <QPointer>
+#include <QProcess>
 #include <QPushButton>
 #include <QRegularExpressionValidator>
 #include <QSaveFile>
 #include <QScreen>
+#include <QScopeGuard>
 #include <QScopedValueRollback>
 #include <QSet>
 #include <QSettings>
 #include <QSignalBlocker>
 #include <QSpinBox>
 #include <QStackedWidget>
+#include <QStandardPaths>
 #include <QStatusBar>
 #include <QTimer>
 #include <QUrl>
@@ -548,6 +551,11 @@ QString fileKey(const QString &path)
 	return parent.isEmpty() ? QDir::cleanPath(file.absoluteFilePath()) : QDir(parent).filePath(file.fileName());
 }
 
+bool isTrashableFile(const QString &path, const struct stat &info)
+{
+	return S_ISREG(info.st_mode) || (S_ISLNK(info.st_mode) && !QFileInfo(path).isDir());
+}
+
 bool confirmFileChange(QMessageBox &dialog, QMessageBox::StandardButton defaultButton = QMessageBox::No,
 	QMessageBox::StandardButton escapeButton = QMessageBox::No)
 {
@@ -557,7 +565,7 @@ bool confirmFileChange(QMessageBox &dialog, QMessageBox::StandardButton defaultB
 	dialog.setEscapeButton(escapeButton);
 #if QT_VERSION >= QT_VERSION_CHECK(6, 6, 0)
 	dialog.setOption(QMessageBox::Option::DontUseNativeDialog);
-	return dialog.exec() == QMessageBox::Yes;
+	dialog.exec();
 #else
 	// Older Qt selects the widget implementation at show time. Restore the application setting
 	// before entering the event loop so other dialogs keep their native behavior.
@@ -570,8 +578,8 @@ bool confirmFileChange(QMessageBox &dialog, QMessageBox::StandardButton defaultB
 	QCoreApplication::setAttribute(Qt::AA_DontUseNativeDialogs, original);
 	if (dialog.isVisible())
 		loop.exec(QEventLoop::DialogExec);
-	return dialog.result() == QMessageBox::Yes;
 #endif
+	return dialog.result() == QMessageBox::Yes || dialog.result() == QMessageBox::Ok;
 }
 
 class PreviewWindow final : public QMainWindow
@@ -695,6 +703,7 @@ private:
 	bool saveAs(DocumentPage *page);
 	bool writeFile(DocumentPage *page, const QString &path, bool copy = false);
 	void renameDocument();
+	void trashDocument();
 	bool mayClose(DocumentPage *page, CloseChoice *remaining = nullptr);
 	void closeGroup(int command);
 	void closePages(const QList<DocumentPage *> &targets, bool allOrCancel);
@@ -708,7 +717,7 @@ private:
 	void showMonitorError(DocumentPage *page, const char *error);
 	void queueFileCheck(bool applicationActivated = false);
 	void checkDocument(DocumentPage *page);
-	void refreshAbsentReload();
+	void refreshDiskActions();
 	QFileSystemWatcher _absentDirectory;
 	void updateReadOnlyActions(DocumentPage *page);
 	void applyReadOnly(DocumentPage *page);
@@ -722,7 +731,7 @@ private:
 	bool _syncZoom = false;
 	void setViewZoom(DocumentTabs *view, int zoom);
 	bool closeTab(int index);
-	void removePage(DocumentPage *page);
+	void removePage(DocumentPage *page, bool rememberFile = true);
 	QString sessionDirectory() const { return QFileInfo(_preferences.fileName()).dir().filePath(QStringLiteral("session")); }
 	void confirmRecoveredSession(const QString &diagnostic);
 	void configureBackupTimer();
@@ -1083,7 +1092,7 @@ void PreviewWindow::updateActiveInfo(DocumentPage *page)
 	queueDocumentListRefresh();
 	_sessionChanged = true;
 	updateWindowTitle(page);
-	refreshAbsentReload();
+	refreshDiskActions();
 	for (int id : Languages::commands())
 		_menus.command(id)->setChecked(id == page->doc->language);
 	_editorStatus->setDocument(*page, Languages::description(page->doc->language), static_cast<unsigned>(page->doc->info.encoding),
@@ -1727,7 +1736,7 @@ void PreviewWindow::openPaths(const QStringList &paths, bool monitorExisting)
 void PreviewWindow::reloadFile()
 {
 	auto *page = currentDocument();
-	refreshAbsentReload();
+	refreshDiskActions();
 	if (page->doc->source != Source::File || (page->doc->unavailable && !page->doc->availableForReload))
 		return;
 	if (page->isDirty())
@@ -1958,9 +1967,11 @@ bool PreviewWindow::reloadDocument(DocumentPage *page, const NppFileStatus::Obse
 	return true;
 }
 
-void PreviewWindow::refreshAbsentReload()
+void PreviewWindow::refreshDiskActions()
 {
 	auto *page = currentDocument();
+	const auto path = page && page->doc->source == Source::File ? page->doc->path : QString();
+	_menus.command(IDM_FILE_DELETE)->setEnabled(!path.isEmpty() && isTrashableFile(path, NppFileStatus::inspectEntry(path).info));
 	const QString previous = _absentDirectory.directories().value(0);
 	QString directory;
 	if (page && page->doc->unavailable)
@@ -2001,7 +2012,7 @@ void PreviewWindow::queueFileCheck(bool applicationActivated)
 		_fileCheckQueued = false;
 		const bool activated = std::exchange(_applicationActivated, false);
 		if (activated)
-			refreshAbsentReload();
+			refreshDiskActions();
 		const auto scope = NppFileDetection::scope(_preferences);
 		if (_restoring || _checkingFiles || !isVisible() || scope == NppFileDetection::Scope::Disabled ||
 			(!activated && scope == NppFileDetection::Scope::All))
@@ -2383,7 +2394,7 @@ void PreviewWindow::renameDocument()
 		return;
 	}
 
-	const auto approved = NppFileRename::inspect(target);
+	const auto approved = NppFileStatus::inspectEntry(target);
 	if (approved.error)
 	{
 		showFileError(errorTitle, QString::fromLocal8Bit(std::strerror(approved.error)), target);
@@ -2437,6 +2448,61 @@ void PreviewWindow::renameDocument()
 	updateCaption(page, page->isDirty());
 	updateActiveInfo(page);
 	_retirePrevious = true;
+	periodicSnapshot();
+}
+
+void PreviewWindow::trashDocument()
+{
+	QPointer<DocumentPage> page = currentDocument();
+	if (!page || page->doc->source != Source::File)
+		return;
+	const QString path = page->doc->path;
+	// Pin the selected entry while the dialog is open. An active log may receive more bytes.
+	const int fd = ::open(QFile::encodeName(path).constData(), O_PATH | O_NOFOLLOW | O_CLOEXEC);
+	const auto closeEntry = qScopeGuard([fd] { if (fd >= 0) ::close(fd); });
+	struct stat approved{};
+	if (fd < 0 || ::fstat(fd, &approved) != 0 || !isTrashableFile(path, approved))
+	{
+		refreshDiskActions();
+		return;
+	}
+	QMessageBox question(QMessageBox::Question, NppUiLanguage::message("DoDeleteOrNot", "title"),
+		NppUiLanguage::message("DoDeleteOrNot", "message").replace("$STR_REPLACE$", path), QMessageBox::Ok | QMessageBox::Cancel, this);
+	if (!confirmFileChange(question, QMessageBox::Ok, QMessageBox::Cancel) || !page || !tabsFor(page) || page->doc->path != path)
+		return;
+
+	const auto failed = [&](const QString &reason) {
+		showFileError(NppUiLanguage::message("DeleteFileFailed", "title"), NppUiLanguage::message("DeleteFileFailed", "message"),
+			reason.isEmpty() ? path : path + '\n' + reason);
+		refreshDiskActions();
+	};
+	const auto entry = NppFileStatus::inspectEntry(path);
+	if (!isTrashableFile(path, entry.info) || entry.info.st_dev != approved.st_dev || entry.info.st_ino != approved.st_ino)
+	{
+		failed(NppUiLanguage::port("file.changed-on-disk"));
+		return;
+	}
+	const auto gio = QStandardPaths::findExecutable("gio");
+	if (gio.isEmpty())
+	{
+		failed(NppUiLanguage::port("file.trash-needs-gio"));
+		return;
+	}
+	// GIO moves the directory entry and records its original name in the desktop trash.
+	QProcess process;
+	process.setStandardInputFile(QProcess::nullDevice());
+	process.start(gio, {"trash", "--", path}, QIODevice::ReadOnly);
+	if (!process.waitForFinished(-1) || process.exitStatus() != QProcess::NormalExit || process.exitCode() != 0)
+	{
+		const auto diagnostic = QString::fromLocal8Bit(process.readAllStandardError()).trimmed();
+		failed(diagnostic.isEmpty() ? process.errorString() : diagnostic);
+		return;
+	}
+	if (auto *peer = peerIn(page, otherView(tabsFor(page))))
+		removePage(peer, false);
+	removePage(page, false);
+	normalizeViews();
+	activatePage(currentDocument());
 	periodicSnapshot();
 }
 
@@ -2563,7 +2629,7 @@ bool PreviewWindow::mayClose(DocumentPage *page, CloseChoice *remaining)
 	return dialog.clickedButton() == discard;
 }
 
-void PreviewWindow::removePage(DocumentPage *page)
+void PreviewWindow::removePage(DocumentPage *page, bool rememberFile)
 {
 	if (page->doc->monitoring)
 		setMonitoring(page, false);
@@ -2574,7 +2640,8 @@ void PreviewWindow::removePage(DocumentPage *page)
 	{
 		if (!page->isUnchangedEmptyDraft())
 			_retirePrevious = true;
-		_recentFiles->closed(page->doc->path);
+		if (rememberFile)
+			_recentFiles->closed(page->doc->path);
 	}
 	view->removeDocument(page);
 	queueDocumentListRefresh();
@@ -3533,6 +3600,7 @@ PreviewWindow::PreviewWindow(Load load, Restore restore, Save save, Search searc
 	_saveAction = onCommand(IDM_FILE_SAVE, [this] { saveDocument(currentDocument()); });
 	onCommand(IDM_FILE_SAVEAS, [this] { saveAs(currentDocument()); });
 	onCommand(IDM_FILE_RENAME, &PreviewWindow::renameDocument);
+	onCommand(IDM_FILE_DELETE, &PreviewWindow::trashDocument);
 	onCommand(IDM_FILE_SAVECOPYAS, [this] {
 		auto *page = currentDocument();
 		const auto path = QFileDialog::getSaveFileName(this, NppUiLanguage::commandCaption(IDM_FILE_SAVECOPYAS), page->suggestedPath());
@@ -3554,8 +3622,8 @@ PreviewWindow::PreviewWindow(Load load, Restore restore, Save save, Search searc
 	_saveAllAction = onCommand(IDM_FILE_SAVEALL, &PreviewWindow::saveAll);
 	onCommand(IDM_FILE_CLOSE, [this] { closeTab(_tabs->currentIndex()); });
 	auto *reload = onCommand(IDM_FILE_RELOAD, &PreviewWindow::reloadFile);
-	connect(qobject_cast<QMenu *>(reload->parent()), &QMenu::aboutToShow, this, &PreviewWindow::refreshAbsentReload);
-	connect(&_absentDirectory, &QFileSystemWatcher::directoryChanged, this, &PreviewWindow::refreshAbsentReload);
+	connect(qobject_cast<QMenu *>(reload->parent()), &QMenu::aboutToShow, this, &PreviewWindow::refreshDiskActions);
+	connect(&_absentDirectory, &QFileSystemWatcher::directoryChanged, this, &PreviewWindow::refreshDiskActions);
 	for (int id : {IDM_FILE_CLOSEALL, IDM_FILE_CLOSEALL_BUT_CURRENT, IDM_FILE_CLOSEALL_TOLEFT,
 		IDM_FILE_CLOSEALL_TORIGHT, IDM_FILE_CLOSEALL_UNCHANGED, IDM_FILE_CLOSEALL_BUT_PINNED})
 		onCommand(id, [this, id] { closeGroup(id); });
@@ -3590,7 +3658,7 @@ PreviewWindow::PreviewWindow(Load load, Restore restore, Save save, Search searc
 		onCommand(id, [this, id] { NppBookmarks::execute(*currentDocument(), id); });
 	addTabMenu();
 	for (auto *view : _views)
-		new TabContext(*view, _menus);
+		connect(new TabContext(*view, _menus), &QMenu::aboutToShow, this, &PreviewWindow::refreshDiskActions);
 	addDocumentListPanel();
 	_recentFiles = new RecentFiles(_menus, _preferences, [this](const QStringList &paths) { openPaths(paths); });
 	addLanguageActions();

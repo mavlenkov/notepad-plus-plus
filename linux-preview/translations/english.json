@@ -20,6 +20,7 @@
   "file.saved": "File saved",
   "file.saved-count": "Saved %1 of %2",
   "file.saved-language-error": "File saved. Could not switch syntax highlighting.",
+  "file.trash-needs-gio": "Moving files to the desktop trash requires the gio command.",
   "io.backup-utf8": "The backup contains invalid UTF-8.",
   "io.buffer-utf8": "The document contains invalid UTF-8 bytes.",
   "io.create-document": "Could not create the document in the editor.",

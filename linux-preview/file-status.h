@@ -13,6 +13,30 @@ namespace NppFileStatus
 {
 enum class State { Present, Missing, Inaccessible };
 
+struct Entry
+{
+	struct stat info{};
+	int error = 0;
+	bool exists() const { return info.st_mode != 0; }
+};
+
+// File commands act on the directory entry itself, including a dangling symbolic link.
+inline Entry inspectEntry(const QString &path)
+{
+	Entry entry;
+	if (path.isEmpty() || path.contains(QChar::Null))
+		entry.error = EINVAL;
+	else if (::lstat(QFile::encodeName(path).constData(), &entry.info) < 0)
+	{
+		const int error = errno;
+		entry.info = {};
+		entry.error = error == ENOENT ? 0 : error;
+	}
+	else if (!S_ISREG(entry.info.st_mode) && !S_ISLNK(entry.info.st_mode))
+		entry.error = S_ISDIR(entry.info.st_mode) ? EISDIR : EINVAL;
+	return entry;
+}
+
 struct Observation
 {
 	State state = State::Inaccessible;

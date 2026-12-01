@@ -13,28 +13,10 @@
 
 namespace NppFileRename
 {
-struct Entry
-{
-	struct stat info{};
-	int error = 0;
-	bool exists() const { return info.st_mode != 0; }
-};
-
-// The approval concerns the directory entry itself, including a dangling symlink.
+using NppFileStatus::Entry;
 inline Entry inspect(const QString &path)
 {
-	Entry entry;
-	if (path.isEmpty() || path.contains(QChar::Null))
-		entry.error = EINVAL;
-	else if (::lstat(QFile::encodeName(path).constData(), &entry.info) < 0)
-	{
-		const int error = errno;
-		entry.info = {};
-		entry.error = error == ENOENT ? 0 : error;
-	}
-	else if (!S_ISREG(entry.info.st_mode) && !S_ISLNK(entry.info.st_mode))
-		entry.error = S_ISDIR(entry.info.st_mode) ? EISDIR : EINVAL;
-	return entry;
+	return NppFileStatus::inspectEntry(path);
 }
 
 struct Result
