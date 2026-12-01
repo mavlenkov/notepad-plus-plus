@@ -129,6 +129,7 @@ void verify(QDialog &dialog)
 		{"Scintillas2", {6521, 6522, 6523}},
 		{"Highlighting", {6351, 6352, 6353}},
 		{"Backup", {6817, 6309, 6818, 6819, 6821, 6822}},
+		{"MultiInstance", {6181, 6182, 6183, 6184}},
 		{"MISC", {6361}},
 	};
 	auto *list = dialog.findChild<QListWidget *>();
@@ -167,7 +168,7 @@ void verify(QDialog &dialog)
 				qPrintable(captions.join(" | ")), qPrintable(actual.join(" | ")));
 	}
 	close->click();
-	std::printf("PASS %s visible controls on all six Preferences pages\n", qPrintable(language));
+	std::printf("PASS %s visible controls on all Preferences pages\n", qPrintable(language));
 }
 
 void schedule()

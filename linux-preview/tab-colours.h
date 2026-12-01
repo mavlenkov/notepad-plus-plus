@@ -25,6 +25,11 @@ public:
 		return value.isValid() ? value.toInt() : -1;
 	}
 
+	static QColor background(const QTabBar &bar, int id)
+	{
+		return id >= 0 && id < 5 ? QColor::fromRgb(themeFor(bar).backgrounds[id]) : QColor();
+	}
+
 	void drawControl(ControlElement element, const QStyleOption *option, QPainter *painter, const QWidget *widget) const override
 	{
 		const auto *tab = qstyleoption_cast<const QStyleOptionTab *>(option);
@@ -33,7 +38,7 @@ public:
 			QProxyStyle::drawControl(element, option, painter, widget);
 			return;
 		}
-		const auto &theme = currentTheme();
+		const auto &theme = themeFor(_bar);
 		const int id = colourId(_bar, tab->tabIndex);
 		const bool coloured = id >= 0 && id < 5;
 		if (tab->state & State_Selected)
@@ -77,18 +82,18 @@ private:
 	UpstreamMenu &_menus;
 
 	bool dark() const { return _bar.palette().color(QPalette::Base).lightness() < 128; }
-	const Theme &currentTheme() const
+	static const Theme &themeFor(const QTabBar &bar)
 	{
 		static constexpr Theme themes[]{
 #include "tab-colours.inc"
 		};
-		return themes[dark()];
+		return themes[bar.palette().color(QPalette::Base).lightness() < 128];
 	}
 
 	QColor swatch(int id) const
 	{
 		// Notepad++ computes menu swatches and the selected tab stripe in Win32 HLS units (0..240).
-		const auto base = QColor::fromRgb(currentTheme().backgrounds[id]);
+		const auto base = background(_bar, id);
 		const auto saturation = std::min(240, qRound(base.hslSaturationF() * 240) + (dark() ? 100 : 30));
 		return QColor::fromHslF(base.hslHueF(), saturation / 240.0f, (dark() ? 146 : 140) / 240.0f);
 	}

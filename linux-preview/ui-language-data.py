@@ -68,6 +68,9 @@ def catalog(root):
 
     for node in root.findall("Dialog/*"):
         read_dialog(node, node.tag)
+    for section in ("ClipboardHistory", "DocList", "WindowsDlg"):
+        for node in root.findall(section + "/*"):
+            put(f"panel/{section}/{node.tag}", node.get("name"))
     for node in root.findall("MiscStrings/*"):
         put("misc/" + node.tag, node.get("value"))
     for node in root.findall("MessageBox/*"):

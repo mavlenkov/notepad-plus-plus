@@ -22,6 +22,9 @@ python3 "$preview/tests/startup.py"
 "$preview/tests/documents.sh" mark-styles
 "$preview/tests/documents.sh" find-in-tabs
 "$preview/tests/documents.sh" file-history
+"$preview/tests/documents.sh" document-list
+"$preview/tests/documents.sh" clipboard-history
+"$preview/tests/documents.sh" dock-layout
 "$preview/tests/documents.sh" tab-context
 "$preview/tests/documents.sh" manual-session
 python3 "$preview/tests/sessions.py"

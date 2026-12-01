@@ -127,6 +127,11 @@ inline QString misc(const char *key, const QString &fallback = {})
 	return catalog().lookup(QStringLiteral("misc/") + key, fallback);
 }
 
+inline QString panel(const char *section, const char *key)
+{
+	return catalog().lookup(QStringLiteral("panel/") + section + '/' + key, {});
+}
+
 inline QString message(const char *key, const char *name, const QString &fallback = {})
 {
 	return catalog().lookup(QStringLiteral("message/") + key + '/' + name, fallback);

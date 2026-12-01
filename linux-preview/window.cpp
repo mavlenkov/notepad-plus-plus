@@ -51,8 +51,10 @@
 #include <QVBoxLayout>
 
 #include "bookmarks.h"
+#include "clipboard-history.h"
 #include "column-dialog.h"
 #include "document-tabs.h"
+#include "document-list.h"
 #include "editor-splitter.h"
 #include "edit-commands.h"
 #include "editor-status.h"
@@ -177,6 +179,9 @@ constexpr auto columnToMultiEditKey = "Editing/columnSel2MultiEdit";
 constexpr auto rememberSession = "Backup/RememberSession";
 constexpr auto periodicBackup = "Backup/Snapshot";
 constexpr auto backupInterval = "Backup/IntervalSeconds";
+constexpr auto dockLayout = "Panels/Layout";
+constexpr auto keepDocumentList = "Panels/KeepDocumentList";
+constexpr auto keepClipboardHistory = "Panels/KeepClipboardHistory";
 
 QString diskStamp(const QString &path)
 {
@@ -422,6 +427,8 @@ private:
 	CollectStats _stats;
 	NppLineSort::Sort _sort;
 	SearchResults *_results;
+	DocumentList *_documentList = nullptr;
+	QTimer _documentListRefresh;
 	ViewOptions *_viewOptions;
 	UpstreamMenu _menus;
 	RecentFiles *_recentFiles;
@@ -433,6 +440,7 @@ private:
 	int _preferencePage = -1;
 	NppNavigation *_navigation = nullptr;
 	ColumnDialog *_columnDialog = nullptr;
+	ClipboardHistory *_clipboardHistory;
 	EditorStatus *_editorStatus;
 	QAction *_saveAction;
 	QAction *_saveAllAction;
@@ -482,6 +490,10 @@ private:
 	void addTabMenu();
 	void setTabColour(DocumentPage *page, int colour);
 	void addDocumentList(QMenu *menu, bool numbered);
+	void addDocumentListPanel();
+	void showWithDockLayout(bool noSession);
+	void refreshDocumentList();
+	void queueDocumentListRefresh();
 	void addLanguageActions();
 	QWidget *multiEditingPage(QWidget *parent);
 	void addPreferencesMenu();
@@ -498,6 +510,7 @@ private:
 	bool writeFile(DocumentPage *page, const QString &path, bool copy = false);
 	bool mayClose(DocumentPage *page, CloseChoice *remaining = nullptr);
 	void closeGroup(int command);
+	void closePages(const QList<DocumentPage *> &targets, bool allOrCancel);
 	void reloadFile();
 	void updateReadOnlyActions(DocumentPage *page);
 	void updateEditActions();
@@ -687,6 +700,7 @@ void PreviewWindow::updatePosition(const DocumentPage *page)
 
 void PreviewWindow::updateCaption(DocumentPage *page, bool dirty)
 {
+	queueDocumentListRefresh();
 	auto label = page->name();
 	label.replace('&', "&&"); // QTabBar treats a single ampersand as a mnemonic.
 	if (dirty)
@@ -705,6 +719,7 @@ void PreviewWindow::updateCaption(DocumentPage *page, bool dirty)
 
 void PreviewWindow::updateActiveInfo(DocumentPage *page)
 {
+	queueDocumentListRefresh();
 	_sessionChanged = true;
 	setWindowFilePath(page->doc->path);
 	auto title = page->doc->source == Source::File ? QDir::toNativeSeparators(page->doc->path) : page->name();
@@ -872,6 +887,7 @@ bool PreviewWindow::startSession(bool bypass, bool demo)
 		SessionStore::Snapshot state;
 		QString message;
 		const auto status = _session->open(state, message);
+		showWithDockLayout(status == SessionStore::Status::Busy);
 		_restoring = true;
 		const bool remember = _preferences.value(rememberSession, true).toBool();
 		if (remember && (status == SessionStore::Status::Loaded || status == SessionStore::Status::Recovered))
@@ -930,6 +946,8 @@ bool PreviewWindow::startSession(bool bypass, bool demo)
 			statusBar()->showMessage(message);
 		configureBackupTimer();
 	}
+	else
+		showWithDockLayout(true);
 	return _tabs->count() || addDocument(demo ? Source::Example : Source::Untitled);
 }
 
@@ -1310,7 +1328,8 @@ void PreviewWindow::addPreferencesMenu()
 		dialog.setWindowTitle(NppUiLanguage::attribute("Preference", "title", "Preferences"));
 		auto *layout = new QGridLayout(&dialog);
 		auto *categories = new QListWidget(&dialog);
-		for (const char *section : {"Preference/Global", "Preference/Tabbar", "Preference/Scintillas2", "Preference/Highlighting", "Preference/Backup", "Preference/MISC"})
+		for (const char *section : {"Preference/Global", "Preference/Tabbar", "Preference/Scintillas2", "Preference/Highlighting",
+			"Preference/Backup", "Preference/MultiInstance", "Preference/MISC"})
 			categories->addItem(NppUiLanguage::attribute(section, "title"));
 		categories->setMaximumWidth(190);
 		layout->addWidget(categories, 0, 0);
@@ -1390,6 +1409,24 @@ void PreviewWindow::addPreferencesMenu()
 			configureBackupTimer();
 		});
 		pages->addWidget(backup);
+		auto *instances = new QWidget(pages);
+		auto *instanceLayout = new QVBoxLayout(instances);
+		const auto panelLabel = [](int id) { return NppUiLanguage::dialog("Preference/MultiInstance", id); };
+		auto *panels = new QGroupBox(panelLabel(IDC_PANEL_IGNORESESSION_GB_STATIC), instances);
+		auto *panelLayout = new QVBoxLayout(panels);
+		auto *description = new QLabel(panelLabel(IDD_STATIC_PANELSTATE_DESCRIPTION), panels);
+		description->setWordWrap(true);
+		panelLayout->addWidget(description);
+		for (const auto &[id, key] : {std::pair{IDC_CHECK_CLIPBOARDHISTORY, keepClipboardHistory}, std::pair{IDC_CHECK_DOCLIST, keepDocumentList}})
+		{
+			auto *box = new QCheckBox(panelLabel(id), panels);
+			box->setChecked(_preferences.value(key, false).toBool());
+			connect(box, &QCheckBox::toggled, &dialog, [this, key](bool checked) { _preferences.setValue(key, checked); });
+			panelLayout->addWidget(box);
+		}
+		instanceLayout->addWidget(panels);
+		instanceLayout->addStretch();
+		pages->addWidget(instances);
 		auto *misc = new QWidget(pages);
 		auto *miscLayout = new QVBoxLayout(misc);
 		auto *confirm = new QCheckBox(NppUiLanguage::dialog("Preference/MISC", IDC_CHECK_SAVEALLCONFIRM), misc);
@@ -1571,6 +1608,7 @@ void PreviewWindow::removePage(DocumentPage *page)
 		_recentFiles->closed(page->doc->path);
 	}
 	view->removeDocument(page);
+	queueDocumentListRefresh();
 	updateSaveActions();
 	page->deleteLater();
 	queueSnapshot();
@@ -1611,6 +1649,11 @@ void PreviewWindow::closeGroup(int command)
 	if (command == IDM_FILE_CLOSEALL_TOLEFT || command == IDM_FILE_CLOSEALL_TORIGHT || command == IDM_FILE_CLOSEALL_UNCHANGED
 		|| command == IDM_FILE_CLOSEALL_BUT_PINNED)
 		std::reverse(targets.begin(), targets.end());
+	closePages(targets, command == IDM_FILE_CLOSEALL);
+}
+
+void PreviewWindow::closePages(const QList<DocumentPage *> &targets, bool allOrCancel)
+{
 	QSet<DocumentState *> dirty;
 	for (auto *page : targets)
 	{
@@ -1625,13 +1668,13 @@ void PreviewWindow::closeGroup(int command)
 		auto *peer = peerIn(page, otherView(tabsFor(page)));
 		if ((!peer || ready.contains(peer)) && !mayClose(page, dirty.size() > 1 ? &remaining : nullptr))
 		{
-			if (command == IDM_FILE_CLOSEALL)
+			if (allOrCancel)
 				return;
 			break;
 		}
 		ready.append(page);
 	}
-	if (command == IDM_FILE_CLOSEALL)
+	if (allOrCancel)
 		std::reverse(ready.begin(), ready.end());
 	for (auto *page : ready)
 		removePage(page);
@@ -1666,6 +1709,7 @@ void PreviewWindow::closeEvent(QCloseEvent *event)
 		if (snapshot(true, error))
 		{
 			_backupTimer.stop();
+			_preferences.setValue(dockLayout, saveState());
 			event->accept();
 			return;
 		}
@@ -1701,6 +1745,8 @@ void PreviewWindow::closeEvent(QCloseEvent *event)
 			_recentFiles->closed((*it)->doc->path);
 	}
 	_backupTimer.stop();
+	if (ownsSession)
+		_preferences.setValue(dockLayout, saveState());
 	event->accept();
 }
 
@@ -1726,6 +1772,21 @@ void PreviewWindow::addEditMenu()
 	action(IDM_EDIT_PASTE, SCI_PASTE);
 	action(IDM_EDIT_DELETE, SCI_CLEAR);
 	action(IDM_EDIT_SELECTALL, SCI_SELECTALL);
+	_clipboardHistory = new ClipboardHistory(this, [this] { return currentDocument(); });
+	addDockWidget(Qt::RightDockWidgetArea, _clipboardHistory);
+	_clipboardHistory->hide();
+	auto *history = onCommand(IDM_EDIT_CLIPBOARDHISTORY_PANEL, [this](bool show) {
+		_clipboardHistory->setVisible(show);
+		if (show)
+		{
+			_clipboardHistory->raise();
+			_clipboardHistory->setFocus();
+		}
+		else if (auto *editor = currentDocument())
+			editor->setFocus();
+	});
+	history->setCheckable(true);
+	connect(_clipboardHistory->toggleViewAction(), &QAction::toggled, history, &QAction::setChecked);
 	for (int id : {IDM_EDIT_BEGINENDSELECT, IDM_EDIT_BEGINENDSELECT_COLUMNMODE})
 		onCommand(id, [this, id] {
 			_beginEnd[_tabs == _views[1]].toggle(*currentDocument(), id);
@@ -1835,6 +1896,92 @@ void PreviewWindow::setViewZoom(DocumentTabs *view, int zoom)
 		if (page->send(SCI_GETZOOM) != zoom)
 			page->send(SCI_SETZOOM, zoom);
 	}
+}
+
+void PreviewWindow::queueDocumentListRefresh()
+{
+	if (_documentList && _documentList->isVisible() && !_documentListRefresh.isActive())
+		_documentListRefresh.start();
+}
+
+void PreviewWindow::refreshDocumentList()
+{
+	QList<DocumentList::Entry> entries;
+	for (int group = 0; group < 2; ++group)
+	{
+		const auto *view = _views[group];
+		const auto *bar = view->tabBar();
+		for (int i = 0; i < view->count(); ++i)
+			if (auto *page = static_cast<DocumentPage *>(view->widget(i)))
+				entries.append({page, group, page->name(), page->doc->path, view->tabIcon(i),
+					TabColours::background(*bar, TabColours::colourId(*bar, i))});
+	}
+	_documentList->refresh(entries, currentDocument());
+}
+
+void PreviewWindow::addDocumentListPanel()
+{
+	_documentList = new DocumentList(this, _preferences,
+		[this](QWidget *page) { activatePage(static_cast<DocumentPage *>(page)); },
+		[this](const QList<QWidget *> &rows) {
+			QList<DocumentPage *> targets;
+			for (auto *row : rows)
+			{
+				auto *page = static_cast<DocumentPage *>(row);
+				if (tabsFor(page))
+					targets.append(page);
+			}
+			if (targets.isEmpty() || (targets.size() == 1 && targets.first()->isUnchangedEmptyDraft() && allPages().size() == 1))
+				return;
+			closePages(targets, false);
+		},
+		[this](QWidget *row, const QPoint &at) {
+			auto *page = static_cast<DocumentPage *>(row);
+			if (auto *view = tabsFor(page))
+			{
+				activatePage(page);
+				view->findChild<QMenu *>("tabContext")->popup(at);
+			}
+		},
+		[this] { addDocument(Source::Untitled); });
+	addDockWidget(Qt::LeftDockWidgetArea, _documentList);
+	_documentList->hide();
+	_documentListRefresh.setSingleShot(true);
+	connect(&_documentListRefresh, &QTimer::timeout, this, &PreviewWindow::refreshDocumentList);
+	connect(_documentList, &QDockWidget::visibilityChanged, this, [this](bool visible) {
+		if (visible)
+			refreshDocumentList();
+	});
+	auto *toggle = onCommand(IDM_VIEW_DOCLIST, [this](bool checked) {
+		_documentList->setVisible(checked);
+		if (checked)
+			_documentList->raise();
+	});
+	toggle->setCheckable(true);
+	connect(_documentList->toggleViewAction(), &QAction::toggled, toggle, &QAction::setChecked);
+	// Upstream exposes this separate focus command in the shortcut mapper, with no default binding.
+	auto *focus = new QAction(NppUiLanguage::dialog("ShortcutMapper/MainCommandNames", IDM_VIEW_SWITCHTO_DOCLIST), this);
+	focus->setData(IDM_VIEW_SWITCHTO_DOCLIST);
+	addAction(focus);
+	connect(focus, &QAction::triggered, _documentList, &DocumentList::focusList);
+}
+
+void PreviewWindow::showWithDockLayout(bool noSession)
+{
+	const auto state = _preferences.value(dockLayout).toByteArray();
+	if (!state.isEmpty() && restoreState(state))
+	{
+		// Results belong to the current search, not to a saved window layout.
+		_results->hide();
+		if (noSession)
+		{
+			if (!_preferences.value(keepDocumentList, false).toBool())
+				_documentList->hide();
+			if (!_preferences.value(keepClipboardHistory, false).toBool())
+				_clipboardHistory->hide();
+		}
+	}
+	show();
 }
 
 void PreviewWindow::addViewMenu()
@@ -2108,6 +2255,7 @@ void PreviewWindow::setTabColour(DocumentPage *page, int colour)
 			{
 				bar->setTabData(index, colour);
 				bar->update(bar->tabRect(index));
+				queueDocumentListRefresh();
 				queueSnapshot();
 			}
 		}
@@ -2272,6 +2420,7 @@ PreviewWindow::PreviewWindow(Load load, Restore restore, Save save, Search searc
 	addTabMenu();
 	for (auto *view : _views)
 		new TabContext(*view, _menus);
+	addDocumentListPanel();
 	_recentFiles = new RecentFiles(_menus, _preferences, [this](const QStringList &paths) { openPaths(paths); });
 	addLanguageActions();
 	_navigation = new NppNavigation(this, _menus, [this] { return currentDocument(); });
@@ -2297,7 +2446,10 @@ PreviewWindow::PreviewWindow(Load load, Restore restore, Save save, Search searc
 	connect(&_backupTimer, &QTimer::timeout, this, &PreviewWindow::periodicSnapshot);
 	for (auto *view : _views)
 	{
-		connect(view->tabBar(), &QTabBar::tabMoved, this, [this] { queueSnapshot(); });
+		connect(view->tabBar(), &QTabBar::tabMoved, this, [this] {
+			queueDocumentListRefresh();
+			queueSnapshot();
+		});
 		connect(view, &QTabWidget::currentChanged, this, [this, view](int index) {
 			if (view == _tabs && index >= 0)
 			{
@@ -2368,7 +2520,6 @@ extern "C" int open_window(int argc, char **argv, Load load, Restore restore, Sa
 		else
 			paths.append(arg);
 	}
-	window.show();
 	if (!window.startSession(noSession || demo, demo))
 		return 1;
 	if (openSession)
