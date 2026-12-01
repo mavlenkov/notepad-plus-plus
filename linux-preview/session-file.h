@@ -9,6 +9,7 @@
 #include <QFileInfo>
 #include <QList>
 #include <QMap>
+#include <QRegularExpression>
 #include <QSaveFile>
 #include <QStringList>
 #include <QXmlStreamReader>
@@ -64,6 +65,9 @@ inline QString localPath(const QString &filename, const QString &sessionPath)
 		return {};
 	if (QDir::isAbsolutePath(filename))
 		return QDir::cleanPath(filename);
+	static const QRegularExpression uriPrefix(QStringLiteral("^[A-Za-z][A-Za-z0-9+.-]*://"));
+	if (uriPrefix.match(filename).hasMatch())
+		return {};
 
 	const QDir base = QFileInfo(sessionPath).absoluteDir();
 	QString relative = filename;

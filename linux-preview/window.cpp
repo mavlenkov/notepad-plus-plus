@@ -30,6 +30,7 @@
 #include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
+#include <QFileSystemWatcher>
 #include <QFontDatabase>
 #include <QFutureWatcher>
 #include <QGridLayout>
@@ -74,6 +75,7 @@
 #include "find-dialog.h"
 #include "file-status.h"
 #include "file-status-preferences.h"
+#include "absent-files.h"
 #include "folding.h"
 #include "languages.h"
 #include "line-sort.h"
@@ -303,6 +305,9 @@ struct DocumentState
 	bool manualLanguage = false;
 	bool userReadOnly = false;
 	bool diskReadOnly = false;
+	bool unavailable = false;
+	bool availableForReload = false;
+	QString declinedReturn;
 	LogMonitor *monitoring = nullptr;
 	bool refreshingMonitor = false;
 	QString sessionId = QUuid::createUuid().toString(QUuid::WithoutBraces);
@@ -327,6 +332,8 @@ public:
 	}
 	const std::shared_ptr<DocumentState> doc;
 	QPointer<QAction> volatileFindNext;
+	// An empty document cannot represent positions, folds or bookmarks from the session.
+	std::optional<NppSession::File> deferredView;
 
 	QString name() const
 	{
@@ -361,7 +368,10 @@ public:
 		return doc->source == Source::Untitled && !isDirty() && send(SCI_GETLENGTH) == 0;
 	}
 
-	bool isDirty() const { return send(SCI_GETMODIFY) || doc->info.encoding != doc->savedEncoding || !doc->acknowledgedChange.isEmpty(); }
+	bool isDirty() const
+	{
+		return !doc->unavailable && (send(SCI_GETMODIFY) || doc->info.encoding != doc->savedEncoding || !doc->acknowledgedChange.isEmpty());
+	}
 
 	void setMultiEditing(bool enabled, bool convertColumns)
 	{
@@ -378,7 +388,7 @@ public:
 		const bool dark = palette().color(QPalette::Base).lightness() < 128;
 		if (doc->monitoring)
 			return dark ? darkMonitored : monitored;
-		if (doc->diskReadOnly)
+		if (doc->diskReadOnly || doc->unavailable)
 			return dark ? darkDiskReadOnly : diskReadOnly;
 		if (send(SCI_GETREADONLY))
 			return dark ? darkReadOnly : readOnly;
@@ -557,7 +567,7 @@ class PreviewWindow final : public QMainWindow
 {
 public:
 	PreviewWindow(Load load, Restore restore, Save save, Search search, FindMatches matches, CollectStats stats, NppLineSort::Sort sort, MonitorLoader monitorLoader);
-	bool addDocument(Source source, const QString &path = {}, DocumentPage *replaced = nullptr, const SessionStore::Entry *entry = nullptr, int requested = -1);
+	bool addDocument(Source source, const QString &path = {}, DocumentPage *replaced = nullptr, const SessionStore::Entry *entry = nullptr, int requested = -1, bool unavailable = false);
 	void openPaths(const QStringList &paths, bool monitorExisting = false);
 	void finishStartup();
 	bool startSession(bool bypass, bool demo, bool monitorOnOpen);
@@ -683,6 +693,8 @@ private:
 	void showMonitorError(DocumentPage *page, const char *error);
 	void queueFileCheck(bool applicationActivated = false);
 	void checkDocument(DocumentPage *page);
+	void refreshAbsentReload();
+	QFileSystemWatcher _absentDirectory;
 	void updateReadOnlyActions(DocumentPage *page);
 	void applyReadOnly(DocumentPage *page);
 	void setUserReadOnly(DocumentPage *page, bool enabled);
@@ -805,7 +817,7 @@ void PreviewWindow::normalizeViews()
 void PreviewWindow::transferPage(DocumentPage *page, bool clone)
 {
 	auto *source = tabsFor(page);
-	if (!source)
+	if (!source || page->doc->unavailable)
 		return;
 	auto *target = otherView(source);
 	if (!clone && source->count() == 1 && !target->count())
@@ -974,6 +986,7 @@ void PreviewWindow::updateActiveInfo(DocumentPage *page)
 	queueDocumentListRefresh();
 	_sessionChanged = true;
 	updateWindowTitle(page);
+	refreshAbsentReload();
 	for (int id : Languages::commands())
 		_menus.command(id)->setChecked(id == page->doc->language);
 	_editorStatus->setDocument(*page, Languages::description(page->doc->language), static_cast<unsigned>(page->doc->info.encoding),
@@ -996,6 +1009,14 @@ void PreviewWindow::showFileError(const QString &title, const QString &reason, c
 NppSession::File PreviewWindow::sessionFileInfo(DocumentPage *page) const
 {
 	NppSession::File file;
+	if (page->deferredView)
+	{
+		file = *page->deferredView;
+		file.extraAttributes.clear();
+	}
+	else
+		SessionView::capture(*page, file);
+	file.wordWrap = page->send(SCI_GETWRAPMODE) != SC_WRAP_NONE;
 	file.filename = page->doc->source == Source::File ? page->doc->path : page->name();
 	file.lang = Languages::label(page->doc->language);
 	const int encoding = static_cast<int>(page->doc->info.encoding);
@@ -1004,7 +1025,6 @@ NppSession::File PreviewWindow::sessionFileInfo(DocumentPage *page) const
 	auto *view = tabsFor(page);
 	file.tabPinned = view->isPinned(page);
 	file.tabColourId = TabColours::colourId(*view->tabBar(), view->indexOf(page));
-	SessionView::capture(*page, file);
 	return file;
 }
 
@@ -1012,8 +1032,16 @@ void PreviewWindow::applySessionFile(DocumentPage *page, const NppSession::File 
 {
 	if (const int id = Languages::fromSessionName(file.lang))
 		setDocumentLanguage(page, id);
-	SessionView::restore(*page, file);
-	setUserReadOnly(page, file.userReadOnly);
+	if (page->doc->unavailable)
+	{
+		page->deferredView = file;
+		page->doc->userReadOnly = file.userReadOnly;
+	}
+	else
+	{
+		SessionView::restore(*page, file);
+		setUserReadOnly(page, file.userReadOnly);
+	}
 	setDocumentWrap(page, file.wordWrap);
 	updateCaption(page, page->isDirty());
 	setTabColour(page, file.tabColourId);
@@ -1138,6 +1166,38 @@ void PreviewWindow::confirmRecoveredSession(const QString &diagnostic)
 		showFileError(NppUiLanguage::port("session.resume-failed"), error, archivePath);
 }
 
+enum class SessionFileAction { Open, Placeholder, Skip };
+
+SessionFileAction sessionFileAction(QWidget *owner, const QString &path, std::optional<bool> &keepAbsent, const QString &manualSession = {})
+{
+	if (!path.startsWith('/') || path.startsWith("//") || path.contains(QChar::Null))
+		return SessionFileAction::Skip;
+	const auto observe = [&] {
+		const auto disk = NppFileStatus::inspect(path);
+		if (disk.state == NppFileStatus::State::Present)
+			return SessionFileAction::Open;
+		if (disk.error == EISDIR || disk.error == ENAMETOOLONG || disk.error == EINVAL)
+			return SessionFileAction::Skip;
+		return SessionFileAction::Placeholder;
+	};
+	auto action = observe();
+	if (action != SessionFileAction::Placeholder)
+		return action;
+	if (!keepAbsent.has_value())
+	{
+		const auto key = manualSession.isEmpty() ? "FileInaccessibleDefaultSessionXml" : "FileInaccessibleUserSession";
+		auto message = NppUiLanguage::message(key, "message");
+		if (!manualSession.isEmpty())
+			message.replace("$STR_REPLACE$", QFileInfo(manualSession).absoluteFilePath());
+		QMessageBox dialog(QMessageBox::NoIcon, NppUiLanguage::message(key, "title"), message,
+			QMessageBox::Yes | QMessageBox::No, owner);
+		dialog.setObjectName("sessionAbsentFilesQuestion");
+		keepAbsent = confirmFileChange(dialog, QMessageBox::Yes);
+		action = observe(); // The file may have returned while the question was open.
+	}
+	return action == SessionFileAction::Placeholder && !*keepAbsent ? SessionFileAction::Skip : action;
+}
+
 bool PreviewWindow::startSession(bool bypass, bool demo, bool monitorOnOpen)
 {
 	_monitorOnOpen = monitorOnOpen;
@@ -1154,6 +1214,9 @@ bool PreviewWindow::startSession(bool bypass, bool demo, bool monitorOnOpen)
 		{
 			QHash<QString, DocumentPage *> opened;
 			std::array<DocumentPage *, 2> selected{};
+			std::optional<bool> keepAbsent;
+			if (!NppAbsentFiles::keep(_preferences))
+				keepAbsent = false;
 			for (int group = 0; group < 2; ++group)
 			{
 				auto *tabs = _views[group];
@@ -1167,10 +1230,13 @@ bool PreviewWindow::startSession(bool bypass, bool demo, bool monitorOnOpen)
 					else
 					{
 						const auto path = entry.kind == Source::File ? entry.filename : QString();
-						if (!entry.dirty && entry.kind == Source::File && !QFileInfo(path).isFile())
+						// A verified snapshot is enough to restore an edited file whose original is gone.
+						const auto action = entry.kind == Source::File && !entry.dirty
+							? sessionFileAction(this, path, keepAbsent) : SessionFileAction::Open;
+						if (action == SessionFileAction::Skip)
 							continue;
 						selectView(tabs);
-						if (addDocument(entry.kind, path, nullptr, &entry))
+						if (addDocument(entry.kind, path, nullptr, &entry, -1, action == SessionFileAction::Placeholder))
 						{
 							page = currentDocument();
 							opened.insert(entry.id, page);
@@ -1225,7 +1291,8 @@ void PreviewWindow::saveSessionFile()
 		for (int i = 0; i < tabs->count(); ++i)
 		{
 			auto *page = static_cast<DocumentPage *>(tabs->widget(i));
-			if (page->doc->source != Source::File || !QFileInfo(page->doc->path).isFile())
+			if (page->doc->source != Source::File || !QFileInfo(page->doc->path).isFile() ||
+				(page->doc->unavailable && NppFileStatus::inspect(page->doc->path).state != NppFileStatus::State::Present))
 				continue;
 			if (i <= tabs->currentIndex())
 				view.activeIndex = view.files.size();
@@ -1251,7 +1318,11 @@ void PreviewWindow::loadSessionFile(const QString &path)
 	_restoring = true;
 	std::array<DocumentPage *, 2> selected{};
 	QHash<DocumentState *, bool> importedPins;
-	QStringList missing;
+	const bool rememberAbsent = NppAbsentFiles::keep(_preferences);
+	std::optional<bool> keepAbsent;
+	if (!rememberAbsent)
+		keepAbsent = false;
+	QStringList unsupported;
 	for (int group = 0; group < 2; ++group)
 	{
 		auto *tabs = _views[group];
@@ -1260,19 +1331,23 @@ void PreviewWindow::loadSessionFile(const QString &path)
 		{
 			const auto &item = view.files.at(i);
 			const auto filename = NppSession::localPath(item.filename, path);
+			if (!filename.startsWith('/'))
+			{
+				if (!rememberAbsent)
+					unsupported.append(item.filename);
+				continue;
+			}
 			selectView(tabs);
-			auto *page = filename.isEmpty() ? nullptr : findFile(filename);
+			auto *page = findFile(filename);
 			if (page && tabsFor(page) != tabs)
 				page = clonePage(page, tabs);
 			else if (!page)
 			{
-				if (filename.isEmpty() || !QFileInfo(filename).isFile())
-				{
-					missing.append(item.filename);
+				const auto action = sessionFileAction(this, filename, keepAbsent, path);
+				if (action == SessionFileAction::Skip)
 					continue;
-				}
 				const int encoding = item.encoding > 3 && NppEncodings::supported(item.encoding) ? item.encoding : -1;
-				if (addDocument(Source::File, filename, singleEmptyDraft(tabs), nullptr, encoding))
+				if (addDocument(Source::File, filename, singleEmptyDraft(tabs), nullptr, encoding, action == SessionFileAction::Placeholder))
 					page = currentDocument();
 			}
 			if (!page)
@@ -1321,8 +1396,8 @@ void PreviewWindow::loadSessionFile(const QString &path)
 		activatePage(static_cast<DocumentPage *>(focus->currentWidget()));
 	_restoring = wasRestoring;
 	queueSnapshot();
-	if (!missing.isEmpty())
-		showFileError(NppUiLanguage::message("FileInaccessibleUserSession", "title"), NppUiLanguage::port("session.files-missing"), missing.join('\n'));
+	if (!unsupported.isEmpty())
+		showFileError(NppUiLanguage::message("FileInaccessibleUserSession", "title"), NppUiLanguage::port("session.files-missing"), unsupported.join('\n'));
 }
 
 void PreviewWindow::finishStartup()
@@ -1363,13 +1438,16 @@ DocumentPage *PreviewWindow::clonePage(DocumentPage *source, DocumentTabs *targe
 	auto *page = attachPage(std::move(clone), target);
 	if (placeholder)
 		removePage(placeholder);
-	SessionView::restore(*page, location, false);
+	if (page->doc->unavailable)
+		page->deferredView = location;
+	else
+		SessionView::restore(*page, location, false);
 	target->setPinned(page, location.tabPinned);
 	setTabColour(page, location.tabColourId);
 	return page;
 }
 
-bool PreviewWindow::addDocument(Source source, const QString &path, DocumentPage *replaced, const SessionStore::Entry *entry, int requested)
+bool PreviewWindow::addDocument(Source source, const QString &path, DocumentPage *replaced, const SessionStore::Entry *entry, int requested, bool unavailable)
 {
 	auto page = std::make_unique<DocumentPage>(_tabs);
 	page->doc->source = source;
@@ -1383,6 +1461,7 @@ bool PreviewWindow::addDocument(Source source, const QString &path, DocumentPage
 	const auto *input = source == Source::Example ? nullptr : filename.constData();
 	const bool recovered = entry && entry->dirty && entry->contents.has_value();
 	const auto disk = NppFileStatus::inspect(path);
+	page->doc->unavailable = unavailable && !recovered && disk.state != NppFileStatus::State::Present;
 	if (recovered)
 	{
 		page->doc->diskStamp = entry->diskStamp;
@@ -1392,17 +1471,27 @@ bool PreviewWindow::addDocument(Source source, const QString &path, DocumentPage
 		requested = entry->diskEncoding;
 	else if (source == Source::Untitled)
 		requested = defaults.encoding;
-	const char *error = recovered
-		? _restore(page.get(), entry->contents->constData(), entry->contents->size(), static_cast<Encoding>(entry->currentEncoding),
-			entry->eolMode, &page->doc->info)
-		: _load(page.get(), input, readOptions(requested, defaults), &page->doc->info);
+	const char *error;
+	if (recovered)
+		error = _restore(page.get(), entry->contents->constData(), entry->contents->size(), static_cast<Encoding>(entry->currentEncoding),
+			entry->eolMode, &page->doc->info);
+	else if (page->doc->unavailable)
+	{
+		const int encoding = entry ? entry->savedEncoding : std::max(requested, 0);
+		error = _restore(page.get(), "", 0, static_cast<Encoding>(encoding), entry ? entry->eolMode : defaults.eolMode, &page->doc->info);
+		page->doc->diskEncoding = requested;
+		if (entry)
+			page->doc->diskStamp = entry->diskStamp;
+	}
+	else
+		error = _load(page.get(), input, readOptions(requested, defaults), &page->doc->info);
 	if (error)
 	{
 		showFileError(NppUiLanguage::message("OpenFileNoFolderError", "title"), NppUiLanguage::port(error), path);
 		return false;
 	}
 
-	if (!recovered && source == Source::File)
+	if (!recovered && !page->doc->unavailable && source == Source::File)
 	{
 		page->doc->rememberDecoder(requested);
 		page->doc->recordDiskRevision(disk);
@@ -1538,7 +1627,8 @@ void PreviewWindow::openPaths(const QStringList &paths, bool monitorExisting)
 void PreviewWindow::reloadFile()
 {
 	auto *page = currentDocument();
-	if (page->doc->source != Source::File)
+	refreshAbsentReload();
+	if (page->doc->source != Source::File || (page->doc->unavailable && !page->doc->availableForReload))
 		return;
 	if (page->isDirty())
 	{
@@ -1561,6 +1651,8 @@ void PreviewWindow::toggleMonitoring()
 
 void PreviewWindow::startMonitoring(DocumentPage *page)
 {
+	if (page->doc->unavailable)
+		return;
 	const auto disk = NppFileStatus::inspect(page->doc->path);
 	if (disk.state == NppFileStatus::State::Present && !page->isDirty())
 	{
@@ -1718,6 +1810,10 @@ bool PreviewWindow::reloadDocument(DocumentPage *page, const NppFileStatus::Obse
 			showMonitorError(page, error);
 		return false;
 	}
+	const bool returned = page->doc->unavailable;
+	page->doc->unavailable = false;
+	page->doc->availableForReload = false;
+	page->doc->declinedReturn.clear();
 	page->doc->savedEncoding = page->doc->info.encoding;
 	page->doc->rememberDecoder(decoder);
 	page->doc->ansiMode = page->doc->info.detectedAnsi
@@ -1730,14 +1826,15 @@ bool PreviewWindow::reloadDocument(DocumentPage *page, const NppFileStatus::Obse
 			if (peer != page)
 				peer->send(SCI_SETDOCPOINTER, 0, newDocument);
 	setDocumentLanguage(page, page->doc->manualLanguage ? page->doc->language : page->detectLanguage(page->doc->path), replaced);
-	if (replaced)
+	if (replaced || returned)
 		for (const auto &[peer, location] : positions)
 		{
+			peer->deferredView.reset();
 			_viewOptions->attach(*peer);
 			SessionView::restore(*peer, location, peer == page);
 		}
 	setDiskReadOnly(page, disk.readOnly);
-	if (mode != ReloadMode::KeepPosition)
+	if (!returned && mode != ReloadMode::KeepPosition)
 		for (auto *view : _views)
 			if (auto *visible = static_cast<DocumentPage *>(view->currentWidget()); visible && visible->doc == page->doc)
 			{
@@ -1761,6 +1858,37 @@ bool PreviewWindow::reloadDocument(DocumentPage *page, const NppFileStatus::Obse
 	return true;
 }
 
+void PreviewWindow::refreshAbsentReload()
+{
+	auto *page = currentDocument();
+	const QString previous = _absentDirectory.directories().value(0);
+	QString directory;
+	if (page && page->doc->unavailable)
+	{
+		// Watch an accessible ancestor until the original directory can be watched again.
+		directory = QFileInfo(page->doc->path).absolutePath();
+		while (directory != previous)
+		{
+			const QFileInfo candidate(directory);
+			if (candidate.isDir() && candidate.isReadable() && _absentDirectory.addPath(directory))
+				break;
+			const QString above = candidate.absolutePath();
+			if (above == directory)
+			{
+				directory.clear();
+				break;
+			}
+			directory = above;
+		}
+		page->doc->availableForReload = NppFileStatus::inspect(page->doc->path).state == NppFileStatus::State::Present;
+		if (!page->doc->availableForReload)
+			page->doc->declinedReturn.clear();
+		_menus.command(IDM_FILE_RELOAD)->setEnabled(page->doc->availableForReload);
+	}
+	if (!previous.isEmpty() && directory != previous)
+		_absentDirectory.removePath(previous);
+}
+
 void PreviewWindow::queueFileCheck(bool applicationActivated)
 {
 	if (_restoring || _checkingFiles)
@@ -1772,6 +1900,8 @@ void PreviewWindow::queueFileCheck(bool applicationActivated)
 	QTimer::singleShot(0, this, [this] {
 		_fileCheckQueued = false;
 		const bool activated = std::exchange(_applicationActivated, false);
+		if (activated)
+			refreshAbsentReload();
 		const auto scope = NppFileDetection::scope(_preferences);
 		if (_restoring || _checkingFiles || !isVisible() || scope == NppFileDetection::Scope::Disabled ||
 			(!activated && scope == NppFileDetection::Scope::All))
@@ -1808,12 +1938,25 @@ void PreviewWindow::checkDocument(DocumentPage *page)
 		return;
 	const auto &path = page->doc->path;
 	auto disk = inspect(path);
+	if (page->doc->unavailable)
+	{
+		page->doc->availableForReload = disk.state == State::Present;
+		if (auto *active = currentDocument(); active && active->doc == page->doc)
+			updateSaveActions();
+		if (disk.state != State::Present)
+		{
+			page->doc->declinedReturn.clear();
+			return;
+		}
+	}
 	if (disk.state == State::Inaccessible)
 		return;
 	setDiskReadOnly(page, disk.readOnly);
 	const bool missing = disk.state == State::Missing;
 	auto &acknowledged = page->doc->acknowledgedChange;
-	if (matchesRevision(path, disk, acknowledged.isEmpty() ? page->doc->diskStamp : acknowledged))
+	auto &savedRevision = acknowledged.isEmpty() ? page->doc->diskStamp : acknowledged;
+	auto &known = page->doc->unavailable ? page->doc->declinedReturn : savedRevision;
+	if (matchesRevision(path, disk, known))
 		return;
 	bool accept = true;
 	QString observed;
@@ -1850,6 +1993,11 @@ void PreviewWindow::checkDocument(DocumentPage *page)
 	if (!missing && accept && reloadDocument(page, disk, mode))
 		return;
 	// Retain the editor contents (and undo history), including when decoding the new file failed.
+	if (page->doc->unavailable)
+	{
+		page->doc->declinedReturn = observed.isEmpty() ? revision(path, disk) : observed;
+		return;
+	}
 	page->doc->acknowledgedChange = observed.isEmpty() ? revision(path, disk) : observed;
 	page->doc->needsBackup = true;
 	updateCaption(page, true);
@@ -1860,7 +2008,10 @@ void PreviewWindow::checkDocument(DocumentPage *page)
 void PreviewWindow::updateSaveActions()
 {
 	const auto *current = currentDocument();
-	_menus.command(IDM_FILE_RELOAD)->setEnabled(current && current->doc->source == Source::File);
+	const bool available = current && !current->doc->unavailable;
+	_menus.command(IDM_FILE_RELOAD)->setEnabled(current && current->doc->source == Source::File && (available || current->doc->availableForReload));
+	for (int id : {IDM_FILE_SAVEAS, IDM_FILE_SAVECOPYAS})
+		_menus.command(id)->setEnabled(available);
 	bool dirty = current && current->isDirty();
 	_saveAction->setEnabled(dirty);
 	if (!dirty)
@@ -1978,6 +2129,7 @@ void PreviewWindow::addPreferencesMenu()
 		path->setToolTip(path->text());
 		pathRow->addWidget(path);
 		options->addLayout(pathRow);
+		options->addWidget(NppAbsentFiles::checkBox(backup, _preferences));
 		options->addStretch();
 		connect(remember, &QCheckBox::toggled, &dialog, [this, periodic](bool checked) {
 			_preferences.setValue(rememberSession, checked);
@@ -2098,12 +2250,16 @@ void PreviewWindow::saveAll()
 
 bool PreviewWindow::saveAs(DocumentPage *page)
 {
+	if (page->doc->unavailable)
+		return false;
 	const QString path = QFileDialog::getSaveFileName(this, NppUiLanguage::commandCaption(IDM_FILE_SAVEAS), page->suggestedPath());
 	return !path.isEmpty() && writeFile(page, path);
 }
 
 bool PreviewWindow::writeFile(DocumentPage *page, const QString &path, bool copy)
 {
+	if (page->doc->unavailable)
+		return false;
 	const bool samePath = page->doc->source == Source::File && fileKey(path) == fileKey(page->doc->path);
 	auto approved = page->doc->diskStamp;
 	for (;;)
@@ -2476,7 +2632,7 @@ void PreviewWindow::addEditMenu()
 void PreviewWindow::applyReadOnly(DocumentPage *page)
 {
 	// SCI_SETREADONLY belongs to the Scintilla document shared by both views.
-	page->send(SCI_SETREADONLY, page->doc->monitoring || page->doc->userReadOnly || page->doc->diskReadOnly);
+	page->send(SCI_SETREADONLY, page->doc->unavailable || page->doc->monitoring || page->doc->userReadOnly || page->doc->diskReadOnly);
 	updateCaption(page, page->isDirty());
 	auto *active = currentDocument();
 	if (active && active->doc == page->doc)
@@ -2488,7 +2644,7 @@ void PreviewWindow::applyReadOnly(DocumentPage *page)
 
 void PreviewWindow::setUserReadOnly(DocumentPage *page, bool enabled)
 {
-	if (page->doc->monitoring || page->doc->userReadOnly == enabled)
+	if (page->doc->unavailable || page->doc->monitoring || page->doc->userReadOnly == enabled)
 		return;
 	page->doc->userReadOnly = enabled;
 	applyReadOnly(page);
@@ -2498,7 +2654,7 @@ void PreviewWindow::setUserReadOnly(DocumentPage *page, bool enabled)
 void PreviewWindow::setDiskReadOnly(DocumentPage *page, bool enabled)
 {
 	// Reload installs a new Scintilla document, including when its permissions remain the same.
-	if (page->doc->diskReadOnly == enabled && bool(page->send(SCI_GETREADONLY)) == (enabled || page->doc->userReadOnly || page->doc->monitoring))
+	if (page->doc->diskReadOnly == enabled && bool(page->send(SCI_GETREADONLY)) == (enabled || page->doc->unavailable || page->doc->userReadOnly || page->doc->monitoring))
 		return;
 	page->doc->diskReadOnly = enabled;
 	applyReadOnly(page);
@@ -2572,26 +2728,29 @@ void PreviewWindow::changeEncoding(Encoding target, bool convert, bool ansi)
 
 void PreviewWindow::updateReadOnlyActions(DocumentPage *page)
 {
-	const bool writable = !page->send(SCI_GETREADONLY);
+	const bool available = !page->doc->unavailable;
+	const bool writable = available && !page->send(SCI_GETREADONLY);
 	const bool monitored = page->doc->monitoring;
 	for (const auto &[action, encoding] : _encodingChoices)
 	{
 		const bool ansi = action->data().toInt() == IDM_FORMAT_ANSI;
 		action->setChecked(page->doc->info.encoding == encoding && page->doc->ansiMode == ansi);
 		const bool rereads = static_cast<unsigned>(page->doc->info.encoding) > 3 || static_cast<unsigned>(encoding) > 3;
-		action->setEnabled(!monitored && (writable || (rereads && !page->isDirty() && page->doc->source == Source::File)));
+		action->setEnabled(available && !monitored && (writable || (rereads && !page->isDirty() && page->doc->source == Source::File)));
 	}
 	_menus.command(IDM_FORMAT_CONV2_ANSI)->setEnabled(writable && NppEncodings::systemAnsi() >= 0
 		&& static_cast<unsigned>(page->doc->info.encoding) <= 3);
 	auto *monitor = _menus.command(IDM_VIEW_MONITORING);
-	monitor->setEnabled(page->doc->source == Source::File);
+	monitor->setEnabled(available && page->doc->source == Source::File);
 	monitor->setChecked(monitored);
 	auto *userReadOnly = _menus.command(IDM_EDIT_TOGGLEREADONLY);
-	userReadOnly->setEnabled(!monitored && !page->doc->diskReadOnly);
+	userReadOnly->setEnabled(available && !monitored && !page->doc->diskReadOnly);
 	userReadOnly->setChecked(monitored || page->doc->userReadOnly);
 	for (int id : {IDM_EDIT_SETREADONLYFORALLDOCS, IDM_EDIT_CLEARREADONLYFORALLDOCS})
-		_menus.command(id)->setEnabled(!monitored);
-	_menus.command(IDM_EDIT_TOGGLESYSTEMREADONLY)->setChecked(page->doc->diskReadOnly);
+		_menus.command(id)->setEnabled(available && !monitored);
+	_menus.command(IDM_EDIT_TOGGLESYSTEMREADONLY)->setChecked(available && page->doc->diskReadOnly);
+	for (int id : {IDM_VIEW_GOTO_ANOTHER_VIEW, IDM_VIEW_CLONE_TO_ANOTHER_VIEW, IDM_EDIT_COLUMNMODE})
+		_menus.command(id)->setEnabled(available);
 	for (int id : NppEdit::commandIds)
 		_menus.command(id)->setEnabled(writable);
 	for (int id : NppLineSort::commandIds)
@@ -3209,7 +3368,9 @@ PreviewWindow::PreviewWindow(Load load, Restore restore, Save save, Search searc
 	}
 	_saveAllAction = onCommand(IDM_FILE_SAVEALL, &PreviewWindow::saveAll);
 	onCommand(IDM_FILE_CLOSE, [this] { closeTab(_tabs->currentIndex()); });
-	onCommand(IDM_FILE_RELOAD, &PreviewWindow::reloadFile);
+	auto *reload = onCommand(IDM_FILE_RELOAD, &PreviewWindow::reloadFile);
+	connect(qobject_cast<QMenu *>(reload->parent()), &QMenu::aboutToShow, this, &PreviewWindow::refreshAbsentReload);
+	connect(&_absentDirectory, &QFileSystemWatcher::directoryChanged, this, &PreviewWindow::refreshAbsentReload);
 	for (int id : {IDM_FILE_CLOSEALL, IDM_FILE_CLOSEALL_BUT_CURRENT, IDM_FILE_CLOSEALL_TOLEFT,
 		IDM_FILE_CLOSEALL_TORIGHT, IDM_FILE_CLOSEALL_UNCHANGED, IDM_FILE_CLOSEALL_BUT_PINNED})
 		onCommand(id, [this, id] { closeGroup(id); });
@@ -3223,6 +3384,7 @@ PreviewWindow::PreviewWindow(Load load, Restore restore, Save save, Search searc
 		view->setDocumentMode(true);
 		view->setCommandsActive(view == _tabs);
 		view->activated = [this, view] { selectView(view); };
+		view->canTransfer = [](QWidget *page) { return !static_cast<DocumentPage *>(page)->doc->unavailable; };
 		view->transferRequested = [this](QWidget *page, bool clone) { transferPage(static_cast<DocumentPage *>(page), clone); };
 		view->pinnedChanged = [this, view](QWidget *widget, bool pinned) {
 			auto *page = static_cast<DocumentPage *>(widget);

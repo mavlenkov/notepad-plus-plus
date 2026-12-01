@@ -57,6 +57,7 @@ public:
 
 	std::function<void(QWidget *, bool)> pinnedChanged;
 	std::function<void()> activated;
+	std::function<bool(QWidget *)> canTransfer;
 	std::function<void(QWidget *, bool)> transferRequested;
 
 	void setPeer(DocumentTabs *peer) { _peer = peer; }
@@ -448,7 +449,7 @@ private:
 			return;
 		// Let QTabBar finish the native release before reparenting its selected page.
 		QTimer::singleShot(0, this, [this, page, global, clone, where] {
-			if (!page || indexOf(page) < 0 || !transferRequested)
+			if (!page || indexOf(page) < 0 || !transferRequested || (canTransfer && !canTransfer(page)))
 				return;
 			if (where == DropTarget::OtherView)
 			{
@@ -461,7 +462,7 @@ private:
 			auto *move = menu->addAction(NppUiLanguage::menu("TabBar", QString::number(IDM_VIEW_GOTO_ANOTHER_VIEW), QStringLiteral("Move to Other View")));
 			menu->addAction(NppUiLanguage::menu("TabBar", QString::number(IDM_VIEW_CLONE_TO_ANOTHER_VIEW), QStringLiteral("Clone to Other View")));
 			connect(menu, &QMenu::triggered, this, [this, page, move](QAction *chosen) {
-				if (page && indexOf(page) >= 0 && transferRequested)
+				if (page && indexOf(page) >= 0 && transferRequested && (!canTransfer || canTransfer(page)))
 					transferRequested(page, chosen != move);
 			});
 			menu->popup(global);

@@ -168,6 +168,12 @@ int main(int argc, char **argv)
 	for (const auto &foreign : QStringList{file.filename, R"(d:drive-relative)", R"(\Windows\rooted)", "E:/absolute",
 		R"(\\host\share\file)", "//host/share/file", R"(\\?\C:\device)", {}})
 		require(localPath(foreign, input).isEmpty(), "skip foreign drive, UNC, device and empty paths");
+	for (const auto &uri : QStringList{"smb://host/share/a", "file:///C:/notes.txt", "Sftp+V1.2-test://host/a b"})
+		require(localPath(uri, input).isEmpty(), "skip URI schemes instead of creating local placeholders");
+	require(localPath("report:2026.txt", input) == dir.filePath("report:2026.txt")
+		&& localPath("./file://cache/a", input) == dir.filePath("file:/cache/a")
+		&& localPath(dir.filePath("smb://host/share/a"), input) == dir.filePath("smb:/host/share/a"),
+		"keep colons in relative names and URI-like components inside local paths");
 	require(localPath("ф:локальный", input) == dir.filePath("ф:локальный"), "Unicode is not a Windows drive letter");
 	std::puts("PASS manual Notepad++ sessions: Windows XML, two views, UTF-8, paths, state, validation and atomic save");
 }

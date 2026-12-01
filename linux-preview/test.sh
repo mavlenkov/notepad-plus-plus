@@ -49,6 +49,7 @@ python3 "$preview/tests/startup.py"
 "$preview/tests/documents.sh" tab-context
 "$preview/tests/documents.sh" manual-session
 python3 "$preview/tests/sessions.py"
+python3 "$preview/tests/absent-files.py"
 python3 "$preview/tests/session-fallback.py"
 python3 "$preview/tests/pinned-tabs.py"
 python3 "$preview/tests/split-views.py"
