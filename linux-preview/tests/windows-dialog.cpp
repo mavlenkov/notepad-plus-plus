@@ -310,6 +310,10 @@ struct Scenario
 			check(unicode.text(0) == "part02.txt" && unicode.text(1) == QFileInfo(c.path).absolutePath() + '/' &&
 				unicode.text(2) == "normal" && unicode.text(3) == "6" && unicode.text(4) == c.modified.toLocalTime().toString("yyyy-MM-dd HH:mm:ss"),
 				"filename, containing directory, language, decoded length and modification time");
+			// Finish the timestamp check before activating this tab later in the scenario.
+			check(externallyTouched.open(QIODevice::ReadOnly) &&
+				externallyTouched.setFileTime(c.modified, QFileDevice::FileModificationTime), "restore the unchanged file's timestamp");
+			externallyTouched.close();
 			check(row(list, b.page).text(0) == "part2.json*" && row(list, b.page).text(3) == "8" &&
 				row(list, a.page).text(0) == (ru ? "part10.rs [Только чтение]" : "part10.rs [Read Only]"),
 				"the name marks dirty and read-only documents, and length includes unsaved edits");

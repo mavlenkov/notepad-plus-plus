@@ -137,6 +137,44 @@ void verifyRestored(QMainWindow &window, QTabWidget &tabs)
 	require(untitled.send(SCI_GETANCHOR) == 5 && untitled.send(SCI_GETCURRENTPOS) == 1, "backward selection on draft");
 }
 
+void divergenceStage(QMainWindow &window, QTabWidget &tabs, bool restart)
+{
+	auto &page = pageAt(tabs, 0);
+	const QByteArray replacement = "replacement on disk\n";
+	bool answered = false;
+	QTimer observer;
+	QObject::connect(&observer, &QTimer::timeout, [&] {
+		auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+		if (!box)
+			return;
+		require(!restart && !answered && box->text().contains(editedName), "ask only for a new disk revision");
+		answered = true;
+		box->button(QMessageBox::No)->click();
+	});
+	if (!restart)
+	{
+		QFile file(editedName);
+		require(file.open(QIODevice::WriteOnly | QIODevice::Truncate) && file.write(replacement) == replacement.size(),
+			"replace clean file");
+	}
+	observer.start(1);
+	qApp->applicationStateChanged(Qt::ApplicationActive);
+	QCoreApplication::processEvents();
+	observer.stop();
+	require(answered != restart && window.isWindowModified() && text(page) == original && bytes(editedName) == replacement,
+		"retained buffer with no text edits stays dirty and keeps its bytes");
+	if (restart)
+	{
+		append(page, edit);
+		page.send(SCI_UNDO);
+		require(window.isWindowModified() && text(page) == original, "Undo preserves recovered divergence");
+		answerCommand(window, IDM_FILE_SAVE, {QMessageBox::NoRole});
+		require(bytes(editedName) == replacement, "save still checks the original disk revision");
+		answerCommand(window, IDM_FILE_SAVE, {QMessageBox::YesRole});
+		require(!window.isWindowModified() && bytes(editedName) == original, "approved save resynchronizes the recovered file");
+	}
+}
+
 void paint(ScintillaEditBase &page)
 {
 	require(page.isVisible(), "can paint the active editor");
@@ -289,7 +327,9 @@ void verify()
 	auto *tabs = window->findChild<QTabWidget *>("mainDocumentTabs");
 	require(tabs, "document tabs exist");
 	const auto stage = qgetenv("NPP_SESSION_TEST_STAGE");
-	if (stage.startsWith("viewport-"))
+	if (stage == "retain-external-change" || stage == "recover-external-change")
+		divergenceStage(*window, *tabs, stage == "recover-external-change");
+	else if (stage.startsWith("viewport-"))
 		viewportStage(*window, *tabs, stage);
 	else if (stage == "selections-save" || stage == "selections-open")
 		selectionStage(*tabs, stage == "selections-save");

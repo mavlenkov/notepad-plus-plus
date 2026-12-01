@@ -96,6 +96,11 @@ def exercise(root, env):
     if sys.argv[1:] == ["--viewport"]:
         return
 
+    divergent = Profile(root / "divergence", env)
+    divergent.run("retain-external-change", edited)
+    divergent.run("recover-external-change")
+    print("PASS declined external revision survives restart, undo and a second overwrite decision")
+
     normal = Profile(root / "normal", env)
     normal.run("edit-close", clean, edited)
     assert (normal.directory / edited).read_bytes() == original

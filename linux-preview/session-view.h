@@ -25,7 +25,6 @@ inline void capture(const ScintillaEditBase &page, NppSession::File &file)
 	file.offset = top - page.send(SCI_VISIBLEFROMDOCLINE, file.firstVisibleLine);
 	file.scrollWidth = page.send(SCI_GETSCROLLWIDTH);
 	file.xOffset = page.send(SCI_GETXOFFSET);
-	file.userReadOnly = page.send(SCI_GETREADONLY);
 	file.wordWrap = page.send(SCI_GETWRAPMODE) != SC_WRAP_NONE;
 	const auto pending = page.property(pendingPosition);
 	if (file.wordWrap && file.offset == 0 && pending.isValid())
@@ -55,7 +54,6 @@ inline void restore(ScintillaEditBase &page, const NppSession::File &file, bool 
 		for (auto line : file.marks)
 			if (line >= 0 && line < lines)
 				NppBookmarks::set(page, line);
-		page.send(SCI_SETREADONLY, file.userReadOnly);
 	}
 	if (!page.send(SCI_GETALLLINESVISIBLE))
 		page.send(SCI_FOLDALL, SC_FOLDACTION_EXPAND);

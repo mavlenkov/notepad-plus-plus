@@ -1,11 +1,12 @@
 #include <algorithm>
 #include <array>
+#include <cstring>
 #include <limits>
 #include <memory>
 #include <optional>
 #include <string>
 #include <utility>
-#include <sys/stat.h>
+#include <ctime>
 
 #include <QAction>
 #include <QApplication>
@@ -14,6 +15,7 @@
 #include <QCloseEvent>
 #include <QComboBox>
 #include <QContextMenuEvent>
+#include <QCryptographicHash>
 #include <QLibraryInfo>
 #include <QTranslator>
 
@@ -21,6 +23,7 @@
 #include <QDateTime>
 #include <QDialog>
 #include <QDir>
+#include <QEventLoop>
 #include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
@@ -61,6 +64,8 @@
 #include "editor-status.h"
 #include "editor-toolbar.h"
 #include "find-dialog.h"
+#include "file-status.h"
+#include "file-status-preferences.h"
 #include "folding.h"
 #include "languages.h"
 #include "line-sort.h"
@@ -92,6 +97,7 @@ struct DocumentInfo
 {
 	const char *endings;
 	Encoding encoding;
+	unsigned char digest[32];
 };
 
 struct DocumentStats
@@ -158,9 +164,23 @@ extern "C" bool install_document(void *view, const char *bytes, size_t length)
 	return true;
 }
 
+namespace {
+struct SaveDestination
+{
+	QSaveFile file;
+	QString approved;
+	NppFileStatus::Observation written;
+	int systemError = 0;
+	bool targetChanged = false;
+
+	SaveDestination(const QString &path, QString revision) : file(path), approved(std::move(revision)) {}
+};
+}
+
 extern "C" bool commit_bytes(void *destination, const char *bytes, size_t length, const char *prefix, size_t prefixLength)
 {
-	auto &file = *static_cast<QSaveFile *>(destination);
+	auto &save = *static_cast<SaveDestination *>(destination);
+	auto &file = save.file;
 	file.setDirectWriteFallback(false);
 	if (!file.open(QIODevice::WriteOnly))
 		return false;
@@ -169,7 +189,40 @@ extern "C" bool commit_bytes(void *destination, const char *bytes, size_t length
 	const auto size = static_cast<qint64>(length);
 	if (size && file.write(bytes, size) != size)
 		return false;
-	return file.commit();
+	if (!file.flush())
+		return false;
+	// Finish potentially slow writeback before checking the target one last time.
+	const int fd = file.handle();
+	int synced;
+	do { synced = ::fdatasync(fd); } while (synced < 0 && errno == EINTR);
+	struct stat written{};
+	if (synced < 0 || ::fstat(fd, &written) != 0)
+	{
+		save.systemError = errno;
+		return false;
+	}
+	auto target = NppFileStatus::inspect(file.fileName());
+	if (target.readOnly || !NppFileStatus::matchesRevision(file.fileName(), target, save.approved))
+	{
+		save.targetChanged = true;
+		file.cancelWriting();
+		return false;
+	}
+	if (!file.commit())
+		return false;
+	// A writer can change the file as soon as it appears at the target path.
+	// Only the pre-commit snapshot describes the bytes that we wrote.
+	save.written.state = NppFileStatus::State::Present;
+	save.written.stamp = NppFileStatus::stampFromStat(written);
+	return true;
+}
+
+extern "C" void hash_file_bytes(const char *prefix, size_t prefixLength, const char *bytes, size_t length, unsigned char *digest)
+{
+	QCryptographicHash hash(QCryptographicHash::Sha256);
+	hash.addData(QByteArrayView(prefix, static_cast<qsizetype>(prefixLength)));
+	hash.addData(QByteArrayView(bytes, static_cast<qsizetype>(length)));
+	std::memcpy(digest, hash.result().constData(), 32);
 }
 
 namespace {
@@ -184,15 +237,6 @@ constexpr auto backupInterval = "Backup/IntervalSeconds";
 constexpr auto dockLayout = "Panels/Layout";
 constexpr auto keepDocumentList = "Panels/KeepDocumentList";
 constexpr auto keepClipboardHistory = "Panels/KeepClipboardHistory";
-
-QString diskStamp(const QString &path)
-{
-	struct stat info{};
-	if (path.isEmpty() || ::stat(QFile::encodeName(path).constData(), &info) != 0)
-		return {};
-	return QStringLiteral("%1:%2:%3:%4:%5:%6:%7").arg(info.st_dev).arg(info.st_ino).arg(info.st_size)
-		.arg(info.st_mtim.tv_sec).arg(info.st_mtim.tv_nsec).arg(info.st_ctim.tv_sec).arg(info.st_ctim.tv_nsec);
-}
 
 std::optional<timespec> modifiedFromStamp(const QString &stamp)
 {
@@ -214,8 +258,17 @@ struct DocumentState
 	Encoding savedEncoding = Encoding::Utf8;
 	int language = 0;
 	bool manualLanguage = false;
+	bool userReadOnly = false;
+	bool diskReadOnly = false;
 	QString sessionId = QUuid::createUuid().toString(QUuid::WithoutBraces);
 	QString diskStamp;
+	// The disk revision the user chose to leave out of the buffer. Save still checks diskStamp.
+	QString acknowledgedChange;
+	void recordDiskRevision(const NppFileStatus::Observation &disk)
+	{
+		diskStamp = NppFileStatus::stampWithDigest(disk.stamp, QByteArray(reinterpret_cast<const char *>(info.digest), sizeof(info.digest)));
+		acknowledgedChange.clear();
+	}
 	bool needsBackup = true;
 };
 
@@ -258,7 +311,7 @@ public:
 		return doc->source == Source::Untitled && !isDirty() && send(SCI_GETLENGTH) == 0;
 	}
 
-	bool isDirty() const { return send(SCI_GETMODIFY) || doc->info.encoding != doc->savedEncoding; }
+	bool isDirty() const { return send(SCI_GETMODIFY) || doc->info.encoding != doc->savedEncoding || !doc->acknowledgedChange.isEmpty(); }
 
 	void setMultiEditing(bool enabled, bool convertColumns)
 	{
@@ -270,7 +323,10 @@ public:
 	{
 		static const QIcon saved(":/tabs/saved.ico"), unsaved(":/tabs/unsaved.ico"), readOnly(":/tabs/readonly.ico");
 		static const QIcon darkSaved(":/tabs/dark-saved.ico"), darkUnsaved(":/tabs/dark-unsaved.ico"), darkReadOnly(":/tabs/dark-readonly.ico");
+		static const QIcon diskReadOnly(":/tabs/system-readonly.ico"), darkDiskReadOnly(":/tabs/dark-system-readonly.ico");
 		const bool dark = palette().color(QPalette::Base).lightness() < 128;
+		if (doc->diskReadOnly)
+			return dark ? darkDiskReadOnly : diskReadOnly;
 		if (send(SCI_GETREADONLY))
 			return dark ? darkReadOnly : readOnly;
 		if (dirty)
@@ -418,6 +474,32 @@ QString fileKey(const QString &path)
 	return canonical.isEmpty() ? QDir::cleanPath(file.absoluteFilePath()) : canonical;
 }
 
+bool confirmFileChange(QMessageBox &dialog, QMessageBox::StandardButton defaultButton = QMessageBox::No,
+	QMessageBox::StandardButton escapeButton = QMessageBox::No)
+{
+	// KDE's native message helper can give Yes keyboard focus even when No is the default.
+	dialog.setTextFormat(Qt::PlainText);
+	dialog.setDefaultButton(defaultButton);
+	dialog.setEscapeButton(escapeButton);
+#if QT_VERSION >= QT_VERSION_CHECK(6, 6, 0)
+	dialog.setOption(QMessageBox::Option::DontUseNativeDialog);
+	return dialog.exec() == QMessageBox::Yes;
+#else
+	// Older Qt selects the widget implementation at show time. Restore the application setting
+	// before entering the event loop so other dialogs keep their native behavior.
+	QEventLoop loop;
+	QObject::connect(&dialog, &QDialog::finished, &loop, &QEventLoop::quit);
+	const bool original = QCoreApplication::testAttribute(Qt::AA_DontUseNativeDialogs);
+	QCoreApplication::setAttribute(Qt::AA_DontUseNativeDialogs);
+	dialog.setModal(true);
+	dialog.show();
+	QCoreApplication::setAttribute(Qt::AA_DontUseNativeDialogs, original);
+	if (dialog.isVisible())
+		loop.exec(QEventLoop::DialogExec);
+	return dialog.result() == QMessageBox::Yes;
+#endif
+}
+
 class PreviewWindow final : public QMainWindow
 {
 public:
@@ -460,6 +542,9 @@ private:
 	QSettings _preferences{QSettings::IniFormat, QSettings::UserScope, "notepad-plus-plus", "linux-preview"};
 	std::unique_ptr<SessionStore> _session;
 	QTimer _backupTimer;
+	bool _fileCheckQueued = false;
+	bool _applicationActivated = false;
+	bool _checkingFiles = false;
 	bool _restoring = false;
 	bool _restoreIncomplete = false;
 	bool _snapshotQueued = false;
@@ -528,7 +613,13 @@ private:
 	void closeGroup(int command);
 	void closePages(const QList<DocumentPage *> &targets, bool allOrCancel);
 	void reloadFile();
+	bool reloadDocument(DocumentPage *page, const NppFileStatus::Observation &disk, bool goToEnd);
+	void queueFileCheck(bool applicationActivated = false);
+	void checkDocument(DocumentPage *page);
 	void updateReadOnlyActions(DocumentPage *page);
+	void applyReadOnly(DocumentPage *page);
+	void setUserReadOnly(DocumentPage *page, bool enabled);
+	void setDiskReadOnly(DocumentPage *page, bool enabled);
 	void updateEditActions();
 	void updateUndoActions(const DocumentPage *page);
 	void addViewMenu();
@@ -603,6 +694,7 @@ void PreviewWindow::selectView(DocumentTabs *view)
 		if (group->count() && !group->widget(group->count() - 1))
 			return;
 	_tabs = view;
+	queueFileCheck();
 	for (auto *group : _views)
 		group->setCommandsActive(group == view);
 	if (auto *page = currentDocument())
@@ -765,6 +857,7 @@ NppSession::File PreviewWindow::sessionFileInfo(DocumentPage *page) const
 	NppSession::File file;
 	file.filename = page->doc->source == Source::File ? page->doc->path : page->name();
 	file.lang = Languages::label(page->doc->language);
+	file.userReadOnly = page->doc->userReadOnly;
 	auto *view = tabsFor(page);
 	file.tabPinned = view->isPinned(page);
 	file.tabColourId = TabColours::colourId(*view->tabBar(), view->indexOf(page));
@@ -777,6 +870,7 @@ void PreviewWindow::applySessionFile(DocumentPage *page, const NppSession::File 
 	if (const int id = Languages::fromSessionName(file.lang))
 		setDocumentLanguage(page, id);
 	SessionView::restore(*page, file);
+	setUserReadOnly(page, file.userReadOnly);
 	setDocumentWrap(page, file.wordWrap);
 	updateCaption(page, page->isDirty());
 	setTabColour(page, file.tabColourId);
@@ -828,6 +922,8 @@ bool PreviewWindow::snapshot(bool includeChanges, QString &error)
 			item.kind = page->doc->source;
 			item.number = page->doc->number;
 			item.diskStamp = page->doc->diskStamp;
+			if (includeChanges)
+				item.acknowledgedChange = page->doc->acknowledgedChange;
 			item.language = page->doc->language;
 			item.manualLanguage = page->doc->manualLanguage;
 			item.currentEncoding = static_cast<int>(page->doc->info.encoding);
@@ -1130,7 +1226,12 @@ bool PreviewWindow::addDocument(Source source, const QString &path, DocumentPage
 	const auto filename = source == Source::File ? QFile::encodeName(path) : QByteArray("");
 	const auto *input = source == Source::Example ? nullptr : filename.constData();
 	const bool recovered = entry && entry->dirty && entry->contents.has_value();
-	page->doc->diskStamp = recovered ? entry->diskStamp : diskStamp(path);
+	const auto disk = NppFileStatus::inspect(path);
+	if (recovered)
+	{
+		page->doc->diskStamp = entry->diskStamp;
+		page->doc->acknowledgedChange = entry->acknowledgedChange;
+	}
 	const char *error = recovered
 		? _restore(page.get(), entry->contents->constData(), entry->contents->size(), static_cast<Encoding>(entry->currentEncoding),
 			entry->eolMode, &page->doc->info)
@@ -1141,6 +1242,8 @@ bool PreviewWindow::addDocument(Source source, const QString &path, DocumentPage
 		return false;
 	}
 
+	if (!recovered && source == Source::File)
+		page->doc->recordDiskRevision(disk);
 	if (!page->setLanguage(source == Source::Example ? IDM_LANG_RUST : page->detectLanguage(path)))
 		page->setLanguage(IDM_LANG_TEXT);
 	page->doc->savedEncoding = recovered ? static_cast<Encoding>(entry->savedEncoding) : page->doc->info.encoding;
@@ -1156,7 +1259,8 @@ bool PreviewWindow::addDocument(Source source, const QString &path, DocumentPage
 		if (entry->manualLanguage && page->setLanguage(entry->language))
 			page->doc->manualLanguage = true;
 	}
-	attachPage(std::move(page), _tabs);
+	auto *attached = attachPage(std::move(page), _tabs);
+	setDiskReadOnly(attached, disk.readOnly);
 	if (replaced)
 		removePage(replaced);
 	return true;
@@ -1253,23 +1357,30 @@ void PreviewWindow::reloadFile()
 	auto *page = currentDocument();
 	if (page->doc->source != Source::File)
 		return;
-	if (page->isDirty() && QMessageBox::question(this, NppUiLanguage::message("DocReloadWarning", "title"),
-		NppUiLanguage::message("DocReloadWarning", "message"),
-		QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes)
-		return;
+	if (page->isDirty())
+	{
+		QMessageBox dialog(QMessageBox::Question, NppUiLanguage::message("DocReloadWarning", "title"),
+			NppUiLanguage::message("DocReloadWarning", "message"), QMessageBox::Yes | QMessageBox::No, this);
+		if (!confirmFileChange(dialog))
+			return;
+	}
+	reloadDocument(page, NppFileStatus::inspect(page->doc->path), false);
+}
+
+bool PreviewWindow::reloadDocument(DocumentPage *page, const NppFileStatus::Observation &disk, bool goToEnd)
+{
 	QList<std::pair<DocumentPage *, NppSession::File>> positions;
 	for (auto *view : _views)
 		if (auto *peer = peerIn(page, view))
 			positions.append({peer, sessionFileInfo(peer)});
 	const auto path = QFile::encodeName(page->doc->path);
-	const auto stamp = diskStamp(page->doc->path);
 	if (const char *error = _load(page, path.constData(), &page->doc->info))
 	{
 		showFileError(NppUiLanguage::message("OpenFileNoFolderError", "title"), NppUiLanguage::port(error), page->doc->path);
-		return;
+		return false;
 	}
 	page->doc->savedEncoding = page->doc->info.encoding;
-	page->doc->diskStamp = stamp;
+	page->doc->recordDiskRevision(disk);
 	for (const auto &[peer, location] : positions)
 		if (peer != page)
 			peer->send(SCI_SETDOCPOINTER, 0, page->send(SCI_GETDOCPOINTER));
@@ -1279,11 +1390,116 @@ void PreviewWindow::reloadFile()
 		_viewOptions->attach(*peer);
 		SessionView::restore(*peer, location, peer == page);
 	}
+	setDiskReadOnly(page, disk.readOnly);
+	if (goToEnd)
+		for (auto *view : _views)
+			if (auto *visible = static_cast<DocumentPage *>(view->currentWidget()); visible && visible->doc == page->doc)
+			{
+				visible->send(SCI_DOCUMENTEND);
+				break;
+			}
 	updateCaption(page, false);
-	updateActiveInfo(page);
+	if (auto *active = currentDocument(); active && active->doc == page->doc)
+		updateActiveInfo(active);
+	else
+		updateSaveActions();
 	_retirePrevious = true;
 	periodicSnapshot();
 	statusBar()->showMessage(NppUiLanguage::port("file.reloaded"));
+	return true;
+}
+
+void PreviewWindow::queueFileCheck(bool applicationActivated)
+{
+	if (_restoring || _checkingFiles)
+		return;
+	_applicationActivated |= applicationActivated;
+	if (_fileCheckQueued)
+		return;
+	_fileCheckQueued = true;
+	QTimer::singleShot(0, this, [this] {
+		_fileCheckQueued = false;
+		const bool activated = std::exchange(_applicationActivated, false);
+		const auto scope = NppFileDetection::scope(_preferences);
+		if (_restoring || _checkingFiles || !isVisible() || scope == NppFileDetection::Scope::Disabled ||
+			(!activated && scope == NppFileDetection::Scope::All))
+			return;
+		if (auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget()))
+		{
+			connect(dialog, &QDialog::finished, this, [this, activated] { queueFileCheck(activated); }, Qt::SingleShotConnection);
+			return;
+		}
+		QList<QPointer<DocumentPage>> pending;
+		if (scope == NppFileDetection::Scope::All)
+			for (auto *page : uniqueDocuments(_tabs))
+				pending.append(page);
+		else
+		{
+			auto *page = currentDocument();
+			pending.append(page);
+			auto *other = static_cast<DocumentPage *>(otherView(_tabs)->currentWidget());
+			if (activated && other && (!page || other->doc != page->doc))
+				pending.append(other);
+		}
+		_checkingFiles = true;
+		for (const auto &page : pending)
+			if (page && tabsFor(page) && page->doc->source == Source::File)
+				checkDocument(page);
+		_checkingFiles = false;
+	});
+}
+
+void PreviewWindow::checkDocument(DocumentPage *page)
+{
+	using namespace NppFileStatus;
+	const auto &path = page->doc->path;
+	auto disk = inspect(path);
+	if (disk.state == State::Inaccessible)
+		return;
+	setDiskReadOnly(page, disk.readOnly);
+	const bool missing = disk.state == State::Missing;
+	auto &acknowledged = page->doc->acknowledgedChange;
+	if (matchesRevision(path, disk, acknowledged.isEmpty() ? page->doc->diskStamp : acknowledged))
+		return;
+	bool accept = true;
+	QString observed;
+	if (missing || page->isDirty() || !NppFileDetection::silent(_preferences))
+	{
+		observed = revision(path, disk);
+		activatePage(page);
+		const bool dirty = page->isDirty();
+		const char *key = missing ? "DoCloseOrNot" : dirty ? "DoReloadOrNotAndLooseChange" : "DoReloadOrNot";
+		const auto message = NppUiLanguage::message(key, "message").replace("$STR_REPLACE$", path);
+		QMessageBox dialog(dirty && !missing ? QMessageBox::Warning : QMessageBox::Question,
+			NppUiLanguage::message(key, "title"), message, QMessageBox::Yes | QMessageBox::No, this);
+		accept = confirmFileChange(dialog, dirty && !missing ? QMessageBox::No : QMessageBox::Yes,
+			missing ? QMessageBox::Yes : QMessageBox::No);
+		disk = inspect(path);
+		if (!matchesRevision(path, disk, observed))
+		{
+			QTimer::singleShot(0, this, [this] { queueFileCheck(true); });
+			return;
+		}
+		setDiskReadOnly(page, disk.readOnly);
+		if (missing && !accept && dialog.clickedButton() == dialog.button(QMessageBox::No))
+		{
+			if (auto *peer = peerIn(page, otherView(tabsFor(page))))
+				removePage(peer);
+			removePage(page);
+			normalizeViews();
+			activatePage(currentDocument());
+			QTimer::singleShot(0, this, [this] { queueFileCheck(); });
+			return;
+		}
+	}
+	if (!missing && accept && reloadDocument(page, disk, NppFileDetection::goToEnd(_preferences)))
+		return;
+	// Retain the editor contents (and undo history), including when decoding the new file failed.
+	page->doc->acknowledgedChange = observed.isEmpty() ? revision(path, disk) : observed;
+	page->doc->needsBackup = true;
+	updateCaption(page, true);
+	updateSaveActions();
+	queueSnapshot();
 }
 
 void PreviewWindow::updateSaveActions()
@@ -1445,6 +1661,7 @@ void PreviewWindow::addPreferencesMenu()
 		pages->addWidget(instances);
 		auto *misc = new QWidget(pages);
 		auto *miscLayout = new QVBoxLayout(misc);
+		miscLayout->addWidget(NppFileDetection::group(misc, _preferences), 0, Qt::AlignLeading);
 		auto *confirm = new QCheckBox(NppUiLanguage::dialog("Preference/MISC", IDC_CHECK_SAVEALLCONFIRM), misc);
 		confirm->setChecked(_preferences.value(saveAllConfirmation, true).toBool());
 		connect(confirm, &QCheckBox::toggled, &dialog, [this](bool checked) {
@@ -1487,7 +1704,7 @@ bool PreviewWindow::saveDocument(DocumentPage *page)
 {
 	if (!page->isDirty())
 		return false;
-	if (page->send(SCI_GETREADONLY))
+	if (page->doc->userReadOnly)
 	{
 		const auto name = page->doc->source == Source::File ? page->doc->path : page->name();
 		showFileError(NppUiLanguage::message("ReadOnlyFileCannotBeSaved", "title"),
@@ -1531,15 +1748,37 @@ bool PreviewWindow::saveAs(DocumentPage *page)
 
 bool PreviewWindow::writeFile(DocumentPage *page, const QString &path, bool copy)
 {
-	if (!copy && page->doc->source == Source::File && path == page->doc->path && diskStamp(path) != page->doc->diskStamp)
+	const bool samePath = page->doc->source == Source::File && fileKey(path) == fileKey(page->doc->path);
+	auto approved = page->doc->diskStamp;
+	for (;;)
 	{
+		auto disk = NppFileStatus::inspect(path);
+		if (disk.state == NppFileStatus::State::Inaccessible)
+		{
+			showFileError(NppUiLanguage::message("FileLockedWarning", "title"), QString::fromLocal8Bit(std::strerror(disk.error)), path);
+			return false;
+		}
+		if (samePath)
+			setDiskReadOnly(page, disk.readOnly);
+		if (disk.readOnly || (samePath && page->doc->userReadOnly))
+		{
+			showFileError(NppUiLanguage::message("ReadOnlyFileCannotBeSaved", "title"),
+				NppUiLanguage::message("ReadOnlyFileCannotBeSaved", "message").replace("$STR_REPLACE$", path), {});
+			return false;
+		}
+		if (copy || !samePath)
+		{
+			approved = disk.state == NppFileStatus::State::Missing ? QStringLiteral("missing") : disk.stamp;
+			break;
+		}
+		if (NppFileStatus::matchesRevision(path, disk, approved))
+			break;
+		approved = NppFileStatus::revision(path, disk);
 		QMessageBox dialog(QMessageBox::Warning, NppUiLanguage::port("file.changed-on-disk"),
 			NppUiLanguage::port("file.confirm-overwrite"),
 			QMessageBox::Yes | QMessageBox::No, this);
-		dialog.setTextFormat(Qt::PlainText);
 		dialog.setInformativeText(path);
-		dialog.setDefaultButton(QMessageBox::No);
-		if (dialog.exec() != QMessageBox::Yes)
+		if (!confirmFileChange(dialog))
 			return false;
 	}
 	if (auto *existing = findFile(path, copy ? nullptr : page))
@@ -1549,11 +1788,16 @@ bool PreviewWindow::writeFile(DocumentPage *page, const QString &path, bool copy
 		return false;
 	}
 
-	QSaveFile destination(path);
+	SaveDestination destination(path, approved);
 	if (const char *error = _save(page, &destination, &page->doc->info, !copy))
 	{
-		const auto reason = destination.error() == QFileDevice::NoError
-			? NppUiLanguage::port(error) : destination.errorString();
+		QString reason = NppUiLanguage::port(error);
+		if (destination.targetChanged)
+			reason = NppUiLanguage::port("file.changed-during-save");
+		else if (destination.systemError)
+			reason = QString::fromLocal8Bit(std::strerror(destination.systemError));
+		else if (destination.file.error() != QFileDevice::NoError)
+			reason = destination.file.errorString();
 		showFileError(NppUiLanguage::message("FileLockedWarning", "title"), reason, path);
 		return false;
 	}
@@ -1572,7 +1816,8 @@ bool PreviewWindow::writeFile(DocumentPage *page, const QString &path, bool copy
 	}
 	page->doc->source = Source::File;
 	page->doc->path = path;
-	page->doc->diskStamp = diskStamp(path);
+	page->doc->recordDiskRevision(destination.written);
+	setDiskReadOnly(page, NppFileStatus::inspect(path).readOnly);
 	_retirePrevious = true;
 	const bool styled = !detectLanguage || setDocumentLanguage(page, page->detectLanguage(path));
 	updateCaption(page, false);
@@ -1839,19 +2084,13 @@ void PreviewWindow::addEditMenu()
 		_columnDialog->openEditor();
 	});
 	onCommand(IDM_EDIT_TOGGLEREADONLY, [this](bool enabled) {
-		auto *page = currentDocument();
-		page->send(SCI_SETREADONLY, enabled);
-		updateCaption(page, page->isDirty());
-		updateActiveInfo(page);
+		setUserReadOnly(currentDocument(), enabled);
 	})->setCheckable(true);
+	_menus.command(IDM_EDIT_TOGGLESYSTEMREADONLY)->setCheckable(true);
 	for (int id : {IDM_EDIT_SETREADONLYFORALLDOCS, IDM_EDIT_CLEARREADONLYFORALLDOCS})
 		onCommand(id, [this, id] {
 			for (auto *page : uniqueDocuments())
-			{
-				page->send(SCI_SETREADONLY, id == IDM_EDIT_SETREADONLYFORALLDOCS);
-				updateCaption(page, page->isDirty());
-			}
-			updateActiveInfo(currentDocument());
+				setUserReadOnly(page, id == IDM_EDIT_SETREADONLYFORALLDOCS);
 		});
 	for (int id : NppLineSort::commandIds)
 		onCommand(id, [this, id] { NppLineSort::execute(*currentDocument(), id, _sort); });
@@ -1873,10 +2112,44 @@ void PreviewWindow::addEditMenu()
 	connect(qobject_cast<QMenu *>(_menus.command(IDM_EDIT_UNDO)->parent()), &QMenu::aboutToShow, this, &PreviewWindow::updateEditActions);
 }
 
+void PreviewWindow::applyReadOnly(DocumentPage *page)
+{
+	// SCI_SETREADONLY belongs to the Scintilla document shared by both views.
+	page->send(SCI_SETREADONLY, page->doc->userReadOnly || page->doc->diskReadOnly);
+	updateCaption(page, page->isDirty());
+	auto *active = currentDocument();
+	if (active && active->doc == page->doc)
+	{
+		updateReadOnlyActions(active);
+		updateEditActions();
+	}
+}
+
+void PreviewWindow::setUserReadOnly(DocumentPage *page, bool enabled)
+{
+	if (page->doc->userReadOnly == enabled)
+		return;
+	page->doc->userReadOnly = enabled;
+	applyReadOnly(page);
+	queueSnapshot();
+}
+
+void PreviewWindow::setDiskReadOnly(DocumentPage *page, bool enabled)
+{
+	// Reload installs a new Scintilla document, including when its permissions remain the same.
+	if (page->doc->diskReadOnly == enabled && bool(page->send(SCI_GETREADONLY)) == (enabled || page->doc->userReadOnly))
+		return;
+	page->doc->diskReadOnly = enabled;
+	applyReadOnly(page);
+}
+
 void PreviewWindow::updateReadOnlyActions(DocumentPage *page)
 {
 	const bool writable = !page->send(SCI_GETREADONLY);
-	_menus.command(IDM_EDIT_TOGGLEREADONLY)->setChecked(!writable);
+	auto *userReadOnly = _menus.command(IDM_EDIT_TOGGLEREADONLY);
+	userReadOnly->setEnabled(!page->doc->diskReadOnly);
+	userReadOnly->setChecked(page->doc->userReadOnly);
+	_menus.command(IDM_EDIT_TOGGLESYSTEMREADONLY)->setChecked(page->doc->diskReadOnly);
 	for (int id : NppEdit::commandIds)
 		_menus.command(id)->setEnabled(writable);
 	for (int id : NppLineSort::commandIds)
@@ -2460,6 +2733,10 @@ PreviewWindow::PreviewWindow(Load load, Restore restore, Save save, Search searc
 	_load(load), _restore(restore), _save(save), _search(search), _matches(matches), _stats(stats), _sort(sort), _menus(menuBar())
 {
 	onCommand(IDM_FILE_NEW, [this] { addDocument(Source::Untitled); });
+	connect(qApp, &QGuiApplication::applicationStateChanged, this, [this](Qt::ApplicationState state) {
+		if (state == Qt::ApplicationActive)
+			queueFileCheck(true);
+	});
 	onCommand(IDM_FILE_OPEN, &PreviewWindow::openFiles);
 	onCommand(IDM_FILE_SAVESESSION, &PreviewWindow::saveSessionFile);
 	onCommand(IDM_FILE_LOADSESSION, [this] {
@@ -2570,6 +2847,7 @@ PreviewWindow::PreviewWindow(Load load, Restore restore, Save save, Search searc
 				auto *editor = static_cast<DocumentPage *>(view->widget(index));
 				statusBar()->clearMessage();
 				updateActiveInfo(editor);
+				queueFileCheck();
 				editor->setFocus();
 			}
 			queueSnapshot();

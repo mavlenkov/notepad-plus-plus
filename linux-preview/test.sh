@@ -16,6 +16,7 @@ python3 "$preview/tests/startup.py"
 "$preview/tests/documents.sh" ui-language
 "$preview/tests/documents.sh" preferences-language
 "$preview/tests/documents.sh" file-language
+"$preview/tests/documents.sh" file-status
 "$preview/tests/documents.sh" platform-language
 "$preview/tests/documents.sh" editor-context
 "$preview/tests/documents.sh" find-history

@@ -40,6 +40,7 @@ type SortLines = unsafe extern "C" fn(
 struct DocumentInfo {
     endings: *const c_char,
     encoding: Encoding,
+    digest: [u8; 32],
 }
 
 unsafe extern "C" {
@@ -63,6 +64,27 @@ unsafe extern "C" {
         prefix: *const u8,
         prefix_length: usize,
     ) -> bool;
+    fn hash_file_bytes(
+        prefix: *const u8,
+        prefix_length: usize,
+        bytes: *const u8,
+        length: usize,
+        digest: *mut u8,
+    );
+}
+
+fn file_digest(prefix: &[u8], bytes: &[u8]) -> [u8; 32] {
+    let mut digest = [0; 32];
+    unsafe {
+        hash_file_bytes(
+            prefix.as_ptr(),
+            prefix.len(),
+            bytes.as_ptr(),
+            bytes.len(),
+            digest.as_mut_ptr(),
+        )
+    }
+    digest
 }
 
 fn line_endings(text: &[u8], default_mode: u32) -> (u32, &'static CStr) {
@@ -133,7 +155,11 @@ extern "C" fn load_document(
         Ok(decoded) => decoded,
         Err(reason) => return reason.as_ptr(),
     };
-    install_text(view, text.as_bytes(), encoding, SC_EOL_LF, info)
+    let error = install_text(view, text.as_bytes(), encoding, SC_EOL_LF, info);
+    if error.is_null() && source.is_some_and(|path| !path.is_empty()) {
+        unsafe { (*info).digest = file_digest(&[], &data) };
+    }
+    error
 }
 
 extern "C" fn restore_document(
@@ -177,6 +203,7 @@ fn install_text(
         *info = DocumentInfo {
             endings: endings.as_ptr(),
             encoding,
+            digest: [0; 32],
         }
     };
     ptr::null()
@@ -221,6 +248,7 @@ extern "C" fn save_document(
         return c"io.write-document".as_ptr();
     }
     if mark_saved {
+        info.digest = file_digest(prefix, &bytes);
         let (eol, endings) = line_endings(text, default_mode);
         info.endings = endings.as_ptr();
         send(SCI_SETEOLMODE, eol as usize, 0);

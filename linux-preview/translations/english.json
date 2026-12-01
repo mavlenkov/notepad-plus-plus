@@ -11,6 +11,7 @@
   "document.example": "example.rs",
   "document.example-copy": "example-copy.rs",
   "document.read-only": "Read Only",
+  "file.changed-during-save": "The file changed while it was being saved. Review the version on disk and try saving again.",
   "file.changed-on-disk": "File changed on disk",
   "file.confirm-overwrite": "Another program changed or deleted this file. Save the contents of this tab to the original path?",
   "file.copy-saved": "Copy saved",

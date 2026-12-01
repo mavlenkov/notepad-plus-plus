@@ -36,7 +36,7 @@ public:
 	enum class Status { Empty, Loaded, Recovered, Busy, Error };
 	struct Entry : NppSession::File
 	{
-		QString id, endings, diskStamp;
+		QString id, endings, diskStamp, acknowledgedChange;
 		Kind kind = Kind::File;
 		int number = 0, language = 0, currentEncoding = 0, savedEncoding = 0, eolMode = 2;
 		bool manualLanguage = false, dirty = false, textDirty = false;
@@ -291,6 +291,8 @@ public:
 				a["linuxDirty"] = entry.dirty ? "yes" : "no";
 				a["linuxTextDirty"] = entry.textDirty ? "yes" : "no";
 				a["linuxDiskStamp"] = entry.diskStamp;
+				if (!entry.acknowledgedChange.isEmpty())
+					a["linuxAcknowledgedChange"] = entry.acknowledgedChange;
 				a["backupFilePath"] = QString::fromLatin1(refs.value(entry.id));
 				NppSession::writeFile(writer, file);
 			}
@@ -400,7 +402,7 @@ private:
 		// These fields describe one logical buffer; caret, scroll and folds belong to each view.
 		const auto fields = [](const Entry &e) {
 			return std::tie(e.filename, e.kind, e.number, e.language, e.currentEncoding, e.savedEncoding,
-				e.eolMode, e.endings, e.manualLanguage, e.dirty, e.textDirty, e.diskStamp);
+				e.eolMode, e.endings, e.manualLanguage, e.dirty, e.textDirty, e.diskStamp, e.acknowledgedChange);
 		};
 		return fields(a) == fields(b);
 	}
@@ -766,6 +768,7 @@ inline bool SessionStore::decode(const QByteArray &xml, Snapshot &out, QMap<QStr
 			entry.eolMode = integer("linuxEolMode");
 			entry.endings = a.take("linuxEndings");
 			entry.diskStamp = a.take("linuxDiskStamp");
+			entry.acknowledgedChange = a.take("linuxAcknowledgedChange");
 			entry.manualLanguage = flag("linuxManualLanguage");
 			entry.dirty = flag("linuxDirty");
 			entry.textDirty = flag("linuxTextDirty");

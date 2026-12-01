@@ -10,7 +10,7 @@ export TMPDIR="$case_dir" XDG_RUNTIME_DIR="$case_dir" XDG_CONFIG_HOME="$case_dir
 export QT_QPA_PLATFORM=offscreen QT_QPA_PLATFORMTHEME=generic
 unset DISPLAY WAYLAND_DISPLAY SESSION_MANAGER DBUS_SESSION_BUS_ADDRESS NPP_PREVIEW_SNAPSHOT
 probe_flags=()
-if [[ $probe == document-list || $probe == windows-dialog || $probe == window-order-session ]]; then
+if [[ $probe == document-list || $probe == windows-dialog || $probe == window-order-session || $probe == file-status ]]; then
     pkg-config --cflags --libs Qt6Test > "$case_dir/qt-test.flags"
     probe_flags+=("@$case_dir/qt-test.flags")
 fi
@@ -52,17 +52,18 @@ if [[ $probe == platform-language ]]; then
         desktop=ru_RU
         [[ $language == english ]] || desktop=en_US
         timeout 20s env HOME="$case_dir/home" dbus-run-session -- "${probe_env[@]}" LC_ALL="$desktop.UTF-8" LANGUAGE="$desktop" \
-            NPP_UI_LANGUAGE="$language" "$preview/work/npp-linux-preview" -nosession
+            NPP_UI_LANGUAGE="$language" "$preview/work/npp-linux-preview" -nosession second.txt
     done
     exit 0
 fi
-if [[ $probe == preferences-language || $probe == file-language || $probe == editor-context || $probe == document-list || $probe == windows-dialog || $probe == clipboard-history ]]; then
+if [[ $probe == preferences-language || $probe == file-language || $probe == editor-context || $probe == document-list || $probe == windows-dialog || $probe == clipboard-history || $probe == file-status ]]; then
     languages=(english russian)
     if [[ $probe == preferences-language ]]; then
         languages+=(german welsh)
     fi
-    for language in "${languages[@]}"; do
-        timeout 30s "${probe_env[@]}" NPP_UI_LANGUAGE="$language" "$preview/work/npp-linux-preview" -nosession second.txt unicode.txt
+    for index in "${!languages[@]}"; do
+        timeout 30s "${probe_env[@]}" NPP_UI_LANGUAGE="${languages[index]}" PREVIEW_FILE_DETECTION_STAGE="$((index + 1))" \
+            "$preview/work/npp-linux-preview" -nosession second.txt unicode.txt
     done
     exit 0
 fi

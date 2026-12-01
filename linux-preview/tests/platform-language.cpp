@@ -1,11 +1,18 @@
 #include "../ui-language.h"
+#include "menuCmdID.h"
+#include "ScintillaEditBase.h"
+#include <QAction>
 #include <QApplication>
 #include <QFileDialog>
 #include <QJsonArray>
+#include <QKeyEvent>
 #include <QLibraryInfo>
+#include <QMainWindow>
 #include <QMessageBox>
 #include <QPluginLoader>
+#include <QPointer>
 #include <QPushButton>
+#include <QTabWidget>
 #include <QTimer>
 #include <cstdio>
 
@@ -23,6 +30,42 @@ bool hasKdeTranslations()
 	return false;
 }
 
+void verifyDirtyReload()
+{
+	QMainWindow *window = nullptr;
+	for (auto *top : QApplication::topLevelWidgets())
+		if (auto *main = qobject_cast<QMainWindow *>(top))
+			window = main;
+	if (!window || !window->windowFilePath().endsWith("/second.txt"))
+		qFatal("The named file for the reload test is missing");
+	auto *tabs = window->findChild<QTabWidget *>("mainDocumentTabs");
+	auto *page = static_cast<ScintillaEditBase *>(tabs->currentWidget());
+	const QByteArray edit("unsaved through Enter");
+	page->sends(SCI_APPENDTEXT, edit.size(), edit.constData());
+	for (auto *action : window->findChildren<QAction *>())
+		if (action->data().toInt() == IDM_FILE_RELOAD && action->isEnabled())
+		{
+			QTimer::singleShot(30, [] {
+				auto *message = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+				QPointer<QWidget> focus = QApplication::focusWidget();
+				if (!message || !focus || (focus != message && !message->isAncestorOf(focus)))
+					qFatal("Keyboard focus did not reach the reload question");
+				QKeyEvent press(QEvent::KeyPress, Qt::Key_Return, Qt::NoModifier);
+				QApplication::sendEvent(focus, &press);
+				QKeyEvent release(QEvent::KeyRelease, Qt::Key_Return, Qt::NoModifier);
+				if (focus)
+					QApplication::sendEvent(focus, &release);
+			});
+			action->trigger();
+			const QByteArray text(reinterpret_cast<const char *>(page->send(SCI_GETCHARACTERPOINTER)), page->send(SCI_GETLENGTH));
+			if (text != edit || !page->send(SCI_GETMODIFY) || !window->isWindowModified())
+				qFatal("Enter in KDE's reload question discarded the unsaved edit");
+			page->send(SCI_UNDO);
+			return;
+		}
+	qFatal("File > Reload is unavailable");
+}
+
 void verify()
 {
 	if (!hasKdeTranslations())
@@ -37,6 +80,7 @@ void verify()
 	if (NppUiLanguage::plainCaption(box.button(QMessageBox::Cancel)->text()) != cancel)
 		qFatal("Wrong standard Cancel button: %s", qPrintable(box.button(QMessageBox::Cancel)->text()));
 
+	verifyDirtyReload();
 	QFileDialog chooser;
 	chooser.open();
 	QApplication::processEvents();
@@ -51,7 +95,7 @@ void verify()
 							buttons.append(NppUiLanguage::plainCaption(button->text()));
 					if (!buttons.contains(open) || !buttons.contains(cancel))
 						qFatal("Wrong native KDE buttons: %s", qPrintable(buttons.join(", ")));
-					std::printf("PASS %s standard buttons and native KDE file chooser\n", ru ? "Russian" : "English");
+					std::printf("PASS %s standard buttons, safe Enter on dirty reload and native KDE file chooser\n", ru ? "Russian" : "English");
 					chooser.reject();
 					qApp->quit();
 					return;
