@@ -29,6 +29,13 @@
 #include "find-file-paths.h"
 #include "ui-language.h"
 
+inline QString normalizedWorkspaceExtension(const QString &configured)
+{
+	if (configured.isEmpty())
+		return {};
+	return configured.startsWith(u'.') ? configured : u'.' + configured;
+}
+
 class ProjectTree final : public QTreeWidget
 {
 public:
@@ -147,9 +154,10 @@ protected:
 class ProjectPanel final : public QDockWidget
 {
 public:
-	ProjectPanel(QWidget *parent, int index, std::function<void(const QString &)> openFile, std::function<void(int)> findProjects)
+	ProjectPanel(QWidget *parent, int index, std::function<void(const QString &)> openFile, std::function<void(int)> findProjects,
+		std::function<QString()> workspaceExtension)
 		: QDockWidget(NppUiLanguage::panel("ProjectManager", "PanelTitle") + u' ' + QString::number(index + 1), parent),
-		_index(index), _openFile(std::move(openFile)), _findProjects(std::move(findProjects))
+		_index(index), _openFile(std::move(openFile)), _findProjects(std::move(findProjects)), _workspaceExtension(std::move(workspaceExtension))
 	{
 		setObjectName(QStringLiteral("projectPanel%1").arg(index + 1));
 		auto *body = new QWidget(this);
@@ -278,15 +286,32 @@ public:
 		return true;
 	}
 
+	QString workspaceFileExtension() const
+	{
+		return _workspaceExtension ? normalizedWorkspaceExtension(_workspaceExtension()) : QString();
+	}
+	QString workspaceFileFilter() const
+	{
+		QStringList filters;
+		const auto extension = workspaceFileExtension();
+		if (!extension.isEmpty())
+			filters.append(NppUiLanguage::port("project.workspace-filter") + u" (*" + extension + u')');
+		filters.append(NppUiLanguage::port("project.all-files-filter"));
+		return filters.join(u";;");
+	}
+
 	bool saveWorkspaceAs(bool copy)
 	{
 		QString directory = _workspaceFilePath;
 		if (directory.isEmpty())
 			directory = _lastDirectory;
-		const auto path = QFileDialog::getSaveFileName(window(), menuLabel(IDM_PROJECT_SAVEASWS), directory,
-			NppUiLanguage::port("project.workspace-filter") + u";;" + NppUiLanguage::port("project.all-files-filter"));
+		auto path = QFileDialog::getSaveFileName(window(), menuLabel(IDM_PROJECT_SAVEASWS), directory,
+			workspaceFileFilter());
 		if (path.isEmpty())
 			return false;
+		const auto extension = workspaceFileExtension();
+		if (!extension.isEmpty() && QFileInfo(path).suffix().isEmpty())
+			path += extension;
 		if (!writeWorkspace(path, !copy))
 			return false;
 		_lastDirectory = QFileInfo(path).absolutePath();
@@ -391,6 +416,7 @@ private:
 	int _index;
 	std::function<void(const QString &)> _openFile;
 	std::function<void(int)> _findProjects;
+	std::function<QString()> _workspaceExtension;
 	ProjectTree *_tree;
 	QMenu *_workspaceMenu, *_projectMenu, *_folderMenu, *_fileMenu;
 	QToolButton *_workspaceButton, *_editButton;
@@ -752,7 +778,7 @@ private:
 				if (!saveWorkspaceRequest())
 					return;
 				const auto path = QFileDialog::getOpenFileName(window(), menuLabel(id), _lastDirectory,
-					NppUiLanguage::port("project.workspace-filter") + u";;" + NppUiLanguage::port("project.all-files-filter"));
+					workspaceFileFilter());
 				if (!path.isEmpty() && !openWorkspace(path, true))
 					showMessage("ProjectPanelOpenFailed", {}, QMessageBox::Ok);
 				break;

@@ -320,6 +320,20 @@ void verifyRestart(QMainWindow &window)
 	closeWindow(window);
 }
 
+void verifyWorkspaceOpen(QMainWindow &window)
+{
+	auto &first = panel(window, 1), &second = panel(window, 2), &third = panel(window, 3);
+	check(first.isVisible() && command(window, IDM_VIEW_PROJECT_PANEL_1).isChecked() && second.isHidden() && third.isHidden(),
+		"opening a configured workspace file launches only Project Panel 1");
+	check(first.workspaceFilePath() == absolute("запуск.NPPWSP") && first.tree()->root() &&
+		first.tree()->root()->text(0) == QStringLiteral("запуск.NPPWSP"), "the command-line workspace loads into the first panel");
+	auto *project = first.tree()->root()->child(0);
+	check(project && project->text(0) == QStringLiteral("Проект запуска"), "workspace XML project parsed from the custom extension");
+	auto *tabs = window.findChild<QTabWidget *>("mainDocumentTabs");
+	check(tabs && tabs->count() == 1 && window.windowFilePath().isEmpty(), "workspace file does not open as a document");
+	closeWindow(window);
+}
+
 void verifyNoSession(QMainWindow &window)
 {
 	auto &first = panel(window, 1), &second = panel(window, 2);
@@ -339,6 +353,8 @@ void verify()
 	const auto stage = qgetenv("NPP_SESSION_TEST_STAGE");
 	if (stage == "project-panels")
 		exercisePanels(*window);
+	else if (stage == "project-open-workspace")
+		verifyWorkspaceOpen(*window);
 	else if (stage == "project-restart")
 		verifyRestart(*window);
 	else if (stage == "project-nosession")

@@ -116,6 +116,6 @@
   "status.mixed-endings": "Смешанные",
   "status.mixed-endings-tip": "Смешанные окончания строк. При вводе: %1",
   "summary.read-error": "Не удалось прочитать текст из редактора.",
-  "project.workspace-filter": "Рабочая область Notepad++ (*.xml)",
+  "project.workspace-filter": "Файл рабочей области",
   "project.all-files-filter": "Все файлы (*)"
 }

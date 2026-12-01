@@ -20,9 +20,22 @@ def workspace(path, project, entries):
     path.write_text(f'<NotepadPlus>\n    <Project name="{project}">\n{body}    </Project>\n</NotepadPlus>\n', encoding="utf-8")
 
 
+def use_workspace_extension(profile):
+    ini = Path(profile.env["XDG_CONFIG_HOME"]) / "notepad-plus-plus" / "linux-preview.ini"
+    ini.parent.mkdir(exist_ok=True)
+    ini.write_text("[GUI]\nworkspaceExt=nppwsp\n", encoding="utf-8")
+
+
 def exercise(root, env):
     for language in ("english", "russian"):
+        cli = Profile(root / (language + "-cli"), env)
+        cli.env["NPP_UI_LANGUAGE"] = language
+        use_workspace_extension(cli)
+        workspace(cli.directory / "запуск.NPPWSP", "Проект запуска", ["файл.rs"])
+        cli.run("project-open-workspace", "запуск.NPPWSP")
+
         profile = Profile(root / language, env)
+        use_workspace_extension(profile)
         profile.env["NPP_UI_LANGUAGE"] = language
         folder = profile.directory / "каталог"
         folder.mkdir()

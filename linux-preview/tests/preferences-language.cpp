@@ -224,7 +224,7 @@ void verify(QDialog &dialog)
 		{"Searching", {6903, 6913, 6917}},
 		{"Backup", {6817, 6309, 6818, 6819, 6821, 6822, 6825}},
 		{"MultiInstance", {6181, 6182, 6183, 6184, 6186, 6187}},
-		{"MISC", {6312, 6313, 6325, 6361, 6366}},
+		{"MISC", {6312, 6313, 6325, 6337, 6361, 6366}},
 	};
 	auto *list = dialog.findChild<QListWidget *>();
 	auto *stack = dialog.findChild<QStackedWidget *>();

@@ -299,6 +299,7 @@ constexpr auto workspaceState = "Panels/FolderWorkspace";
 constexpr auto keepFindDialog = "Search/findDlgAlwaysVisible";
 constexpr auto preferSearchDisk = "Search/FiF_ignoreunsavedChangesInOpenedFiles";
 constexpr auto workspaceSymlinks = "File/isFawSymlinkAllowed";
+constexpr auto workspaceFileExtension = "GUI/workspaceExt";
 constexpr auto dropOpenFiles = "File/isFolderDroppedOpenFiles";
 
 std::optional<timespec> modifiedFromStamp(const QString &stamp)
@@ -736,6 +737,7 @@ private:
 	QString findFiles(const FindDialog::FileRequest &request);
 	QString replaceFiles(const FindDialog::FileRequest &request);
 	QList<ProjectPanel::FileEntry> projectFiles(unsigned panels) const;
+	bool isWorkspaceFile(const QString &path) const;
 	bool saveReplacedFile(ScintillaEditBase &editor, DocumentPage *page, const QString &path, DocumentInfo &info);
 	QString finishFindAll(qsizetype filesSearched);
 	void showFindFiles(const QString &directory = {});
@@ -1843,11 +1845,23 @@ void PreviewWindow::dropPaths(const QStringList &paths)
 	}
 }
 
+bool PreviewWindow::isWorkspaceFile(const QString &path) const
+{
+	const auto extension = normalizedWorkspaceExtension(_preferences.value(workspaceFileExtension).toString());
+	return !extension.isEmpty() && QFileInfo(path).suffix().compare(extension.mid(1), Qt::CaseInsensitive) == 0;
+}
+
 void PreviewWindow::openPaths(const QStringList &paths, bool monitorExisting)
 {
 	for (const auto &argument : paths)
 	{
 		const auto path = QFileInfo(argument).absoluteFilePath();
+		if (QFileInfo(path).isFile() && isWorkspaceFile(path) && _projects[0])
+		{
+			_projects[0]->openWorkspace(path);
+			_projects[0]->focusTree();
+			continue;
+		}
 		if (QFileInfo(path).isDir())
 		{
 			QStringList pending{path}, files;
@@ -2481,6 +2495,18 @@ void PreviewWindow::addPreferencesMenu()
 			_workspace->tree()->setAllowSymlinks(checked);
 		});
 		miscLayout->addWidget(symlinks);
+		auto *workspaceRow = new QHBoxLayout;
+		auto *workspaceLabel = new QLabel(NppUiLanguage::dialog("Preference/MISC", IDC_WORKSPACEFILEEXT_STATIC), misc);
+		auto *workspaceEdit = new QLineEdit(_preferences.value(workspaceFileExtension).toString(), misc);
+		workspaceEdit->setObjectName("workspaceFileExt");
+		workspaceLabel->setBuddy(workspaceEdit);
+		workspaceRow->addWidget(workspaceLabel);
+		workspaceRow->addWidget(workspaceEdit);
+		workspaceRow->addStretch();
+		miscLayout->addLayout(workspaceRow);
+		connect(workspaceEdit, &QLineEdit::textChanged, &dialog, [this](const QString &text) {
+			_preferences.setValue(workspaceFileExtension, text);
+		});
 		miscLayout->addStretch();
 		pages->addWidget(misc);
 		connect(categories, &QListWidget::currentRowChanged, pages, &QStackedWidget::setCurrentIndex);
@@ -3389,7 +3415,7 @@ void PreviewWindow::addProjectPanels()
 		auto *panel = new ProjectPanel(this, i, [this](const QString &path) { openPaths({path}); }, [this](unsigned panels) {
 			if (_findDialog && currentDocument())
 				_findDialog->showProjects(panels, textForFind(*currentDocument()));
-		});
+		}, [this] { return _preferences.value(workspaceFileExtension).toString(); });
 		_projects[i] = panel;
 		addDockWidget(Qt::LeftDockWidgetArea, panel);
 		panel->hide();
