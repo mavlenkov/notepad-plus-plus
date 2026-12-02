@@ -13,19 +13,25 @@ accepts as-is). The clone used for verification is kept out of the tree at
 
 | Command | Upstream code path | Notes |
 |---|---|---|
-| Pretty print (`Ctrl+Alt+Shift+B`) | `sciDocPrettyPrintQuickXml` logic over `QuickXml::XmlFormater::prettyPrint()` | options fixed at upstream defaults; indent chars/EOL follow the editor document |
-| Pretty print - indent attributes (`Ctrl+Alt+Shift+A`) | same, `indentAttributes = true` | upstream moves only the 2nd+ attribute of a tag onto its own line |
-| Linearize XML (`Ctrl+Alt+Shift+L`) | `sciDocLinearizeQuickXml` logic over `XmlFormater::linearize()` | keeps the document trailing newline, like upstream |
+| Pretty print (`Ctrl+Alt+Shift+B`) | `sciDocPrettyPrintQuickXml` logic over `QuickXml::XmlFormater::prettyPrint()` | Config.h defaults (ppAutoclose=true, maxIndentLevel=0, ensureConformity); indent chars/EOL follow the editor document |
+| Pretty print - indent attributes (`Ctrl+Alt+Shift+A`) | same, `indentAttributes = true` | upstream moves only the 2nd+ attribute of a tag onto its own aligned line |
+| Linearize (`Ctrl+Alt+Shift+L`) | `sciDocLinearizeQuickXml` logic over `XmlFormater::linearize()` | same option set as upstream's linearize handler; keeps the document trailing newline |
 | Current XML Path | `XmlFormater::currentPath()` with `XPATH_MODE_WITHNAMESPACE` | display is adapted: message box instead of the upstream dialog |
 
 ## What is adapted, not upstream
 
 - **Check XML syntax now**: upstream validates with MSXML (Windows-only COM). The pilot
-  checks tag balance over the upstream QuickXml tokenizer (`XmlParser::parseNext`) and
-  reports the first mismatch with a byte position. No DTD/XSD validation.
-- **Text replacement**: upstream uses `SCI_SETTEXT` (not undoable per-line). The pilot
-  replaces the document as one undoable target replacement, so a single Undo reverts
-  any formatting command.
+  parses with QXmlStreamReader plus the single-root document rule and reports the error
+  with line and column. Verified: multiple roots, duplicate attributes and raw `&` are
+  rejected; namespaced cyrillic XML passes. No DTD/XSD validation.
+- **Text replacement**: upstream `SetWorkText` uses `SCI_SETTEXT`/`SCI_REPLACESEL`. The
+  pilot replaces the same byte range as one undoable target replacement, so a single
+  Undo reverts any formatting command.
+- Formatting scope follows `ScintillaDoc::GetWorkText`: a non-empty selection is
+  formatted in place (prefix/suffix bytes untouched), otherwise the whole document.
+- Menu order and entry names mirror `nppMenu.cpp` ("Check XML syntax now" first,
+  the entry is "Linearize"); shortcuts are the upstream Ctrl+Alt+Shift+letter.
+- The upstream license text (GPL v3) ships in `LICENSE` next to this file.
 - Menu glue and the plugin host (`plugin-api.h`, `window.cpp`) are pilot-specific.
 
 ## Not supported (and why)

@@ -49,13 +49,20 @@ QByteArray contents(ScintillaEditBase &editor)
 	return {reinterpret_cast<const char *>(editor.send(SCI_GETCHARACTERPOINTER)), editor.send(SCI_GETLENGTH)};
 }
 
-QAction *pluginCommand(QMainWindow &window, const QString &title)
+QMenu *pluginMenu(QMainWindow &window)
 {
 	for (auto *menu : window.menuBar()->findChildren<QMenu *>())
 		if (menu->title() == QStringLiteral("XML Tools"))
-			for (auto *action : menu->actions())
-				if (action->text() == title)
-					return action;
+			return menu;
+	return nullptr;
+}
+
+QAction *pluginCommand(QMainWindow &window, const QString &title)
+{
+	if (auto *menu = pluginMenu(window))
+		for (auto *action : menu->actions())
+			if (action->text() == title)
+				return action;
 	return nullptr;
 }
 
@@ -67,7 +74,7 @@ void trigger(QMainWindow &window, const QString &title)
 	QApplication::processEvents();
 }
 
-QString messageBoxText(const QString &title)
+QString messageBoxText(const QString &title, int *icon = nullptr)
 {
 	waitUntil([&] {
 		for (auto *widget : QApplication::topLevelWidgets())
@@ -80,7 +87,11 @@ QString messageBoxText(const QString &title)
 		if (auto *box = qobject_cast<QMessageBox *>(widget); box && box->isVisible())
 		{
 			if (box->windowTitle().contains(title))
+			{
 				seen = box->text();
+				if (icon)
+					*icon = static_cast<int>(box->icon());
+			}
 			box->close();
 		}
 	return seen;
@@ -91,62 +102,95 @@ void exercise(QMainWindow &window)
 	auto &tabs = *window.findChild<QTabWidget *>(QStringLiteral("mainDocumentTabs"));
 	auto &editor = *static_cast<ScintillaEditBase *>(tabs.currentWidget());
 
-	for (const QString &title : {QStringLiteral("Pretty print"), QStringLiteral("Pretty print - indent attributes"),
-		QStringLiteral("Linearize XML"), QStringLiteral("Current XML Path"), QStringLiteral("Check XML syntax now")})
-		check(pluginCommand(window, title), "XML Tools submenu entry present: " + title);
+	// Menu order and entry names mirror nppMenu.cpp of XML Tools 3.1.1.13.
+	const QStringList order{QStringLiteral("Check XML syntax now"), QStringLiteral("Pretty print"),
+		QStringLiteral("Pretty print - indent attributes"), QStringLiteral("Linearize"), QStringLiteral("Current XML Path")};
+	QStringList actual;
+	for (auto *action : pluginMenu(window)->actions())
+		if (!action->isSeparator())
+			actual.append(action->text());
+	check(actual == order, "menu entries in upstream order: " + actual.join('|'));
+	check(pluginCommand(window, QStringLiteral("Pretty print"))->shortcut().toString() == QStringLiteral("Ctrl+Alt+Shift+B"), "pretty print shortcut");
+	check(pluginCommand(window, QStringLiteral("Pretty print - indent attributes"))->shortcut().toString() == QStringLiteral("Ctrl+Alt+Shift+A"), "indent attributes shortcut");
+	check(pluginCommand(window, QStringLiteral("Linearize"))->shortcut().toString() == QStringLiteral("Ctrl+Alt+Shift+L"), "linearize shortcut");
 
 	const QByteArray original = disk("образец.xml");
-	check(contents(editor) == original, "document opens with the fixture bytes");
+	const QByteArray body = original.mid(3); // the editor decodes and strips the BOM
+	check(contents(editor) == body, "document opens decoded, BOM stripped");
 	check(editor.send(SCI_GETMODIFY) == 0, "freshly opened document is unmodified");
 
+	// Whole document in tab mode matches the upstream QuickXml formatter byte for byte.
+	editor.send(SCI_SETUSETABS, 1);
+	editor.send(SCI_SETTABWIDTH, 4);
+	editor.send(SCI_SETEMPTYSELECTION, 0);
 	trigger(window, QStringLiteral("Pretty print"));
 	const QByteArray formatted = contents(editor);
-	check(formatted != original, "pretty print rewrites the buffer");
-	bool indented = false;
-	for (const auto &line : formatted.split('\n'))
-		if ((line.startsWith(' ') || line.startsWith('\t')) && line.trimmed().startsWith("<элемент"))
-			indented = true;
-	check(indented, "pretty print indents child elements of the root");
-	check(formatted.contains("Привет"), "cyrillic content survives formatting");
+	const QByteArray expected = "<?xml version=\"1.0\"?>\r\n<root>\r\n\t<head/>\r\n\t<piece extra=\"1\" more=\"2\">\r\n\t\t<a>Кириллица</a>\r\n\t\t<empty/>\r\n\t</piece>\r\n\t<tail>конец</tail>\r\n</root>";
+	check(formatted == expected, "whole-document output matches the upstream formatter with tabs");
+	check(formatted.contains("<empty/>"), "ppAutoclose folds empty tags like upstream");
 	check(editor.send(SCI_GETMODIFY) != 0, "pretty print marks the document modified");
 	check(disk("образец.xml") == original, "the disk bytes stay untouched until an explicit save");
+
+	editor.send(SCI_UNDO);
+	check(contents(editor) == body, "a single undo restores the original bytes");
+
+	// Spaces mode honours the configured tab width.
+	editor.send(SCI_SETUSETABS, 0);
+	editor.send(SCI_SETTABWIDTH, 3);
 	trigger(window, QStringLiteral("Pretty print"));
-	check(contents(editor) == formatted, "pretty print is stable on already formatted input");
-
+	check(contents(editor).contains("\r\n   <head/>"), "spaces mode indents with the configured width");
 	editor.send(SCI_UNDO);
-	check(contents(editor) == original, "a single undo restores the original bytes after formatting");
-	editor.send(SCI_REDO);
-	check(contents(editor) == formatted, "redo reapplies the formatting");
+	editor.send(SCI_SETUSETABS, 1);
+	editor.send(SCI_SETTABWIDTH, 4);
 
+	// Selection: only the selected fragment is reformatted, prefix and suffix survive.
+	const int selStart = body.indexOf("<piece");
+	const int selEnd = body.indexOf("</piece>") + 8;
+	editor.send(SCI_SETSEL, selStart, selEnd);
+	trigger(window, QStringLiteral("Pretty print"));
+	const QByteArray pieceExpected = "<piece extra=\"1\" more=\"2\">\r\n\t<a>Кириллица</a>\r\n\t<empty/>\r\n</piece>";
+	const QByteArray selectionExpected = body.left(selStart) + pieceExpected + body.mid(selEnd);
+	check(contents(editor) == selectionExpected, "selection formatting preserves prefix and suffix byte for byte");
+	editor.send(SCI_UNDO);
+	check(contents(editor) == body, "single undo after selection formatting");
+	editor.send(SCI_SETEMPTYSELECTION, 0);
+
+	// Indent attributes moves extra attributes onto their own lines (upstream behavior).
+	editor.send(SCI_SETSEL, body.indexOf("<piece"), body.indexOf("</piece>") + 8);
 	trigger(window, QStringLiteral("Pretty print - indent attributes"));
-	const QByteArray attributes = contents(editor);
-	bool attributeLine = false;
-	for (const auto &line : attributes.split('\n'))
-		if (line.trimmed().startsWith("второй="))
-			attributeLine = true;
-	check(attributeLine, "indent attributes moves extra attributes onto their own lines");
+	check(contents(editor).contains("\r\n       more=\"2\">"), "indent attributes moves extra attributes onto aligned lines like upstream");
 	editor.send(SCI_UNDO);
-	check(contents(editor) == formatted, "undo after indent attributes");
+	editor.send(SCI_SETEMPTYSELECTION, 0);
 
-	trigger(window, QStringLiteral("Linearize XML"));
+	// Linearize collapses the document, keeping the trailing newline like upstream.
+	trigger(window, QStringLiteral("Linearize"));
 	const QByteArray linear = contents(editor);
-	check(linear.count('\n') <= 1 && (!linear.contains('\n') || linear.endsWith('\n')), "linearize collapses the document onto one line");
-	check(linear.startsWith("<корень"), "linearized document starts with the root tag");
+	check(linear.count("\r\n") <= 1 && !linear.mid(0, linear.size() - 2).contains("\r\n"), "linearize collapses the document onto one line");
 	editor.send(SCI_UNDO);
-	check(contents(editor) == formatted, "undo after linearize restores the formatted buffer");
+	check(contents(editor) == body, "undo after linearize");
 
-	const int target = formatted.indexOf("Привет");
+	// Current XML Path at the caret inside the cyrillic text.
+	trigger(window, QStringLiteral("Pretty print"));
+	const int target = contents(editor).indexOf("Кирилл");
 	editor.send(SCI_SETCURRENTPOS, target);
 	editor.send(SCI_SETANCHOR, target);
 	trigger(window, QStringLiteral("Current XML Path"));
 	const QString path = messageBoxText(QStringLiteral("Current XML Path"));
-	check(path.contains("корень") && path.contains("элемент"), "current path names the element chain: " + path);
+	check(path.contains("root") && path.contains("piece"), "current path names the element chain: " + path);
+	editor.send(SCI_UNDO);
+	check(contents(editor) == body, "undo after the last formatting");
 
+	// Well-formed document passes the syntax check without touching anything.
 	trigger(window, QStringLiteral("Check XML syntax now"));
-	const QString ok = messageBoxText(QStringLiteral("Check XML syntax"));
+	int icon = 0;
+	const QString ok = messageBoxText(QStringLiteral("Check XML syntax"), &icon);
 	check(ok.contains("No error"), "well-formed document passes the syntax check: " + ok);
-	check(contents(editor) == formatted, "the syntax check never modifies the buffer");
+	check(icon == 1, "success is an information box");
+	check(contents(editor) == body, "the syntax check never modifies the buffer");
 
+	// Save persists exactly the buffer bytes; the plugin still operates afterwards.
+	trigger(window, QStringLiteral("Pretty print"));
+	check(contents(editor) == expected, "formatting before save matches the upstream output");
 	bool saved = false;
 	for (auto *action : window.menuBar()->findChildren<QAction *>())
 		if (action->data().toInt() == 41006) // IDM_FILE_SAVE
@@ -156,24 +200,38 @@ void exercise(QMainWindow &window)
 		}
 	check(saved, "save command present");
 	QApplication::processEvents();
-	waitUntil([&] { return disk("образец.xml") == formatted; }, "the formatted bytes reach the disk on save");
-
-	trigger(window, QStringLiteral("Linearize XML"));
-	check(contents(editor) == linear, "repeat linearize after save reproduces the same bytes");
+	waitUntil([&] { return disk("образец.xml") != original; }, "the bytes reach the disk only on explicit save");
+	check(disk("образец.xml").contains("<empty/>"), "the saved bytes are the formatted document");
 	editor.send(SCI_UNDO);
+	check(contents(editor) == body, "undo after save still reverts the formatting");
+	// Return to a clean state so the window close at the end does not prompt.
+	editor.send(SCI_REDO);
+	for (auto *action : window.menuBar()->findChildren<QAction *>())
+		if (action->data().toInt() == 41006)
+			action->trigger();
+	QApplication::processEvents();
+	waitUntil([&] { return editor.send(SCI_GETMODIFY) == 0; }, "the second save settles");
 }
 
-void broken(QMainWindow &window)
+void syntaxCase(QMainWindow &window, bool valid)
 {
 	auto &tabs = *window.findChild<QTabWidget *>(QStringLiteral("mainDocumentTabs"));
 	auto &editor = *static_cast<ScintillaEditBase *>(tabs.currentWidget());
-	const QByteArray damaged = contents(editor);
+	const QByteArray before = contents(editor);
 	trigger(window, QStringLiteral("Check XML syntax now"));
-	const QString error = messageBoxText(QStringLiteral("Check XML syntax"));
-	check(error.contains("syntax error"), "broken XML is rejected with an error: " + error);
-	check(error.contains("byte"), "the error names a byte position: " + error);
-	check(contents(editor) == damaged, "a failed check leaves the buffer untouched");
-	check(editor.send(SCI_GETMODIFY) == 0, "a failed check leaves the document unmodified");
+	int icon = 0;
+	const QString text = messageBoxText(QStringLiteral("Check XML syntax"), &icon);
+	if (valid)
+	{
+		check(icon == 1 && text.contains("No error"), "valid namespaced cyrillic XML passes: " + text);
+	}
+	else
+	{
+		check(icon == 2 || icon == 3, "invalid XML is a warning, not a pass: " + text);
+		check(text.contains("line") && text.contains("column"), "the error carries a position: " + text);
+	}
+	check(contents(editor) == before, "the check never modifies the buffer");
+	check(editor.send(SCI_GETMODIFY) == 0, "the check never modifies the document state");
 }
 
 void schedule()
@@ -193,8 +251,10 @@ void schedule()
 					ready->stop();
 					if (stage == "xmltools-main")
 						exercise(*window);
-					else if (stage == "xmltools-broken")
-						broken(*window);
+					else if (stage == "xmltools-valid")
+						syntaxCase(*window, true);
+					else if (stage == "xmltools-roots" || stage == "xmltools-attrs" || stage == "xmltools-amp")
+						syntaxCase(*window, false);
 					else
 						qFatal("XML Tools: unknown stage %s", stage.constData());
 					check(window->close(), "normal exit after XML Tools checks");

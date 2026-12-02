@@ -111,7 +111,7 @@ mkdir -p -- "$work/tmp"
     plugin_engine="$preview/plugins/xmltools/quickxml"
     if [[ -f "$plugin_source" ]] && { [[ ! -f "$plugin" ]] || [[ "$plugin_source" -nt "$plugin" ]] || [[ -n $(find "$plugin_engine" -newer "$plugin" -print -quit 2>/dev/null) ]]; }; then
         mkdir -p "$work/plugins/xmltools"
-        c++ -std=c++17 -O2 -w -fPIC -shared -include cstring -include cctype             "$plugin_source" "$plugin_engine/XmlParser.cpp" "$plugin_engine/XmlFormater.cpp" -o "$plugin.new"
+        c++ -std=c++17 -O2 -w -fPIC -shared -include cstring -include cctype -I"$repo/scintilla/include" $(pkg-config --cflags Qt6Core) "$plugin_source" "$plugin_engine/XmlParser.cpp" "$plugin_engine/XmlFormater.cpp" $(pkg-config --libs Qt6Core) -o "$plugin.new"
         mv -- "$plugin.new" "$plugin"
     fi
 
