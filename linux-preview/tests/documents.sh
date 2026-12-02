@@ -10,7 +10,7 @@ export TMPDIR="$case_dir" XDG_RUNTIME_DIR="$case_dir" XDG_CONFIG_HOME="$case_dir
 export QT_QPA_PLATFORM=offscreen QT_QPA_PLATFORMTHEME=generic
 unset DISPLAY WAYLAND_DISPLAY SESSION_MANAGER DBUS_SESSION_BUS_ADDRESS NPP_PREVIEW_SNAPSHOT
 probe_flags=()
-if [[ $probe == document-list || $probe == windows-dialog || $probe == window-order-session || $probe == file-status || $probe == monitoring || $probe == new-document ]]; then
+if [[ $probe == document-list || $probe == windows-dialog || $probe == window-order-session || $probe == file-status || $probe == monitoring || $probe == new-document || $probe == hash-tools ]]; then
     pkg-config --cflags --libs Qt6Test > "$case_dir/qt-test.flags"
     probe_flags+=("@$case_dir/qt-test.flags")
 fi

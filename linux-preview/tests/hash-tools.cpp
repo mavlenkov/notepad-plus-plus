@@ -14,6 +14,7 @@
 #include <QPushButton>
 #include <QTabWidget>
 #include <QTimer>
+#include <QTest>
 
 #include <ScintillaEditBase.h>
 
@@ -97,6 +98,42 @@ void textVectors(QMainWindow &window)
 		check(result->toPlainText() == QLatin1String(test.unicode), "unicode input hashed as UTF-8");
 		input->setPlainText(QString());
 		check(result->toPlainText().isEmpty(), "empty input clears the digest");
+
+		// Whole-text mode digests the Win32 edit bytes: line breaks are hashed as CRLF.
+		const auto crlfVector = QLatin1String(
+			test.id == IDM_TOOL_MD5_GENERATE ? "380f23bb9d12444be9d2073fc6bac3fc"
+			: test.id == IDM_TOOL_SHA1_GENERATE ? "fee30dbac0720edfdf6d8d5718106a6fae9d9496"
+			: test.id == IDM_TOOL_SHA256_GENERATE ? "3a8f9f56739a47856721125e7db7141f0bfa3c411b7575011ee298047b01825a"
+			: "bdcb9821fb484c42608f173fc2e1da374671872534e7137fdc368bee5b2923e4"
+			  "2da96702bfcc67c88392e84f8492041d305ce7b65d8c02044e92494a3a21cb90");
+		input->setPlainText(QStringLiteral("abc\nxyz"));
+		check(result->toPlainText() == crlfVector, "whole-text line breaks hashed as CRLF");
+		// Real keys: typing a,b,c then Enter then x,y,z must produce the same digest.
+		input->clear();
+		input->setFocus();
+		QTest::keyClicks(input, QStringLiteral("abc"));
+		QTest::keyClick(input, Qt::Key_Return);
+		QTest::keyClicks(input, QStringLiteral("xyz"));
+		check(result->toPlainText() == crlfVector, "real Enter key digested as CRLF bytes");
+		// A trailing Enter digests the trailing CRLF as well.
+		const auto trailingVector = QLatin1String(
+			test.id == IDM_TOOL_MD5_GENERATE ? "c13b6afecf97ea6b38d21a8f5167fa1e"
+			: test.id == IDM_TOOL_SHA1_GENERATE ? "34d4150adc3347f1dd8ce19fdf65b74d971ab602"
+			: test.id == IDM_TOOL_SHA256_GENERATE ? "552bab6864c7a7b69a502ed1854b9245c0e1a30f008aaa0b281da62585fdb025"
+			: "e3bcf148cf4aba61ad59042dcca53e018f685cdc009f5e9f239e6f83de6dcc4d"
+			  "8ef0c714721b596627b7d8f9e2edb6c093298f95589c47ba82e439e1ae519f41");
+		input->setPlainText(QStringLiteral("abc\n"));
+		check(result->toPlainText() == trailingVector, "trailing line break hashed as CRLF");
+		// Unicode lines keep their UTF-8 bytes around the CRLF.
+		const auto unicodeCrlfVector = QLatin1String(
+			test.id == IDM_TOOL_MD5_GENERATE ? "f5e078b6a9aaa1927daca9b84c18db0c"
+			: test.id == IDM_TOOL_SHA1_GENERATE ? "64b6c8ca56f23fbe191c14963ed4139ea963cae9"
+			: test.id == IDM_TOOL_SHA256_GENERATE ? "531526dc0685cece91f535b67611a4024066601b3a1d449086793879bcf85ace"
+			: "8bb3bc2ff9997d02f409cdfc957ab6f0be526a21cd599cc2d060a5034a050645"
+			  "f08cfa03eed17dba9c3afa0f27e6628768b6db48b436b20d9be80f5c4121410a");
+		input->setPlainText(QString::fromUtf8("中\n文"));
+		check(result->toPlainText() == unicodeCrlfVector, "unicode multiline hashed as UTF-8 with CRLF");
+		input->setPlainText(QString());
 
 		// Per-line mode: lines hashed separately, empty lines stay empty,
 		// a trailing newline does not add an extra line, CRLF stripped per line.

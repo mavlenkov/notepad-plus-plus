@@ -113,7 +113,13 @@ inline QString digestPerLine(const QString &text, Algorithm algorithm)
 
 inline QString digestWhole(const QString &text, Algorithm algorithm)
 {
-	return digest(text.toUtf8(), algorithm);
+	// The upstream multiline EDIT control stores line breaks as CRLF and GetDlgItemText
+	// returns them verbatim, so the digested UTF-8 bytes carry \r\n even though the Qt
+	// edit normalizes its display to LF. Per-line mode is unaffected: line breaks never
+	// enter the digested bytes there.
+	auto win32Bytes = text;
+	win32Bytes.replace(QLatin1Char('\n'), QStringLiteral("\r\n"));
+	return digest(win32Bytes.toUtf8(), algorithm);
 }
 
 // Qt text edits normalize CRLF to LF on display; the clipboard keeps the upstream CRLF.
