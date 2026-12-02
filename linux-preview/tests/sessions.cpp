@@ -11,6 +11,7 @@
 #include <QThread>
 #include <QFile>
 #include <QFileDialog>
+#include <QLineEdit>
 #include <QKeyEvent>
 #include <QMainWindow>
 #include <QMessageBox>
@@ -93,6 +94,21 @@ void answerCommand(QMainWindow &window, int id, std::initializer_list<QMessageBo
 	guard.start(0);
 	command(window, id);
 	require(answered, "command asked before changing or closing a document");
+}
+
+void choose(QMainWindow &window, int commandId, const QString &path)
+{
+	QTimer::singleShot(0, [&] {
+		auto *dialog = qobject_cast<QFileDialog *>(QApplication::activeModalWidget());
+		if (!dialog)
+			qFatal("Session stage %s: requested file dialog did not appear", qgetenv("NPP_SESSION_TEST_STAGE").constData());
+		auto *name = dialog->findChild<QLineEdit *>("fileNameEdit");
+		if (!name)
+			qFatal("Session stage %s: file name field missing", qgetenv("NPP_SESSION_TEST_STAGE").constData());
+		name->setText(path);
+		QMetaObject::invokeMethod(dialog, "accept", Qt::DirectConnection);
+	});
+	command(window, commandId);
 }
 
 ScintillaEditBase &pageAt(QTabWidget &tabs, int index)
@@ -439,6 +455,11 @@ void spellingSession(QMainWindow &window, QTabWidget &tabs)
 	clone.sends(SCI_REPLACESEL, 0, "z");
 	save();
 	require(bytes("mixed.txt") == original + "z", "editing through the shared second view preserves the spellings");
+
+	choose(window, IDM_FILE_SAVEAS, QStringLiteral("copied.txt"));
+	require(bytes("copied.txt") == original + "z" && bytes("mixed.txt") == original + "z",
+		"Save As writes the exact spellings under the new name and leaves the source file intact");
+	require(!window.isWindowModified(), "Save As marks the copy saved");
 }
 
 void paint(ScintillaEditBase &page)

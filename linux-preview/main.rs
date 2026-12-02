@@ -29,7 +29,7 @@ type Search =
     extern "C" fn(View, u32, u32, u32, *const c_char, *const c_char, *mut isize) -> *const c_char;
 type Load = extern "C" fn(View, *const c_char, FileReadOptions, *mut DocumentInfo) -> *const c_char;
 type Restore =
-    extern "C" fn(View, *const u8, usize, Encoding, u32, *const c_char, *mut DocumentInfo) -> *const c_char;
+    extern "C" fn(View, *const u8, usize, Encoding, u32, *const c_char, *const u8, usize, *mut DocumentInfo) -> *const c_char;
 type Save = extern "C" fn(View, *mut c_void, *mut DocumentInfo, bool) -> *const c_char;
 type SortLines = unsafe extern "C" fn(
     *const *const c_char,
@@ -108,7 +108,9 @@ unsafe extern "C" {
     fn open_window(
         argc: i32,
         argv: *mut *mut c_char,
-        track: extern "C" fn(isize, isize, isize, bool),
+        track: extern "C" fn(isize, isize, isize, isize, bool, u32),
+        forget: extern "C" fn(isize),
+        export_spellings: extern "C" fn(isize, *mut usize) -> *const u8,
         load: Load,
         restore: Restore,
         save: Save,
@@ -279,13 +281,16 @@ fn open_file(
 // legacy bytes as a content-alignment fallback when positional tracking is
 // unavailable or was invalidated outside the tracked editor.
 struct SpellingEntry {
-    tags: Option<Vec<u8>>,
-    variants: Vec<Vec<u8>>,
+    /// Original encoding of the document the spellings belong to. Saving in a
+    /// different encoding is a conversion and needs no spellings.
+    page: u32,
+    tags: Option<Vec<u16>>,
     reference: Vec<u8>,
     /// Tag segments of recent deletions by position and byte length. Undoing a
     /// deletion is an insertion of the same bytes at the same position, so the
     /// remembered segment restores the original spellings instead of zeros.
-    deleted: Vec<(usize, usize, Vec<u8>)>,
+    /// Sized to cover the deepest undo a user can perform, not a few steps.
+    deleted: Vec<(usize, usize, Vec<u16>)>,
 }
 
 static SPELLINGS: OnceLock<Mutex<HashMap<isize, SpellingEntry>>> = OnceLock::new();
@@ -295,23 +300,41 @@ fn spellings() -> &'static Mutex<HashMap<isize, SpellingEntry>> {
 }
 
 // Called from the GUI thread for every text insertion and deletion in a tracked
-// or untracked editor. Untracked documents cost one failed lookup per edit.
+// or untracked editor. `flags` are the Scintilla modification flags, so undo and
+// redo operations are told apart from ordinary typing; `view` identifies the
+// notifying widget, because a document shared between the two views reports the
+// same edit once per view while two genuine identical edits in a row come from
+// the same view.
 #[unsafe(no_mangle)]
-extern "C" fn preview_track_edit(document: isize, position: isize, length: isize, inserted: bool) {
+extern "C" fn preview_track_edit(
+    document: isize,
+    view: isize,
+    position: isize,
+    length: isize,
+    inserted: bool,
+    flags: u32,
+) {
+    const SC_PERFORMED_UNDO: u32 = 0x20;
+    const SC_PERFORMED_REDO: u32 = 0x40;
     if document == 0 || position < 0 || length < 0 {
         return;
     }
-    // A document shared between the two views notifies every view of the same
-    // edit. Genuine consecutive edits cannot be identical in all four fields,
-    // so dropping an exact repeat of the previous event is safe deduplication.
-    static LAST: OnceLock<Mutex<(isize, isize, isize, bool)>> = OnceLock::new();
-    let last = LAST.get_or_init(|| Mutex::new((0, -1, -1, false)));
-    let event = (document, position, length, inserted);
+    // Shared documents notify every view of the same edit. Genuine repeated
+    // edits arrive from one view, so only an immediate repeat from a DIFFERENT
+    // view is a duplicate notification rather than a real second edit.
+    static LAST: OnceLock<Mutex<(isize, isize, isize, isize, bool)>> = OnceLock::new();
+    let last = LAST.get_or_init(|| Mutex::new((0, 0, -1, -1, false)));
     if let Ok(mut previous) = last.lock() {
-        if *previous == event {
+        let duplicate = previous.0 == document
+            && previous.2 == position
+            && previous.3 == length
+            && previous.4 == inserted
+            && previous.1 != view
+            && previous.1 != 0;
+        *previous = (document, view, position, length, inserted);
+        if duplicate {
             return;
         }
-        *previous = event;
     }
     let Ok(mut map) = spellings().lock() else {
         return;
@@ -325,23 +348,31 @@ extern "C" fn preview_track_edit(document: isize, position: isize, length: isize
     let (pos, len) = (position as usize, length as usize);
     if inserted {
         if pos <= tags.len() {
-            let restored = entry
-                .deleted
-                .iter()
-                .rposition(|&(at, n, _)| at == pos && n == len)
-                .map(|index| entry.deleted.remove(index).2);
-            let segment = restored.unwrap_or_else(|| vec![0; len]);
-            if segment.len() == len {
-                tags.splice(pos..pos, segment);
-            } else {
-                tags.splice(pos..pos, std::iter::repeat_n(0, len));
-            }
+            // Only a replayed undo/redo may restore remembered spellings; plain
+            // typing at the same position is new canonical text.
+            let replayed = flags & (SC_PERFORMED_UNDO | SC_PERFORMED_REDO) != 0;
+            let restored = replayed
+                .then(|| {
+                    entry
+                        .deleted
+                        .iter()
+                        .rposition(|&(at, n, _)| at == pos && n == len)
+                        .map(|index| entry.deleted.remove(index).2)
+                })
+                .flatten();
+            let segment = match restored {
+                Some(segment) if segment.len() == len => segment,
+                _ => vec![0u16; len],
+            };
+            tags.splice(pos..pos, segment);
         }
     } else if pos + len <= tags.len() {
-        let segment: Vec<u8> = tags.drain(pos..pos + len).collect();
+        let segment: Vec<u16> = tags.drain(pos..pos + len).collect();
         if segment.iter().any(|&tag| tag != 0) {
             entry.deleted.push((pos, len, segment));
-            if entry.deleted.len() > 64 {
+            // Scintilla keeps effectively unlimited undo depth; cap memory, not
+            // user-visible depth: far more steps than any undo session reaches.
+            if entry.deleted.len() > 8192 {
                 entry.deleted.remove(0);
             }
         }
@@ -364,6 +395,91 @@ fn remember_spellings(view: View, entry: Option<SpellingEntry>) {
             }
         }
     }
+}
+
+// Forget every remembered spelling of a document whose last view closed.
+// Without this the registry would accumulate dead entries for the process
+// lifetime, and a recycled document pointer could inherit foreign spellings.
+#[unsafe(no_mangle)]
+extern "C" fn preview_forget_document(document: isize) {
+    if document != 0
+        && let Ok(mut map) = spellings().lock()
+    {
+        map.remove(&document);
+    }
+}
+
+thread_local! {
+    static EXPORT_BUFFER: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+// Serialize the nonzero spelling tags of a document as NPS1 + u32le count +
+// (u32le position + u16le tag) entries into a thread-local buffer, returning
+// its pointer and length. The pointer is valid until the next export on this
+// thread; the GUI copies the bytes synchronously. Null when nothing is tracked.
+#[unsafe(no_mangle)]
+extern "C" fn preview_export_spellings(document: isize, length: *mut usize) -> *const u8 {
+    if !length.is_null() {
+        unsafe { *length = 0 };
+    }
+    if document == 0 {
+        return ptr::null();
+    }
+    let serialized = spellings().lock().ok().and_then(|map| {
+        let entry = map.get(&document)?;
+        let tags = entry.tags.as_ref()?;
+        let nonzero: Vec<(u32, u16)> = tags
+            .iter()
+            .enumerate()
+            .filter(|&(_, &tag)| tag != 0)
+            .map(|(pos, &tag)| (pos as u32, tag))
+            .collect();
+        if nonzero.is_empty() {
+            return None;
+        }
+        let mut out = Vec::with_capacity(8 + nonzero.len() * 6);
+        out.extend_from_slice(b"NPS1");
+        out.extend_from_slice(&(nonzero.len() as u32).to_le_bytes());
+        for (pos, tag) in nonzero {
+            out.extend_from_slice(&pos.to_le_bytes());
+            out.extend_from_slice(&tag.to_le_bytes());
+        }
+        Some(out)
+    });
+    let Some(bytes) = serialized else {
+        return ptr::null();
+    };
+    EXPORT_BUFFER.with(|buffer| {
+        let mut buffer = buffer.borrow_mut();
+        *buffer = bytes;
+        if !length.is_null() {
+            unsafe { *length = buffer.len() };
+        }
+        buffer.as_ptr()
+    })
+}
+
+// Parse an exported spelling blob into a dense per-byte tag vector sized for
+// the restored text. Invalid or inconsistent blobs yield no tags at all.
+fn parse_spellings(blob: &[u8], text_len: usize) -> Option<Vec<u16>> {
+    if blob.len() < 8 || &blob[..4] != b"NPS1" {
+        return None;
+    }
+    let count = u32::from_le_bytes(blob[4..8].try_into().ok()?) as usize;
+    if blob.len() != 8 + count * 6 {
+        return None;
+    }
+    let mut tags = vec![0u16; text_len];
+    for i in 0..count {
+        let at = 8 + i * 6;
+        let pos = u32::from_le_bytes(blob[at..at + 4].try_into().ok()?) as usize;
+        let tag = u16::from_le_bytes(blob[at + 4..at + 6].try_into().ok()?);
+        if pos >= text_len || tag == 0 {
+            return None;
+        }
+        tags[pos] = tag;
+    }
+    Some(tags)
 }
 
 struct PreparedDocument {
@@ -404,13 +520,11 @@ impl PreparedDocument {
         // Legacy multibyte bodies decode into an owned UTF-8 string; capture the
         // original byte spellings before the file bytes are dropped.
         let spellings = if ambiguous {
-            legacy::spelling_map(encoding.0, &data, &text).map(|(tags, variants)| {
-                SpellingEntry {
-                    tags: Some(tags),
-                    variants,
-                    reference: data.clone(),
-                    deleted: Vec::new(),
-                }
+            legacy::spelling_map(encoding.0, &data, &text).map(|tags| SpellingEntry {
+                page: encoding.0,
+                tags: Some(tags),
+                reference: data.clone(),
+                deleted: Vec::new(),
             })
         } else {
             None
@@ -511,8 +625,8 @@ impl PreparedDocument {
             self.info(),
             info,
             self.spellings.as_ref().map(|entry| SpellingEntry {
+                page: entry.page,
                 tags: entry.tags.clone(),
-                variants: entry.variants.clone(),
                 reference: entry.reference.clone(),
                 deleted: Vec::new(),
             }),
@@ -656,6 +770,8 @@ extern "C" fn restore_document(
     encoding: Encoding,
     mode: u32,
     path: *const c_char,
+    spellings_blob: *const u8,
+    spellings_len: usize,
     info: *mut DocumentInfo,
 ) -> *const c_char {
     if !encoding.supported() {
@@ -684,33 +800,37 @@ extern "C" fn restore_document(
         ctime_sec: 0,
         ctime_nsec: 0,
     };
-    // A recovered or reopened legacy document can still recover the original
-    // byte spellings from the disk body: exact when the backup matches the file,
-    // as an alignment reference otherwise.
-    let spellings = if !path.is_null() && encoding.0 > 4 {
+    // Exact spellings travel inside the backup since this version. Without
+    // them, a recovered legacy document can still recover positional spellings
+    // from the disk body when the backup matches it exactly; otherwise only the
+    // reference survives and saving in the original encoding stays refused.
+    let blob_tags = if !spellings_blob.is_null() && spellings_len != 0 {
+        let blob = unsafe { slice::from_raw_parts(spellings_blob, spellings_len) };
+        parse_spellings(blob, text.len())
+    } else {
+        None
+    };
+    let reference = if !path.is_null() && encoding.0 > 4 {
         let name = unsafe { CStr::from_ptr(path) };
-        fs::read(OsStr::from_bytes(name.to_bytes()))
-            .ok()
-            .and_then(|body| {
-                let (disk, ambiguous) = legacy::decode(encoding.0, &body).ok()?;
-                if !ambiguous {
-                    return None;
-                }
-                let positional = if disk.as_bytes() == text {
-                    legacy::spelling_map(encoding.0, &body, &disk)
-                } else {
-                    None
-                };
-                let (tags, variants) = positional
-                    .map(|(tags, variants)| (Some(tags), variants))
-                    .unwrap_or((None, Vec::new()));
-                Some(SpellingEntry {
-                    tags,
-                    variants,
-                    reference: body,
-                    deleted: Vec::new(),
-                })
+        fs::read(OsStr::from_bytes(name.to_bytes())).ok()
+    } else {
+        None
+    };
+    let spellings = if blob_tags.is_some() || reference.is_some() {
+        let positional = blob_tags.or_else(|| {
+            reference.as_ref().and_then(|body| {
+                let (disk, ambiguous) = legacy::decode(encoding.0, body).ok()?;
+                (ambiguous && disk.as_bytes() == text)
+                    .then(|| legacy::spelling_map(encoding.0, body, &disk))
+                    .flatten()
             })
+        });
+        Some(SpellingEntry {
+            page: encoding.0,
+            tags: positional,
+            reference: reference.unwrap_or_default(),
+            deleted: Vec::new(),
+        })
     } else {
         None
     };
@@ -773,47 +893,58 @@ extern "C" fn save_document(
     };
     let info = unsafe { &mut *info };
     // Characters the encoding cannot represent at all are still rejected with
-    // the disk untouched. Ambiguous source characters are not rejected: every
-    // unchanged character keeps its original byte spelling, either through the
-    // position-tracked tags or through alignment with the original body.
+    // the disk untouched. Unchanged characters of an ambiguous source keep their
+    // original byte spellings through position-tracked tags or provable content
+    // alignment. When neither can prove the correspondence, the write in the
+    // original encoding is refused rather than silently canonicalized; an
+    // explicit conversion to another encoding remains the safe escape.
     let document = send(SCI_GETDOCPOINTER, 0, 0);
     let snapshot = (document != 0)
         .then(|| {
             spellings().lock().ok().map(|map| {
                 map.get(&document).map(|entry| {
-                    (
-                        entry.tags.clone(),
-                        entry.variants.clone(),
-                        entry.reference.clone(),
-                    )
+                    (entry.page, entry.tags.clone(), entry.reference.clone())
                 })
             })
         })
         .flatten()
         .flatten();
     let mut spelled = None;
-    if let Some((tags, variants, reference)) = snapshot {
-        // A document edited back to its initial content saves the initial bytes
-        // exactly, regardless of what the edits did to the tracked positions.
-        if let Ok((initial, _)) = legacy::decode(info.encoding.0, &reference)
-            && initial == source
-        {
-            spelled = Some(Ok(reference.clone()));
-        }
-        if spelled.is_none()
-            && let Some(tags) = tags
-        {
-            match legacy::encode_tagged(info.encoding.0, text, &tags, &variants) {
-                Ok(Some(bytes)) => spelled = Some(Ok(bytes)),
-                Ok(None) => (),
-                Err(error) => spelled = Some(Err(error)),
+    let mut unprovable = false;
+    if let Some((page, tags, reference)) = snapshot {
+        if page == info.encoding.0 {
+            // A document edited back to its initial content saves the initial
+            // bytes exactly, regardless of the edit history.
+            if let Ok((initial, _)) = legacy::decode(info.encoding.0, &reference)
+                && initial == source
+            {
+                spelled = Some(Ok(reference.clone()));
+            }
+            if spelled.is_none()
+                && let Some(tags) = tags
+            {
+                match legacy::encode_tagged(info.encoding.0, text, &tags) {
+                    Ok(Some(bytes)) => spelled = Some(Ok(bytes)),
+                    Ok(None) => (),
+                    Err(error) => spelled = Some(Err(error)),
+                }
+            }
+            if spelled.is_none()
+                && let Ok(Some(bytes)) = legacy::encode_aligned(info.encoding.0, source, &reference)
+            {
+                spelled = Some(Ok(bytes));
+            }
+            if spelled.is_none() {
+                unprovable = true;
             }
         }
-        if spelled.is_none()
-            && let Ok(Some(bytes)) = legacy::encode_aligned(info.encoding.0, source, &reference)
-        {
-            spelled = Some(Ok(bytes));
-        }
+    } else if info.non_roundtrip_encoding != 0 && info.non_roundtrip_encoding == info.encoding.0 {
+        // Restored from a session of an older version without spelling data:
+        // the original bytes cannot be proven, so protect the source.
+        unprovable = true;
+    }
+    if unprovable {
+        return c"io.non-roundtrip-source".as_ptr();
     }
     let bytes = match spelled {
         Some(Ok(bytes)) => Cow::Owned(bytes),
@@ -916,6 +1047,8 @@ fn main() {
             args.len() as i32,
             argv.as_mut_ptr(),
             preview_track_edit,
+            preview_forget_document,
+            preview_export_spellings,
             load_document,
             restore_document,
             save_document,

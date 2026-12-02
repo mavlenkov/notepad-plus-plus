@@ -53,6 +53,9 @@ public:
 		// Absent on an unchanged dirty tab reuses its last committed generation.
 		// An engaged, zero-size value represents an edit deleting the entire text.
 		std::optional<QByteArray> contents;
+		// Serialized original byte spellings of ambiguous multibyte characters,
+		// empty when the document has none. Exact recovery data, not a guess.
+		QByteArray spellings;
 	};
 	struct View { QList<Entry> files; int activeIndex = 0; };
 	struct Snapshot { std::array<View, 2> views; int activeView = 0; };
@@ -313,6 +316,8 @@ public:
 				a["linuxDiskStamp"] = entry.diskStamp;
 				if (!entry.acknowledgedChange.isEmpty())
 					a["linuxAcknowledgedChange"] = entry.acknowledgedChange;
+				if (!entry.spellings.isEmpty())
+					a["linuxSpellings"] = QString::fromLatin1(entry.spellings.toBase64());
 				a["backupFilePath"] = QString::fromLatin1(refs.value(entry.id));
 				NppSession::writeFile(writer, file);
 			}
@@ -808,6 +813,7 @@ inline bool SessionStore::decode(const QByteArray &xml, Snapshot &out, QMap<QStr
 			entry.manualLanguage = flag("linuxManualLanguage");
 			entry.dirty = flag("linuxDirty");
 			entry.textDirty = flag("linuxTextDirty");
+			entry.spellings = QByteArray::fromBase64(a.take("linuxSpellings").toLatin1());
 			const auto name = a.take("backupFilePath").toLatin1();
 			if (!valid || reader.hasError() || !validEntry(entry) || ids.contains(entry.id) || entry.dirty == name.isEmpty())
 				return reject();
@@ -818,6 +824,7 @@ inline bool SessionStore::decode(const QByteArray &xml, Snapshot &out, QMap<QStr
 				if (!sameDocument(entry, first) || name != backups.value(entry.id))
 					return reject();
 				entry.contents = first.contents;
+				entry.spellings = first.spellings;
 			}
 			else if (entry.dirty)
 			{
