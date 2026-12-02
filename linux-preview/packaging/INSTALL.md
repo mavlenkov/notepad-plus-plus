@@ -32,8 +32,9 @@ notepad-plus-plus-linux-x86_64-<версия>/
   PowerShell в терминале.
 
 Зависимости сборки из чистого дерева перечислены в заголовке `build-package.sh`
-(проверено: git, python3, gcc-c++, rustc, qt6-base-devel — даёт qmake-qt6 и rcc —
-и qt6-core5compat-devel либо документированные переменные SDK).
+(сверено с метаданными apt: qt6-base-devel даёт qmake-qt6 и rcc,
+pkgconfig(Qt6Core5Compat) — в qt6-5compat-devel, pkgconfig(gio-2.0) — в
+libgio-devel; без devel-пакетов — документированные переменные SDK).
 
 ## Установка
 

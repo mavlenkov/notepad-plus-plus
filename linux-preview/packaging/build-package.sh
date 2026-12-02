@@ -2,9 +2,12 @@
 # Build a portable x86_64 package of the Notepad++ Linux preview from a clean git
 # tree. Output (tarball + SHA-256) is written to linux-preview/work/packages/.
 #
-# Build-time system dependencies (ALT Workstation K 11.5 package names):
-#   git python3 bash gcc-c++ rustc qt6-base-devel qt6-core5compat-devel
-#   qt6-tools (rcc) libgio-devel pkg-config make cmake
+# Build-time system dependencies (ALT Workstation K 11.5 package names,
+# verified against the local apt metadata):
+#   git python3 bash gcc-c++ rustc make cmake pkg-config
+#   qt6-base-devel        provides qmake-qt6 and the rcc resource compiler
+#   qt6-5compat-devel     provides pkgconfig(Qt6Core5Compat) + qmake module
+#   libgio-devel          provides pkgconfig(gio-2.0)
 # plus the test-only tools (Xvfb, kwin_wayland) when running tests/packaging.py.
 # When the Qt6Core5Compat development headers are not installed system-wide,
 # point NPP_QT_CORE5COMPAT_INCLUDE at a directory containing the module headers

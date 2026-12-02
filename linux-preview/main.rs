@@ -690,9 +690,16 @@ unsafe extern "C" fn sort_line_order(
 include!(concat!(env!("PREVIEW_BUILD_DIR"), "/version.rs"));
 
 fn main() {
-    if std::env::args_os().skip(1).any(|arg| arg == "--version") {
-        println!("Notepad++ Linux preview {VERSION_TEXT}");
-        return;
+    // --version prints and exits only before the `--` separator; everything
+    // after `--` is a literal file name, even one called exactly `--version`.
+    let mut literal = false;
+    for arg in std::env::args_os().skip(1) {
+        if !literal && arg == "--" {
+            literal = true;
+        } else if !literal && arg == "--version" {
+            println!("Notepad++ Linux preview {VERSION_TEXT}");
+            return;
+        }
     }
     let mut args: Vec<_> = std::env::args_os()
         .map(|value| {

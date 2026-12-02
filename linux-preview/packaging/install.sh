@@ -5,14 +5,19 @@
 # Safety rules:
 # - The install manifest lists ONLY the package's own payload, never other
 #   files already present in a shared prefix.
-# - Before copying anything, every collision path is checked: a pre-existing
-#   file that differs from the payload and is not part of a previous install
-#   of this package (per its manifest) is foreign - the installation aborts
-#   with the list of conflicts BEFORE any file is touched, so a partial
-#   install never happens. Foreign data is never overwritten silently.
+# - Nothing is modified before the whole preflight passes. Preflight rejects:
+#   * any pre-existing file, symlink (valid or dangling) or directory at an
+#     exact payload path, unless it belongs to a previous install of this
+#     package per its manifest. Content equality proves nothing: a foreign
+#     file with identical bytes is still foreign and stays untouched;
+#   * any obstruction at a payload directory position (a regular file or
+#     symlink where a directory must be created), at any ancestor level.
+#   Rejection lists every conflict and the prefix is left exactly as it was.
+# - Reinstalling or upgrading this package over its own previous files is
+#   fine: those paths are in the recorded manifest.
 # - Pre-existing directories keep their permissions; only directories created
-#   by this installer are normalized to 0755 and only the package's own files
-#   get fixed modes (0755 executables, 0644 everything else) regardless of umask.
+#   by this installer are normalized to 0755. Paths with spaces and cyrillic
+#   are handled everywhere.
 set -euo pipefail
 
 prefix="$HOME/.local"
@@ -33,20 +38,37 @@ old_manifest="$target/$manifest_rel"
 # Payload: the package's own files, relative to the prefix.
 payload=$(cd -- "$here" && find lib bin share \( -type f -o -type l \) 2>/dev/null | LC_ALL=C sort)
 
-# Phase 1: collision check. Nothing is modified in this phase.
+# Phase 1: preflight. Nothing is modified in this phase.
 conflicts=""
 while read -r entry; do
 	dst="$target/$entry"
-	[[ -e "$dst" && ! -L "$dst" ]] || continue
-	if cmp -s -- "$here/$entry" "$dst" 2>/dev/null; then
-		continue  # identical content: reinstall of the same file
-	fi
-	if [[ -f "$old_manifest" ]] && grep -qxF "$entry" "$old_manifest"; then
-		continue  # our own file from a previous install/upgrade
-	fi
-	conflicts="$conflicts$entry
+	# Every ancestor directory of the payload entry must be absent or a real
+	# directory. A file or symlink in the way is an obstruction.
+	rel=$(dirname -- "$entry")
+	chain=()
+	while [[ "$rel" != "." ]]; do
+		chain+=("$rel")
+		rel=$(dirname -- "$rel")
+	done
+	for ((i=${#chain[@]}-1; i>=0; i--)); do
+		ancestor="$target/${chain[i]}"
+		if [[ -e "$ancestor" && ! -d "$ancestor" || -L "$ancestor" && ! -d "$ancestor" ]]; then
+			conflicts="$conflicts${chain[i]}/ (занято файлом или ссылкой, нужен каталог)
 "
-done <<< "$payload"
+			break
+		fi
+	done
+	# The payload path itself: any pre-existing object that is not ours is foreign.
+	if [[ -e "$dst" || -L "$dst" ]]; then
+		if [[ -f "$old_manifest" ]] && grep -qxF "$entry" "$old_manifest" && [[ ! -d "$dst" ]]; then
+			: # our own file from a previous install/upgrade
+		else
+			conflicts="$conflicts$entry
+"
+		fi
+	fi
+done <<< "$payload
+$manifest_rel"
 if [[ -n "$conflicts" ]]; then
 	printf 'Refusing to install: foreign files occupy package paths (not overwritten):\n%s' "$conflicts" >&2
 	printf 'Move them aside or remove the previous installation first. No files were modified.\n' >&2
@@ -55,19 +77,19 @@ fi
 
 # Phase 2: copy. Directories the installer creates are normalized to 0755;
 # pre-existing directories are left exactly as they are.
-created_dirs=""
 ensure_dir() {
-	local dir=$1 missing=""
+	local dir=$1
 	[[ -d "$dir" ]] && return 0
-	local parent=$dir
-	while [[ ! -d "$parent" ]]; do
-		missing="$parent $missing"
-		parent=$(dirname -- "$parent")
+	local -a missing=()
+	local d=$dir
+	while [[ ! -d "$d" ]]; do
+		missing+=("$d")
+		d=$(dirname -- "$d")
 	done
 	mkdir -p -- "$dir"
-	local d
-	for d in $missing; do
-		[[ " $created_dirs " == *" $d "* ]] || { chmod 0755 -- "$d"; created_dirs="$created_dirs $d"; }
+	local i
+	for ((i=0; i<${#missing[@]}; i++)); do
+		chmod 0755 -- "${missing[i]}"
 	done
 }
 

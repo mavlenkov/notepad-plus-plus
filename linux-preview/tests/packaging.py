@@ -155,9 +155,9 @@ def foreign_protection(inner, scratch):
     """Foreign files in a shared prefix: pre-existing ones inside package dirs,
     a collision at an exact payload path, files added after installation,
     reinstall/upgrade, uninstall - foreign bytes must survive bit-exact while
-    the package's own files disappear."""
-    prefix = "/opt/npp-foreign"
-    destdir = scratch / "foreign-destdir"
+    the package's own files disappear. Prefix with cyrillic and spaces."""
+    prefix = "/opt/Рабочий префикс"
+    destdir = scratch / "foreign destdir"
     target = destdir / prefix.lstrip("/")
     foreign = {
         target / "lib/notepad-plus-plus/plugins/separate-plugin/personal.txt": "мои личные данные\n".encode(),
@@ -174,6 +174,62 @@ def foreign_protection(inner, scratch):
     def install():
         return subprocess.run([inner / "install.sh", "--prefix", prefix, "--destdir", str(destdir)],
                               capture_output=True, text=True)
+
+    # 0. Refusal cases: each in its own empty prefix, nothing may be modified.
+    def refuse_case(name, setup, check):
+        case_target = scratch / name / prefix.lstrip("/")
+        case_target.mkdir(parents=True)
+        setup(case_target)
+        result = subprocess.run([inner / "install.sh", "--prefix", prefix,
+                                 "--destdir", str(scratch / name)],
+                                capture_output=True, text=True)
+        assert result.returncode != 0, f"{name}: refused\n{result.stdout}{result.stderr}"
+        check(case_target)
+        return result
+
+    # 0a. Foreign symlink (valid target) at the launcher path.
+    external = scratch / "мой-редактор"
+    external.write_bytes("personal launcher\r\n".encode())
+    def setup_link(t):
+        (t / "bin").mkdir(parents=True, exist_ok=True)
+        (t / "bin/notepad-plus-plus").symlink_to(external)
+    def check_link(t):
+        link = t / "bin/notepad-plus-plus"
+        assert link.is_symlink() and link.readlink() == external, "user symlink preserved"
+        assert not (t / "lib/notepad-plus-plus/npp-linux-preview").exists()
+    refuse_case("symlink-case", setup_link, check_link)
+
+    # 0b. Dangling foreign symlink at the launcher path.
+    def setup_dangling(t):
+        (t / "bin").mkdir(parents=True, exist_ok=True)
+        (t / "bin/notepad-plus-plus").symlink_to(scratch / "несуществующий-файл")
+    refuse_case("dangling-case", setup_dangling, lambda t: (t / "bin/notepad-plus-plus").is_symlink())
+
+    # 0c. Byte-identical foreign file at a payload path: equality proves nothing.
+    payload_doc = inner / "share/doc/notepad-plus-plus/XMLTOOLS.md"
+    def setup_equal(t):
+        doc = t / "share/doc/notepad-plus-plus/XMLTOOLS.md"
+        doc.parent.mkdir(parents=True, exist_ok=True)
+        doc.write_bytes(payload_doc.read_bytes())
+    def check_equal(t):
+        doc = t / "share/doc/notepad-plus-plus/XMLTOOLS.md"
+        assert doc.read_bytes() == payload_doc.read_bytes(), "identical foreign file preserved"
+        assert not (t / "lib/notepad-plus-plus/install-manifest.txt").exists(), "no manifest on refusal"
+    refuse_case("equal-case", setup_equal, check_equal)
+
+    # 0d. Regular file blocking a payload directory: no partial installation.
+    def setup_ancestor(t):
+        blocker = t / "lib/notepad-plus-plus/plugins"
+        blocker.parent.mkdir(parents=True, exist_ok=True)
+        blocker.write_bytes(b"local index")
+    def check_ancestor(t):
+        partial = [str(x.relative_to(t)) for x in t.rglob("*")
+                   if (x.is_file() or x.is_symlink()) and x.name != "plugins" and x.read_bytes() != b"local index"]
+        assert not partial, f"no partial install: {partial}"
+        assert (t / "lib/notepad-plus-plus/plugins").read_bytes() == b"local index"
+    refuse_case("ancestor-case", setup_ancestor, check_ancestor)
+    print("PASS refusals: foreign symlink, dangling symlink, byte-identical file and "
+          "blocked directory all rejected before any modification", flush=True)
 
     # 1. Collision at an exact payload path: abort before touching anything.
     refused = install()
@@ -260,8 +316,29 @@ def x11_scenarios(root, env, probe, binary):
             copy = p.directory / "копия.xml"
             assert copy.exists(), "save-as copy written"
             assert copy.read_bytes().startswith("⚠".encode()), "copy bytes exact"
+    # --version honors the `--` separator: after it, even a file literally
+    # called --version is a document, not the version flag.
+    p = profile(root / "x11-version-separator", base)
+    p.env.update(base)
+    (p.directory / "--version").write_bytes("одноимённый файл\n".encode())
+    proc = subprocess.Popen([binary, "-nosession", "--", "--version"], cwd=p.directory,
+                            env=p.env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    try:
+        out, _ = proc.communicate(timeout=6)
+        raise AssertionError(f"editor must stay open for a literal --version file: rc={proc.returncode} {out.decode(errors='replace')[:200]}")
+    except subprocess.TimeoutExpired:
+        proc.terminate()
+        try:
+            out, _ = proc.communicate(timeout=4)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            out, _ = proc.communicate()
+    assert b"Linux preview" not in (out or b""), "no version output after the separator"
+    nodisplay = subprocess.run([binary, "--version"], env={k: v for k, v in base.items() if k != "DISPLAY"},
+                               capture_output=True, text=True, timeout=15)
+    assert nodisplay.returncode == 0 and "8.9.9.1" in nodisplay.stdout
     print("PASS X11: cyrillic open, edit/undo, plain save bytes, save-as copy bytes, "
-          "installed XML Tools linearize, BOM/CRLF decoding", flush=True)
+          "installed XML Tools linearize, BOM/CRLF decoding, --version separator", flush=True)
 
 
 def wayland_scenarios(root, env, probe, binary):
