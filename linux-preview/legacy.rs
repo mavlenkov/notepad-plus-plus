@@ -372,7 +372,6 @@ pub(crate) fn encode_aligned(
     // once on both sides. Otherwise the pairing is a guess and the caller must
     // not write the aligned bytes silently.
     if let Some(spans) = character_spans(page, reference_body, &original) {
-        let mut utf8 = 0;
         let mut doubtful = std::collections::HashSet::new();
         for (i, ch) in original.chars().enumerate() {
             let (offset, length) = spans[i];
@@ -381,7 +380,6 @@ pub(crate) fn encode_aligned(
             if encode(page, &single).ok().as_deref() != Some(piece) {
                 doubtful.insert(ch);
             }
-            utf8 += ch.len_utf8();
         }
         let once = |text: &str, ch: char| text.chars().filter(|&c| c == ch).count() == 1;
         if doubtful.iter().any(|&ch| !once(&original, ch) || !once(current, ch)) {

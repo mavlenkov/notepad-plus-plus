@@ -109,6 +109,7 @@ unsafe extern "C" {
         argc: i32,
         argv: *mut *mut c_char,
         track: extern "C" fn(isize, isize, isize, isize, bool, u32),
+        editor_gone: extern "C" fn(isize),
         forget: extern "C" fn(isize),
         export_spellings: extern "C" fn(isize, *mut usize) -> *const u8,
         load: Load,
@@ -290,16 +291,49 @@ struct SpellingEntry {
     /// metadata: every user edit pushes its inverse action, undo pops into the
     /// redo stack and redo pops back, so a replayed insertion restores exactly
     /// the tags of the operation it reverts - never a look-alike older one.
+    /// The stacks grow with the genuine Scintilla undo depth - there is no
+    /// artificial cap that would desynchronize the two histories while undo is
+    /// still available to the user.
     undo: Vec<HistAction>,
     redo: Vec<HistAction>,
+    /// The view whose modification copies are authoritative for this document.
+    /// A shared document reports every edit once per view, so exactly one
+    /// elected source is processed; zero means no election yet. Cleared through
+    /// preview_editor_destroyed, so the raw handle is never dereferenced after
+    /// the widget is gone.
+    source: isize,
+}
+
+/// Tags of one deleted span. Most editing never touches ambiguous characters,
+/// so all-zero spans are stored as their length alone and expand on use.
+enum Segment {
+    Zeros(usize),
+    Tags(Vec<u16>),
+}
+
+impl Segment {
+    fn capture(tags: Vec<u16>) -> Segment {
+        if tags.iter().all(|&tag| tag == 0) {
+            Segment::Zeros(tags.len())
+        } else {
+            Segment::Tags(tags)
+        }
+    }
+
+    fn expand(&self) -> Vec<u16> {
+        match self {
+            Segment::Zeros(len) => vec![0u16; *len],
+            Segment::Tags(tags) => tags.clone(),
+        }
+    }
 }
 
 /// Inverse edit metadata of one history step. A deletion carries the tags it
 /// removed; an insertion starts empty and captures the tags it had when it was
 /// undone, so redoing it reproduces the same spellings again.
 enum HistAction {
-    Delete { pos: usize, len: usize, segment: Vec<u16> },
-    Insert { pos: usize, len: usize, segment: Option<Vec<u16>> },
+    Delete { pos: usize, len: usize, segment: Segment },
+    Insert { pos: usize, len: usize, segment: Option<Segment> },
 }
 
 
@@ -389,35 +423,30 @@ extern "C" fn preview_track_edit(
     if document == 0 || position < 0 || length < 0 {
         return;
     }
-    // A document shared between the two views reports every edit once per
-    // view, always through all of them. Exactly-once processing therefore
-    // needs no content heuristics: elect one responsible view per document and
-    // forward only its copies. The election is validated live - a responsible
-    // view whose document pointer no longer matches (tab closed or document
-    // moved away) is replaced by the current notifier - so it survives tab
-    // drags and closes regardless of which area the user edits in.
-    static RESPONSIBLE: OnceLock<Mutex<HashMap<isize, isize>>> = OnceLock::new();
-    let responsible = RESPONSIBLE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(mut elected) = responsible.lock() {
-        let mut serve = *elected.get(&document).unwrap_or(&0);
-        if serve != view {
-            let still = serve != 0
-                && unsafe { send_message(serve as View, SCI_GETDOCPOINTER, 0, 0) } == document;
-            if !still {
-                serve = view;
-                elected.insert(document, view);
-            }
-        }
-        if serve != view {
-            return;
-        }
-    }
+    // Documents without remembered spellings need no bookkeeping at all.
     let Ok(mut map) = spellings().lock() else {
         return;
     };
     let Some(entry) = map.get_mut(&document) else {
         return;
     };
+    // A document shared between the two views reports every edit once per
+    // view, always through all of them. Exactly-once processing therefore
+    // needs no content heuristics: one elected source view per document, kept
+    // inside the entry itself so it dies with the spellings. The election is
+    // validated live - a source whose widget was destroyed is zeroed through
+    // preview_editor_destroyed before any use, and a live source that no
+    // longer shows this document (tab moved or closed elsewhere) is replaced
+    // by the current notifier - so it survives tab drags and closes in either
+    // area without ever dereferencing a dead widget.
+    if entry.source != view {
+        let still = entry.source != 0
+            && unsafe { send_message(entry.source as View, SCI_GETDOCPOINTER, 0, 0) } == document;
+        if still {
+            return;
+        }
+        entry.source = view;
+    }
     let Some(tags) = entry.tags.as_mut() else {
         return;
     };
@@ -436,9 +465,8 @@ extern "C" fn preview_track_edit(
                 Some(actions) => {
                     let mut segment = Vec::with_capacity(len);
                     for action in actions {
-                        if let HistAction::Delete { pos: at, len: n, segment: piece } = &action {
-                            segment.extend_from_slice(piece);
-                            let _ = (at, n);
+                        if let HistAction::Delete { segment: piece, .. } = &action {
+                            segment.extend_from_slice(&piece.expand());
                         }
                         entry.redo.push(action);
                     }
@@ -454,15 +482,12 @@ extern "C" fn preview_track_edit(
             match pop_covering(&mut entry.redo, pos, len, false) {
                 Some(actions) => {
                     let mut segment = Vec::with_capacity(len);
-                    let mut count = 0usize;
                     for action in actions {
                         if let HistAction::Insert { pos: at, len: n, segment: piece } = action {
-                            segment.extend_from_slice(&piece.unwrap_or_else(|| vec![0u16; n]));
-                            count += 1;
+                            segment.extend_from_slice(&piece.map_or_else(|| vec![0u16; n], |piece| piece.expand()));
                             entry.undo.push(HistAction::Insert { pos: at, len: n, segment: None });
                         }
                     }
-                    let _ = count;
                     segment
                 }
                 None => {
@@ -484,7 +509,7 @@ extern "C" fn preview_track_edit(
             // Undo of an insertion: capture the tags it had for a later redo.
             match pop_covering(&mut entry.undo, pos, len, false) {
                 Some(actions) if actions.iter().all(|a| matches!(a, HistAction::Insert { segment: None, .. })) => {
-                    entry.redo.push(HistAction::Insert { pos, len, segment: Some(segment) });
+                    entry.redo.push(HistAction::Insert { pos, len, segment: Some(Segment::capture(segment)) });
                 }
                 Some(mut actions) => {
                     actions.reverse();
@@ -505,13 +530,8 @@ extern "C" fn preview_track_edit(
             }
         } else {
             entry.redo.clear();
-            entry.undo.push(HistAction::Delete { pos, len, segment });
+            entry.undo.push(HistAction::Delete { pos, len, segment: Segment::capture(segment) });
         }
-    }
-    // Scintilla keeps effectively unlimited undo depth; cap memory, not
-    // user-visible depth: far more steps than any undo session reaches.
-    while entry.undo.len() > 8192 {
-        entry.undo.remove(0);
     }
     if desync {
         entry.tags = None;
@@ -539,6 +559,22 @@ fn remember_spellings(view: View, entry: Option<SpellingEntry>) {
 // Forget every remembered spelling of a document whose last view closed.
 // Without this the registry would accumulate dead entries for the process
 // lifetime, and a recycled document pointer could inherit foreign spellings.
+// Called from the GUI thread when an editor widget is destroyed, so no entry
+// keeps electing a dead view: the source is only ever dereferenced while the
+// widget is verifiably alive.
+#[unsafe(no_mangle)]
+extern "C" fn preview_editor_destroyed(view: isize) {
+    if view != 0
+        && let Ok(mut map) = spellings().lock()
+    {
+        for entry in map.values_mut() {
+            if entry.source == view {
+                entry.source = 0;
+            }
+        }
+    }
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn preview_forget_document(document: isize) {
     if document != 0
@@ -665,6 +701,7 @@ impl PreparedDocument {
                 reference: data.clone(),
                 undo: Vec::new(),
             redo: Vec::new(),
+            source: 0,
             })
         } else {
             None
@@ -770,6 +807,7 @@ impl PreparedDocument {
                 reference: entry.reference.clone(),
                 undo: Vec::new(),
             redo: Vec::new(),
+            source: 0,
             }),
         )
     }
@@ -972,6 +1010,7 @@ extern "C" fn restore_document(
             reference: reference.unwrap_or_default(),
             undo: Vec::new(),
             redo: Vec::new(),
+            source: 0,
         })
     } else {
         None
@@ -1186,6 +1225,7 @@ fn main() {
             args.len() as i32,
             argv.as_mut_ptr(),
             preview_track_edit,
+            preview_editor_destroyed,
             preview_forget_document,
             preview_export_spellings,
             load_document,

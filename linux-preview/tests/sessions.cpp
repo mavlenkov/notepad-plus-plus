@@ -483,6 +483,70 @@ void spellingSession(QMainWindow &window, QTabWidget &tabs)
 	require(!window.isWindowModified(), "Save As marks the copy saved");
 }
 
+
+
+// A real mouse press inside an editor activates its view, like a user clicking
+// the pane before using menu commands on it.
+void click(ScintillaEditBase &page)
+{
+	QMouseEvent press(QEvent::MouseButtonPress, QPointF(page.rect().center()), Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+	QApplication::sendEvent(&page, &press);
+	QMouseEvent release(QEvent::MouseButtonRelease, QPointF(page.rect().center()), Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+	QApplication::sendEvent(&page, &release);
+}
+
+void spellingLifecycle(QMainWindow &window, QTabWidget &tabs)
+{
+	// A shared document whose clone tab closes mid-editing must stay fully
+	// tracked in the surviving view, and later unrelated open/close cycles
+	// (which destroy and recycle editor widgets) must not disturb it.
+	require(tabs.count() == 2, "lifecycle opens the spelling file and an ordinary file");
+	tabs.setCurrentIndex(0);
+	auto &page = pageAt(tabs, 0);
+	command(window, IDM_FORMAT_SHIFT_JIS);
+	require(text(page) == u8"ⅰⅰa", "lifecycle fixture decoded");
+	const QByteArray original = QByteArray::fromHex("eeeffa4061");
+
+	command(window, IDM_VIEW_CLONE_TO_ANOTHER_VIEW);
+	auto *sub = window.findChild<QTabWidget *>("subDocumentTabs");
+	require(sub && sub->count() == 1, "lifecycle clone in the second view");
+	auto &clone = pageAt(*sub, 0);
+	// The first tracked edit goes through the clone, so its widget owns the
+	// election; closing that very tab must hand the responsibility over safely.
+	append(clone, "x");
+	click(clone);
+	command(window, IDM_FILE_CLOSE);
+	require(sub->count() == 0 && tabs.count() == 2, "closing the clone tab keeps the document in the main view");
+	auto &survivor = pageAt(tabs, 0);
+	require(text(survivor) == u8"ⅰⅰax", "the surviving view keeps the shared edits");
+
+	click(survivor);
+	append(survivor, "y");
+	survivor.send(SCI_UNDO);
+	require(text(survivor) == u8"ⅰⅰax", "undo in the surviving view reverts only the last edit");
+	command(window, IDM_FILE_SAVE);
+	require(bytes("life.txt") == original + "x", "saving from the surviving view preserves both spellings");
+
+	// Unrelated documents opening and closing recycle editor widgets in the
+	// same session; neither the tracked document nor the editing must break.
+	tabs.setCurrentIndex(1);
+	append(pageAt(tabs, 1), "temporary");
+	answerCommand(window, IDM_FILE_CLOSE, {QMessageBox::DestructiveRole, QMessageBox::NoRole});
+	require(tabs.count() == 1, "the ordinary document closes independently");
+	command(window, IDM_FILE_NEW);
+	require(tabs.count() == 2, "a new draft opens after the recycling");
+	append(pageAt(tabs, 1), "scratch");
+	answerCommand(window, IDM_FILE_CLOSE, {QMessageBox::DestructiveRole, QMessageBox::NoRole});
+	tabs.setCurrentIndex(0);
+
+	append(survivor, "z");
+	command(window, IDM_FILE_SAVE);
+	require(bytes("life.txt") == original + "xz", "the tracked document still saves exact spellings after widget recycling");
+	survivor.send(SCI_UNDO);
+	command(window, IDM_FILE_SAVE);
+	require(bytes("life.txt") == original + "x", "undo after widget recycling still restores exact bytes");
+}
+
 void paint(ScintillaEditBase &page)
 {
 	require(page.isVisible(), "can paint the active editor");
@@ -641,6 +705,8 @@ void verify()
 		draftTitles(*window, *tabs, stage);
 	else if (stage.startsWith("alias-"))
 		ambiguousBytesSession(*window, *tabs, stage == "alias-recovered");
+	else if (stage == "spell-life")
+		spellingLifecycle(*window, *tabs);
 	else if (stage == "spell-edit")
 		spellingSession(*window, *tabs);
 	else if (stage.startsWith("encoding-"))

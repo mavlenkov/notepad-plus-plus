@@ -149,6 +149,13 @@ def exercise(root, env):
     assert mixed.directory.joinpath("mixed.txt").read_bytes() == bytes.fromhex("eeeffa4061") + b"z"
     print("PASS mixed CP932 spellings: adjacent deletions differ, Undo exact, rejection and shared-view edits")
 
+    life = Profile(root / "spell-life", env)
+    (life.directory / "life.txt").write_bytes(bytes.fromhex("eeeffa4061"))
+    (life.directory / "other.txt").write_bytes(b"ordinary text\n")
+    life.run("spell-life", "life.txt", "other.txt")
+    assert life.directory.joinpath("life.txt").read_bytes() == bytes.fromhex("eeeffa4061") + b"x"
+    print("PASS spelling lifecycle: shared-view close, undo, save, unrelated open/close recycling")
+
     viewport = Profile(root / "viewport", env)
     wide, wrapped = "wide.txt", "folds.rs"
     (viewport.directory / wide).write_text(("abcdefghij" * 40 + "\n") * 1800)

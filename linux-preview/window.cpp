@@ -161,6 +161,7 @@ struct FileLoader
 };
 using Restore = const char *(*)(void *, const char *, size_t, Encoding, unsigned, const char *, const unsigned char *, size_t, DocumentInfo *);
 using TrackEdit = void (*)(ptrdiff_t document, ptrdiff_t view, ptrdiff_t position, ptrdiff_t length, bool inserted, unsigned flags);
+using EditorGone = void (*)(ptrdiff_t view);
 using ForgetDocument = void (*)(ptrdiff_t document);
 using ExportSpellings = const unsigned char *(*)(ptrdiff_t document, size_t *length);
 using Save = const char *(*)(void *, void *, DocumentInfo *, bool);
@@ -651,7 +652,7 @@ QString textForFind(ScintillaEditBase &editor, bool limitToFindField = true);
 class PreviewWindow final : public QMainWindow
 {
 public:
-	PreviewWindow(TrackEdit track, ForgetDocument forget, ExportSpellings exportSpellings, Load load, Restore restore, Save save, Search search, FindMatches matches, CollectStats stats, NppLineSort::Sort sort, FileLoader fileLoader);
+	PreviewWindow(TrackEdit track, EditorGone editorGone, ForgetDocument forget, ExportSpellings exportSpellings, Load load, Restore restore, Save save, Search search, FindMatches matches, CollectStats stats, NppLineSort::Sort sort, FileLoader fileLoader);
 	bool addDocument(Source source, const QString &path = {}, DocumentPage *replaced = nullptr, const SessionStore::Entry *entry = nullptr, int requested = -1, bool unavailable = false);
 	void openPaths(const QStringList &paths, bool monitorExisting = false);
 	void openWorkspace(const QStringList &directories, bool replace);
@@ -674,6 +675,7 @@ private:
 	Load _load;
 	FileLoader _fileLoader;
 	TrackEdit _track;
+	EditorGone _editorGone;
 	ForgetDocument _forget;
 	ExportSpellings _exportSpellings;
 	Restore _restore;
@@ -1918,6 +1920,9 @@ DocumentPage *PreviewWindow::attachPage(std::unique_ptr<DocumentPage> page, Docu
 	auto *editor = page.get();
 	view->addTab(editor, editor->statusIcon(editor->isDirty()), editor->name().replace('&', "&&"));
 	page.release(); // The tab widget now owns the editor.
+	connect(editor, &ScintillaEditBase::destroyed, this, [this, editor] {
+		_editorGone(reinterpret_cast<ptrdiff_t>(editor));
+	});
 	connect(editor, &ScintillaEditBase::modified, this, [this, editor](Scintilla::ModificationFlags flags,
 		Scintilla::Position position, Scintilla::Position length) {
 		if (editor->doc->refreshingMonitor)
@@ -3903,6 +3908,9 @@ QString PreviewWindow::findFiles(const FindDialog::FileRequest &request)
 
 	ScintillaEditBase scratch;
 	scratch.send(SCI_SETCODEPAGE, SC_CP_UTF8);
+	connect(&scratch, &ScintillaEditBase::destroyed, this, [&scratch, this] {
+		_editorGone(reinterpret_cast<ptrdiff_t>(&scratch));
+	});
 	connect(&scratch, &ScintillaEditBase::modified, this, [&scratch, this](Scintilla::ModificationFlags flags,
 		Scintilla::Position position, Scintilla::Position length) {
 		const int type = static_cast<int>(flags);
@@ -4023,6 +4031,9 @@ QString PreviewWindow::replaceFiles(const FindDialog::FileRequest &request)
 
 	ScintillaEditBase scratch;
 	scratch.send(SCI_SETCODEPAGE, SC_CP_UTF8);
+	connect(&scratch, &ScintillaEditBase::destroyed, this, [&scratch, this] {
+		_editorGone(reinterpret_cast<ptrdiff_t>(&scratch));
+	});
 	connect(&scratch, &ScintillaEditBase::modified, this, [&scratch, this](Scintilla::ModificationFlags flags,
 		Scintilla::Position position, Scintilla::Position length) {
 		const int type = static_cast<int>(flags);
@@ -4519,8 +4530,8 @@ void PreviewWindow::addLanguageActions()
 	}
 }
 
-PreviewWindow::PreviewWindow(TrackEdit track, ForgetDocument forget, ExportSpellings exportSpellings, Load load, Restore restore, Save save, Search search, FindMatches matches, CollectStats stats, NppLineSort::Sort sort, FileLoader fileLoader) :
-	_load(load), _fileLoader(fileLoader), _track(track), _forget(forget), _exportSpellings(exportSpellings), _restore(restore), _save(save), _search(search), _matches(matches), _stats(stats), _sort(sort), _menus(menuBar())
+PreviewWindow::PreviewWindow(TrackEdit track, EditorGone editorGone, ForgetDocument forget, ExportSpellings exportSpellings, Load load, Restore restore, Save save, Search search, FindMatches matches, CollectStats stats, NppLineSort::Sort sort, FileLoader fileLoader) :
+	_load(load), _fileLoader(fileLoader), _track(track), _editorGone(editorGone), _forget(forget), _exportSpellings(exportSpellings), _restore(restore), _save(save), _search(search), _matches(matches), _stats(stats), _sort(sort), _menus(menuBar())
 {
 	onCommand(IDM_FILE_NEW, [this] { addDocument(Source::Untitled); });
 	connect(qApp, &QGuiApplication::applicationStateChanged, this, [this](Qt::ApplicationState state) {
@@ -4676,7 +4687,7 @@ PreviewWindow::PreviewWindow(TrackEdit track, ForgetDocument forget, ExportSpell
 }
 }
 
-extern "C" int open_window(int argc, char **argv, TrackEdit track, ForgetDocument forget, ExportSpellings exportSpellings, Load load, Restore restore, Save save, Search search, FindMatches matches, CollectStats stats, NppLineSort::Sort sort, FileLoader fileLoader)
+extern "C" int open_window(int argc, char **argv, TrackEdit track, EditorGone editorGone, ForgetDocument forget, ExportSpellings exportSpellings, Load load, Restore restore, Save save, Search search, FindMatches matches, CollectStats stats, NppLineSort::Sort sort, FileLoader fileLoader)
 {
 	const QLocale regionalFormats;
 	const auto &catalog = NppUiLanguage::catalog(QFile::decodeName(argv[0]));
@@ -4698,7 +4709,7 @@ extern "C" int open_window(int argc, char **argv, TrackEdit track, ForgetDocumen
 	if (!locale.isEmpty() && qtBase.load(QLocale(locale), "qtbase", "_", QLibraryInfo::path(QLibraryInfo::TranslationsPath)))
 		app.installTranslator(&qtBase);
 	app.setWindowIcon(QIcon(":/app/npp.ico"));
-	PreviewWindow window(track, forget, exportSpellings, load, restore, save, search, matches, stats, sort, fileLoader);
+	PreviewWindow window(track, editorGone, forget, exportSpellings, load, restore, save, search, matches, stats, sort, fileLoader);
 	QStringList paths;
 	bool parseOptions = true, demo = false, noSession = false, openSession = false, monitor = false, foldersAsWorkspace = false;
 	for (const auto &arg : app.arguments().mid(1))
