@@ -254,14 +254,28 @@ extern "C" bool commit_bytes(void *destination, const char *bytes, size_t length
 	auto &file = save.file;
 	file.setDirectWriteFallback(false);
 	if (!file.open(QIODevice::WriteOnly))
+	{
+		save.systemError = errno;
 		return false;
+	}
+	// QFileDevice reports a failed write only as an unspecified WriteError;
+	// preserve the real errno so the user sees ENOSPC or EIO, not "Unknown error".
 	if (prefixLength && file.write(prefix, prefixLength) != static_cast<qint64>(prefixLength))
+	{
+		save.systemError = errno;
 		return false;
+	}
 	const auto size = static_cast<qint64>(length);
 	if (size && file.write(bytes, size) != size)
+	{
+		save.systemError = errno;
 		return false;
+	}
 	if (!file.flush())
+	{
+		save.systemError = errno;
 		return false;
+	}
 	// Finish potentially slow writeback before checking the target one last time.
 	const int fd = file.handle();
 	int synced;
