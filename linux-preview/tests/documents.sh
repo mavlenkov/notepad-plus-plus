@@ -105,6 +105,9 @@ if [[ $probe == ui-language ]]; then
 fi
 export NPP_UI_LANGUAGE=${NPP_UI_LANGUAGE:-russian}
 timeout 30s "${probe_env[@]}" "$preview/work/npp-linux-preview" -nosession second.txt unicode.txt
+if [[ $probe == blank-operations ]]; then
+    timeout 30s "${probe_env[@]}" NPP_UI_LANGUAGE=english "$preview/work/npp-linux-preview" -nosession second.txt unicode.txt
+fi
 if [[ $probe == file-history || $probe == find-history || $probe == column-editor || $probe == mark-styles ]]; then
     timeout 30s "${probe_env[@]}" PREVIEW_TEST_RESTART=1 "$preview/work/npp-linux-preview" -nosession
 fi

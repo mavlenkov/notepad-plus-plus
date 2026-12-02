@@ -95,6 +95,7 @@
 #include "folding.h"
 #include "languages.h"
 #include "line-sort.h"
+#include "blank-operations.h"
 #include "locale-sort.h"
 #include "log-monitor.h"
 #include "mark-styles.h"
@@ -3312,6 +3313,8 @@ void PreviewWindow::addEditMenu()
 		onCommand(id, [this, id] { NppLocaleSort::execute(*currentDocument(), id == IDM_EDIT_SORTLINES_LOCALE_DESCENDING); });
 	for (int id : NppEdit::commandIds)
 		onCommand(id, [this, id] { NppEdit::execute(*currentDocument(), id); });
+	for (int id : NppBlankOps::commandIds)
+		onCommand(id, [this, id] { NppBlankOps::execute(*currentDocument(), id); });
 	for (int id : {IDM_EDIT_FULLPATHTOCLIP, IDM_EDIT_FILENAMETOCLIP, IDM_EDIT_CURRENTDIRTOCLIP})
 		onCommand(id, [this, id] {
 			const auto *page = currentDocument();
@@ -3451,6 +3454,8 @@ void PreviewWindow::updateReadOnlyActions(DocumentPage *page)
 	for (int id : NppEdit::commandIds)
 		_menus.command(id)->setEnabled(writable);
 	for (int id : NppLineSort::commandIds)
+		_menus.command(id)->setEnabled(writable);
+	for (int id : NppBlankOps::commandIds)
 		_menus.command(id)->setEnabled(writable);
 	for (int id : {IDM_EDIT_CUT, IDM_EDIT_DELETE, IDM_EDIT_SORTLINES_LOCALE_ASCENDING, IDM_EDIT_SORTLINES_LOCALE_DESCENDING, IDM_FORMAT_TODOS, IDM_FORMAT_TOUNIX, IDM_FORMAT_TOMAC,
 		IDM_FORMAT_CONV2_AS_UTF_8, IDM_FORMAT_CONV2_UTF_8, IDM_FORMAT_CONV2_UTF_16LE, IDM_FORMAT_CONV2_UTF_16BE})

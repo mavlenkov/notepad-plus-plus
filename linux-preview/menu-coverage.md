@@ -4,11 +4,11 @@
 
 | Счётчик | Единиц |
 | --- | ---: |
-| есть ссылка в тесте (не доказательство поведения) | 183 |
+| есть ссылка в тесте (не доказательство поведения) | 191 |
 | ссылка в логике порта, тест не именует | 86 |
 | динамическое семейство | 0 |
 | согласованное отложенное поведение первого выпуска | 2 |
-| пробел: нет обработчика | 98 |
+| пробел: нет обработчика | 90 |
 | **всего** | **369** |
 
 «Есть ссылка в тесте» — текстовое совпадение id в сценарном тесте: связь, а не доказательство поведения. Структурные проверки присутствия/порядка (toolbar.cpp) и сама эта сверка из доказательств исключены. Настоящие пользовательские проверки по группам — в разделе «Поведенческие доказательства по группам» ниже.
@@ -33,7 +33,7 @@
 | IDM_CONFUPDATERPROXY | &? | Set Updater Proxy... | настройка proxy встроенного обновлятора — отложена вместе с WinGUp |
 | IDM_UPDATE_NPP | &? | Update Notepad++ | встроенная проверка обновлений WinGUp отложена решением пользователя; согласованный путь — установка нового пакета в тот же префикс (tests/upgrade.py) |
 
-## Открытые пробелы без обработчика (101 команд, семейства учтены выше)
+## Открытые пробелы без обработчика (93 команд, семейства учтены выше)
 
 | Команда | Меню | Строка ресурса | Сочетание по умолчанию |
 | --- | --- | --- | --- |
@@ -52,14 +52,6 @@
 | IDM_EDIT_FUNCCALLTIP_PREVIOUS | &Edit › &Auto-Completion | Function Parameters Previous Hint | Alt+Up |
 | IDM_EDIT_AUTOCOMPLETE_PATH | &Edit › &Auto-Completion | Path Completion | Ctrl+Alt+Spacebar |
 | IDM_EDIT_AUTOCOMPLETE_CURRENTFILE | &Edit › &Auto-Completion | Word Completion | Ctrl+Enter |
-| IDM_EDIT_EOL2WS | &Edit › &Blank Operations | EOL to Space |  |
-| IDM_EDIT_SW2TAB_ALL | &Edit › &Blank Operations | Space to TAB (All) |  |
-| IDM_EDIT_SW2TAB_LEADING | &Edit › &Blank Operations | Space to TAB (Leading) |  |
-| IDM_EDIT_TAB2SW | &Edit › &Blank Operations | TAB to Space |  |
-| IDM_EDIT_TRIMLINEHEAD | &Edit › &Blank Operations | Trim Leading Space |  |
-| IDM_EDIT_TRIM_BOTH | &Edit › &Blank Operations | Trim Leading and Trailing Space |  |
-| IDM_EDIT_TRIMTRAILING | &Edit › &Blank Operations | Trim Trailing Space |  |
-| IDM_EDIT_TRIMALL | &Edit › &Blank Operations | Trim both and EOL to Space |  |
 | IDM_EDIT_REDACT_SELECTION | &Edit › &On Selection | &Redact Selection █ (Shift: ●) |  |
 | IDM_EDIT_CHANGESEARCHENGINE | &Edit › &On Selection | Change Search Engine... |  |
 | IDM_EDIT_OPENSELECTEDFILEFOLDERINEXPLORER | &Edit › &On Selection | Open Containing Folder in Explorer |  |
@@ -245,7 +237,7 @@
 | Группа | Сценарии |
 | --- | --- |
 | Файл: открытие/сохранение/сессии | documents.cpp, sessions.py, absent-files.py — открытие, правка, сохранение по байтам, авария и восстановление черновиков |
-| Правка строк/сортировка | line-sort.cpp (16 команд на эталонах), column-editor.cpp, edit-commands.cpp |
+| Правка строк/пробелы/сортировка | line-sort.cpp (16 команд на эталонах), blank-operations.cpp (8 команд, ожидания выведены из обработчиков оригинала), column-editor.cpp, edit-commands.cpp |
 | Буфер обмена | clipboard-history.cpp — история и вставка из панели |
 | Поиск и замена | find-in-files.py, replace-in-files.py, mark-dialog.cpp, mark-styles.cpp — включая пакетную замену с отменой |
 | Кодировки и концы строк | encodings.cpp, file-language.cpp, sessions.py (CP932/CP950 по байтам), documents.cpp (EOL) |
