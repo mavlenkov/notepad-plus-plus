@@ -10,8 +10,11 @@ prefix WITH A SPACE and an isolated profile, this driver verifies:
     crash-draft written by the old build are exact in the new build;
   * a foreign plugin file inside the package directory survives the upgrade.
 
-No network, no publication: the two tarballs are local artifacts in
-work/packages (override with NPP_UPGRADE_OLD / NPP_UPGRADE_NEW).
+No network, no publication: the NEW package is the current HEAD artifact of
+the standard package build; the OLD one is a strictly earlier artifact of the
+same version line, built from the local git history (parent revision) when no
+second package exists yet — a clean tree with a single tarball works.
+NPP_UPGRADE_OLD / NPP_UPGRADE_NEW override both for manual runs.
 """
 
 import hashlib
@@ -29,6 +32,7 @@ from xml.etree import ElementTree
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import sessions
+import packaging
 from sessions import work, preview
 
 PROBE_SOURCE = Path(__file__).with_suffix(".cpp")
@@ -51,28 +55,74 @@ def verify_pair(tarball):
                    check=True, stdout=subprocess.DEVNULL)
 
 
-def pick_tarballs():
+def parse_describe(name):
+    match = re.search(r"-v([\d.]+)-(\d+)-g[0-9a-f]+\.tar\.xz$", name)
+    if not match:  # dirty artifacts never match: they end with -dirty.tar.xz
+        return None
+    return tuple(int(x) for x in match.group(1).split(".")), int(match.group(2))
+
+
+def git(*args):
+    return subprocess.run(["git", "-C", str(preview.parent), *args],
+                          check=True, capture_output=True, text=True).stdout.strip()
+
+
+def build_parent_package():
+    """No second local package of the line yet: prepare the honest previous one
+    from the local git history — the parent commit of HEAD, built by the same
+    packaging script from a local clone. No network, no version substitution:
+    the resulting artifact is a real build of the real previous revision."""
+    parent = git("rev-parse", "HEAD~1")
+    describe = git("describe", "--tags", "--always", parent)
+    expected = work / "packages" / f"notepad-plus-plus-linux-x86_64-{describe}.tar.xz"
+    if expected.exists():
+        verify_pair(expected)
+        print(f"reusing previous-version package {expected.name}", flush=True)
+        return expected
+    print(f"no second local package: building the parent revision {describe} "
+          f"from the local git history (one-time per version advance)", flush=True)
+    with tempfile.TemporaryDirectory(prefix="upgrade-parent-", dir=str(work)) as temp:
+        clone = Path(temp) / "clone"
+        subprocess.run(["git", "clone", "-q", "--no-hardlinks", str(preview.parent), str(clone)],
+                       check=True)
+        subprocess.run(["git", "-C", str(clone), "checkout", "-q", parent], check=True)
+        log = (work / "upgrade-parent-build.log").open("w")
+        try:
+            subprocess.run([preview / "packaging/build-package.sh", str(clone)],
+                           check=True, stdout=log, stderr=subprocess.STDOUT)
+        finally:
+            log.close()
+    assert expected.exists(), \
+        f"parent build did not produce {expected.name} — see work/upgrade-parent-build.log"
+    verify_pair(expected)
+    return expected
+
+
+def prepare_pair():
+    """The NEW package is always the current HEAD artifact — never an accidentally
+    stale one; the OLD package is a strictly earlier artifact of the same version
+    line, built from the local git history when none exists yet. Explicit
+    NPP_UPGRADE_OLD/NPP_UPGRADE_NEW paths are honored for manual runs."""
     old = os.environ.get("NPP_UPGRADE_OLD")
     new = os.environ.get("NPP_UPGRADE_NEW")
     if old and new:
         return Path(old).resolve(), Path(new).resolve()
-    # Group by the upstream tag: commit counts of different version lines
-    # (e.g. legacy v6.7.8.2 builds) are not comparable. Within the newest tag
-    # the two highest counts are the upgrade pair.
-    groups = {}
+    new_tarball = packaging.build_package()
+    parsed = parse_describe(new_tarball.name)
+    assert parsed, f"current package name does not parse: {new_tarball.name}"
+    tag, count = parsed
+    earlier = {}
     for tarball in (work / "packages").glob("notepad-plus-plus-linux-x86_64-*.tar.xz"):
-        match = re.search(r"-v([\d.]+)-(\d+)-g[0-9a-f]+\.tar\.xz$", tarball.name)
-        if match:  # dirty artifacts never match: they end with -dirty.tar.xz
-            tag = tuple(int(x) for x in match.group(1).split("."))
-            groups.setdefault(tag, {})[int(match.group(2))] = tarball
-    assert groups, "no clean local packages in work/packages"
-    newest_tag = sorted(groups)[-1]
-    candidates = groups[newest_tag]
-    assert len(candidates) >= 2, \
-        "need two distinct local packages of the newest version line " \
-        "(or NPP_UPGRADE_OLD/NPP_UPGRADE_NEW)"
-    ordered = sorted(candidates)
-    return candidates[ordered[-2]], candidates[ordered[-1]]
+        other = parse_describe(tarball.name)
+        if other and other[0] == tag and other[1] < count:
+            earlier[other[1]] = tarball
+    if earlier:
+        old_tarball = earlier[sorted(earlier)[-1]]
+        verify_pair(old_tarball)
+    else:
+        old_tarball = build_parent_package()
+    assert old_tarball != new_tarball
+    return old_tarball, new_tarball
 
 
 def install(inner, destdir):
@@ -138,7 +188,7 @@ class Profile:
 
 
 def exercise(root, env):
-    old_tarball, new_tarball = pick_tarballs()
+    old_tarball, new_tarball = PAIR
     for tarball in (old_tarball, new_tarball):
         verify_pair(tarball)
     print(f"upgrade pair: {old_tarball.name} -> {new_tarball.name}", flush=True)
@@ -211,7 +261,12 @@ def exercise(root, env):
           "foreign plugin file intact", flush=True)
 
 
+PAIR = None
+
+
 def main():
+    global PAIR
+    PAIR = prepare_pair()
     scratch = work / "upgrade-check"
     scratch.mkdir(parents=True, exist_ok=True)
     sessions.main(exercise, PROBE_SOURCE, scratch)
