@@ -4,11 +4,11 @@
 
 | Счётчик | Единиц |
 | --- | ---: |
-| есть ссылка в тесте (не доказательство поведения) | 208 |
+| есть ссылка в тесте (не доказательство поведения) | 215 |
 | ссылка в логике порта, тест не именует | 86 |
 | динамическое семейство | 0 |
 | согласованное отложенное поведение первого выпуска | 2 |
-| пробел: нет обработчика | 73 |
+| пробел: нет обработчика | 66 |
 | **всего** | **369** |
 
 «Есть ссылка в тесте» — текстовое совпадение id в сценарном тесте: связь, а не доказательство поведения. Структурные проверки присутствия/порядка (toolbar.cpp) и сама эта сверка из доказательств исключены. Настоящие пользовательские проверки по группам — в разделе «Поведенческие доказательства по группам» ниже.
@@ -33,17 +33,10 @@
 | IDM_CONFUPDATERPROXY | &? | Set Updater Proxy... | настройка proxy встроенного обновлятора — отложена вместе с WinGUp |
 | IDM_UPDATE_NPP | &? | Update Notepad++ | встроенная проверка обновлений WinGUp отложена решением пользователя; согласованный путь — установка нового пакета в тот же префикс (tests/upgrade.py) |
 
-## Открытые пробелы без обработчика (76 команд, семейства учтены выше)
+## Открытые пробелы без обработчика (69 команд, семейства учтены выше)
 
 | Команда | Меню | Строка ресурса | Сочетание по умолчанию |
 | --- | --- | --- | --- |
-| IDM_ABOUT | &? | About Notepad++ | F1 |
-| IDM_CMDLINEARGUMENTS | &? | Command Line Arguments... |  |
-| IDM_DEBUGINFO | &? | Debug Info... |  |
-| IDM_FORUM | &? | Notepad++ Community (Forum) |  |
-| IDM_HOMESWEETHOME | &? | Notepad++ Home |  |
-| IDM_ONLINEDOCUMENT | &? | Notepad++ Online User Manual |  |
-| IDM_PROJECTPAGE | &? | Notepad++ Project Page |  |
 | IDM_EDIT_MULTISELECTSSKIP | &Edit | Skip Current && Go to Next Multi-select |  |
 | IDM_EDIT_MULTISELECTUNDO | &Edit | Undo the Latest Added Multi-Select |  |
 | IDM_EDIT_AUTOCOMPLETE | &Edit › &Auto-Completion | Function Completion | Ctrl+Spacebar |

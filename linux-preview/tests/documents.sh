@@ -10,7 +10,7 @@ export TMPDIR="$case_dir" XDG_RUNTIME_DIR="$case_dir" XDG_CONFIG_HOME="$case_dir
 export QT_QPA_PLATFORM=offscreen QT_QPA_PLATFORMTHEME=generic
 unset DISPLAY WAYLAND_DISPLAY SESSION_MANAGER DBUS_SESSION_BUS_ADDRESS NPP_PREVIEW_SNAPSHOT
 probe_flags=()
-if [[ $probe == document-list || $probe == windows-dialog || $probe == window-order-session || $probe == file-status || $probe == monitoring || $probe == new-document || $probe == hash-tools ]]; then
+if [[ $probe == document-list || $probe == windows-dialog || $probe == window-order-session || $probe == file-status || $probe == monitoring || $probe == new-document || $probe == hash-tools || $probe == about-tools ]]; then
     pkg-config --cflags --libs Qt6Test > "$case_dir/qt-test.flags"
     probe_flags+=("@$case_dir/qt-test.flags")
 fi
@@ -120,6 +120,18 @@ import sys
 sys.stdout.buffer.write(bytes(range(256)) + b'\x00TAIL-AFTER-NUL\xff\xfe' + bytes(range(256)) * 3)" > 'hash binary.bin'
         printf 'spaces in name content\x00\x01\x02tail' > 'name with spaces.txt'
         timeout 30s "${probe_env[@]}" NPP_UI_LANGUAGE="$run" "$preview/work/npp-linux-preview" -nosession second.txt
+    done
+    exit 0
+fi
+if [[ $probe == about-tools ]]; then
+    cat > intercept-url.sh <<'SCRIPT'
+#!/usr/bin/env bash
+printf '%s\n' "$1" >> "$(dirname -- "$0")/intercepted.log"
+SCRIPT
+    chmod +x intercept-url.sh
+    for run in "$NPP_UI_LANGUAGE" english; do
+        rm -f intercepted.log
+        timeout 30s "${probe_env[@]}" NPP_UI_LANGUAGE="$run" NPP_URL_INTERCEPTOR="$case_dir/intercept-url.sh" "$preview/work/npp-linux-preview" -nosession second.txt
     done
     exit 0
 fi

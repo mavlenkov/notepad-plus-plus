@@ -98,6 +98,7 @@
 #include "blank-operations.h"
 #include "comments.h"
 #include "hash-tools.h"
+#include "about-tools.h"
 #include "locale-sort.h"
 #include "log-monitor.h"
 #include "mark-styles.h"
@@ -724,6 +725,9 @@ private:
 	ColumnDialog *_columnDialog = nullptr;
 	QHash<int, NppHash::HashFromTextDialog *> _hashTextDialogs;
 	QHash<int, NppHash::HashFromFilesDialog *> _hashFilesDialogs;
+	NppAbout::AboutDialog *_aboutDialog = nullptr;
+	NppAbout::DebugInfoDialog *_debugInfoDialog = nullptr;
+	NppAbout::CmdLineArgsDialog *_cmdLineArgsDialog = nullptr;
 	ClipboardHistory *_clipboardHistory;
 	EditorStatus *_editorStatus;
 	QAction *_saveAction;
@@ -3363,6 +3367,64 @@ void PreviewWindow::addEditMenu()
 			else if (id == IDM_TOOL_SHA512_GENERATEINTOCLIPBOARD) algorithm = NppHash::Algorithm::Sha512;
 			NppHash::selectionIntoClipboard(*currentDocument(), algorithm);
 		});
+	for (const auto &[id, url] : {std::pair<int, const char *>{IDM_HOMESWEETHOME, NppAbout::homeUrl},
+			{IDM_PROJECTPAGE, NppAbout::projectUrl}, {IDM_ONLINEDOCUMENT, NppAbout::docsUrl},
+			{IDM_FORUM, NppAbout::forumUrl}})
+		onCommand(id, [url] { NppAbout::openUrl(QLatin1String(url)); });
+	onCommand(IDM_CMDLINEARGUMENTS, [this] {
+		if (!_cmdLineArgsDialog)
+			_cmdLineArgsDialog = new NppAbout::CmdLineArgsDialog(this);
+		_cmdLineArgsDialog->show();
+		_cmdLineArgsDialog->raise();
+		_cmdLineArgsDialog->activateWindow();
+	});
+	onCommand(IDM_DEBUGINFO, [this] {
+		if (!_debugInfoDialog)
+			_debugInfoDialog = new NppAbout::DebugInfoDialog(this);
+		_debugInfoDialog->show();
+		_debugInfoDialog->raise();
+		_debugInfoDialog->activateWindow();
+	});
+	onCommand(IDM_ABOUT, [this] {
+		// Upstream compares the exact selection case-insensitively with the quoter
+		// names; a match starts the quote typing, otherwise the About dialog opens.
+		auto *page = currentDocument();
+		if (page && page->send(SCI_GETSELECTIONS) == 1)
+		{
+			const auto start = page->send(SCI_GETSELECTIONSTART);
+			const auto end = page->send(SCI_GETSELECTIONEND);
+			if (end > start)
+			{
+				QByteArray bytes(end - start + 1, '\0');
+				page->send(SCI_GETSELTEXT, 0, reinterpret_cast<sptr_t>(bytes.data()));
+				bytes.truncate(qstrlen(bytes.constData()));
+				const int index = NppAbout::quoteIndexFromSelection(QString::fromUtf8(bytes));
+				if (index == -2)
+					return; // "Get them all!!!": upstream showAllQuotes() is an empty body.
+				if (index >= 0)
+				{
+					// Upstream types the quote into a fresh document character by
+					// character; the port reproduces the resulting document content
+					// as a single undoable insertion without the animation.
+					if (!NppAbout::easterEggsDisabled())
+					{
+						addDocument(Source::Untitled);
+						if (auto *fresh = currentDocument())
+						{
+							const QByteArray quote(NppAbout::quoteText(index));
+							fresh->send(SCI_INSERTTEXT, 0, reinterpret_cast<sptr_t>(quote.constData()));
+						}
+					}
+					return;
+				}
+			}
+		}
+		if (!_aboutDialog)
+			_aboutDialog = new NppAbout::AboutDialog(this, IDM_ABOUT);
+		_aboutDialog->show();
+		_aboutDialog->raise();
+		_aboutDialog->activateWindow();
+	});
 	for (int id : {IDM_EDIT_FULLPATHTOCLIP, IDM_EDIT_FILENAMETOCLIP, IDM_EDIT_CURRENTDIRTOCLIP})
 		onCommand(id, [this, id] {
 			const auto *page = currentDocument();
@@ -4790,6 +4852,11 @@ extern "C" int open_window(int argc, char **argv, TrackEdit track, EditorGone ed
 			parseOptions = false;
 		else if (parseOptions && arg == "--demo")
 			demo = true;
+		else if (parseOptions && arg == "--help")
+		{
+			QTextStream(stdout) << NppAbout::helpText();
+			return 0;
+		}
 		else if (parseOptions && arg == "-nosession")
 			noSession = true;
 		else if (parseOptions && arg == "-openSession")

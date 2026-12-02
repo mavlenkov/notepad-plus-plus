@@ -84,7 +84,7 @@ mkdir -p -- "$work/tmp"
         "$preview/search-results.h" -nt "$bridge" || "$preview/view-options.h" -nt "$bridge" || "$work/view-data.inc" -nt "$bridge" ||
         "$preview/bookmarks.h" -nt "$bridge" || "$preview/editor-status.h" -nt "$bridge" || "$preview/folding.h" -nt "$bridge" || "$preview/recent-files.h" -nt "$bridge" || "$repo/PowerEditor/src/rgba_icons.h" -nt "$bridge" ||
         "$preview/navigation.h" -nt "$bridge" || "$preview/editor-toolbar.h" -nt "$bridge" || "$work/toolbar-data.inc" -nt "$bridge" || "$preview/edit-commands.h" -nt "$bridge" ||
-        "$preview/line-sort.h" -nt "$bridge" || "$preview/locale-sort.h" -nt "$bridge" || "$preview/blank-operations.h" -nt "$bridge" || "$preview/comments.h" -nt "$bridge" || "$preview/hash-tools.h" -nt "$bridge" ||
+        "$preview/line-sort.h" -nt "$bridge" || "$preview/locale-sort.h" -nt "$bridge" || "$preview/blank-operations.h" -nt "$bridge" || "$preview/comments.h" -nt "$bridge" || "$preview/hash-tools.h" -nt "$bridge" || "$preview/about-tools.h" -nt "$bridge" || "$preview/quotes-data.inc" -nt "$bridge" || "$preview/about-licence.inc" -nt "$bridge" ||
         "$preview/column-edit.h" -nt "$bridge" || "$preview/column-dialog.h" -nt "$bridge" || "$preview/mark.h" -nt "$bridge" ||
         "$preview/mark-styles.h" -nt "$bridge" || "$work/mark-colours.inc" -nt "$bridge" ||
         "$preview/languages.h" -nt "$bridge" || "$work/language-data.inc" -nt "$bridge" ||
@@ -97,7 +97,12 @@ mkdir -p -- "$work/tmp"
             export PKG_CONFIG_PATH="${PKG_CONFIG_PATH:+$PKG_CONFIG_PATH:}$work/pkgconfig"
         fi
         pkg-config --cflags --libs gio-2.0 > "$work/gio.flags"
+        upstream=$(sed -nE 's/^#define VERSION_PRODUCT_VALUE L"([0-9.]+).*/\1/p' "$repo/PowerEditor/src/resource.h")
+        describe=$(git -C "$repo" describe --tags --always --dirty 2>/dev/null || echo unknown)
+        sciver=$(sed -E 's/^([0-9])([0-9])([0-9]).*/\1.\2.\3/' "$repo/scintilla/version.txt")
+        lexver=$(sed -E 's/^([0-9])([0-9])([0-9]).*/\1.\2.\3/' "$repo/lexilla/version.txt")
         c++ -std=c++17 -O1 -fPIC -shared -Wl,-z,defs -DSCINTILLA_QT=1 -DSCI_OWNREGEX \
+            -DNPP_VERSION_TEXT=\""$upstream ($describe)"\" -DNPP_SCINTILLA_TEXT=\"$sciver\" -DNPP_LEXILLA_TEXT=\"$lexver\" \
             -I"$repo/scintilla/qt/ScintillaEditBase" -I"$repo/scintilla/include" \
             -I"$repo/scintilla/src" -I"$repo/lexilla/include" -I"$work" "$preview/window.cpp" "$preview/encoding-detect.cpp" "$tab_icons" "$detector" \
             -L"$engines" -lScintillaEditBase -llexilla "@$work/qt-widgets.flags" "@$work/gio.flags" \

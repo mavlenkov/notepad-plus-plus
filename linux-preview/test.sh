@@ -31,6 +31,7 @@ python3 "$preview/tests/startup.py"
 "$preview/tests/documents.sh" blank-operations
 "$preview/tests/documents.sh" comments
 "$preview/tests/documents.sh" hash-tools
+"$preview/tests/documents.sh" about-tools
 "$preview/tests/documents.sh" column-editor
 "$preview/tests/documents.sh" ui-language
 "$preview/tests/documents.sh" preferences-language
