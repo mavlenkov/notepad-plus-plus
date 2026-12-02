@@ -69,10 +69,25 @@ def check_kde_terminals(profile, named, terminal, logfile):
            ["--profile", "compact", "-e", str(pwsh)])
     print("PASS KDE TerminalService desktop entry program, its fixed arguments, working directory and PowerShell command", flush=True)
 
+    # A quoted program path with spaces and quoted arguments keep their boundaries:
+    # an INI reader must not merge them before the desktop entry parsing.
+    profile.env.pop("NPP_TEST_TERMINAL_COMMAND", None)
+    spaced = profile.directory / "terminal tools"
+    spaced.mkdir()
+    selected = spaced / "selected-terminal"
+    selected.write_text(recorder)
+    selected.chmod(0o700)
+    (applications / "org.test.QuotedTerminal.desktop").write_text(
+        "[Desktop Entry]\nType=Application\nName=Quoted Fixture\nIcon=quoted-icon\n"
+        f'Exec="{selected}" --label "my profile" %i percent-%% %c\n')
+    launch("TerminalService=org.test.QuotedTerminal.desktop", "", "selected-terminal",
+           ["--label", "my profile", "--icon", "quoted-icon", "percent-%", "Quoted Fixture"])
+    print("PASS KDE desktop entry keeps quoted program path and argument boundaries, expands documented field codes", flush=True)
+
     # xdg-terminal-exec keeps priority over the configured KDE service when it is available.
     terminal.write_text('#!/bin/sh\nprintf "%s\\0" "${0##*/}" "$PWD" "$#" "$@" > "$NPP_TEST_TERMINAL_LOG"\n')
     terminal.chmod(0o700)
-    profile.env.pop("NPP_TEST_TERMINAL_COMMAND")
+    profile.env.pop("NPP_TEST_TERMINAL_COMMAND", None)
     launch("TerminalService=org.test.Terminal.desktop", "", "xdg-terminal-exec", ["--dir=" + str(named.parent)])
     terminal.unlink()
     print("PASS xdg-terminal-exec takes priority over the KDE TerminalService selection", flush=True)
@@ -86,7 +101,7 @@ def check_kde_terminals(profile, named, terminal, logfile):
     profile.run("kde-terminal", "-nosession", str(named))
     assert not logfile.exists(), logfile.read_bytes() if logfile.exists() else None
     (bin_dir / "pwsh-away").rename(pwsh)
-    profile.env.pop("NPP_TEST_TERMINAL_COMMAND")
+    profile.env.pop("NPP_TEST_TERMINAL_COMMAND", None)
     assert named.read_bytes() == BODY
     print("PASS PowerShell command reports the failure and launches nothing when pwsh is not installed", flush=True)
 

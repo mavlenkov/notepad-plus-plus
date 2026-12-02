@@ -1,5 +1,7 @@
 #pragma once
 
+#include <gio/gio.h>
+
 #include <QDBusConnection>
 #include <QDBusMessage>
 #include <QDBusPendingCallWatcher>
@@ -95,24 +97,33 @@ inline bool start(const QString &name, QStringList args, const QString &director
 }
 
 // The program and fixed arguments of a desktop service, per the desktop entry
-// specification: double quoting, backslash escapes inside quotes and field codes.
+// specification: the raw Exec value keeps its double quoting (a QSettings INI
+// read would strip the quotes and merge arguments), backslash escapes and the
+// documented field codes. An entry using an unknown code is rejected.
 inline QStringList desktopExec(const QString &service)
 {
 	const auto desktop = QStandardPaths::locate(QStandardPaths::GenericDataLocation,
 		QStringLiteral("applications/") + service, QStandardPaths::LocateFile);
 	if (desktop.isEmpty())
 		return {};
-	const QSettings settings(desktop, QSettings::IniFormat);
-	const auto exec = settings.value(QStringLiteral("Desktop Entry/Exec")).toString();
-	if (exec.isEmpty())
+	g_autoptr(GKeyFile) keys = g_key_file_new();
+	if (!g_key_file_load_from_file(keys, QFile::encodeName(desktop).constData(), G_KEY_FILE_NONE, nullptr))
 		return {};
+	g_autofree gchar *raw = g_key_file_get_string(keys, G_KEY_FILE_DESKTOP_GROUP, G_KEY_FILE_DESKTOP_KEY_EXEC, nullptr);
+	if (!raw || !*raw)
+		return {};
+	g_autofree gchar *rawName = g_key_file_get_locale_string(keys, G_KEY_FILE_DESKTOP_GROUP, G_KEY_FILE_DESKTOP_KEY_NAME, nullptr, nullptr);
+	g_autofree gchar *rawIcon = g_key_file_get_string(keys, G_KEY_FILE_DESKTOP_GROUP, G_KEY_FILE_DESKTOP_KEY_ICON, nullptr);
+	const QString name = rawName ? QString::fromUtf8(rawName) : QString();
+	const QString icon = rawIcon ? QString::fromUtf8(rawIcon) : QString();
+	const QString exec = QString::fromUtf8(raw);
 	QStringList tokens;
 	QString current;
-	bool quoted = false, started = false;
-	for (int index = 0; index < exec.size(); ++index)
+	bool quoted = false, started = false, valid = true;
+	for (int index = 0; index < exec.size() && valid; ++index)
 	{
 		const QChar ch = exec.at(index);
-		if (quoted && ch == '\\' && index + 1 < exec.size())
+		if (ch == '\\' && index + 1 < exec.size())
 		{
 			current += exec.at(++index);
 			continue;
@@ -135,25 +146,68 @@ inline QStringList desktopExec(const QString &service)
 		}
 		current += ch;
 	}
+	if (quoted)
+		valid = false;
 	if (started || !current.isEmpty())
 		tokens << current;
+	if (!valid || tokens.isEmpty())
+		return {};
 	QStringList result;
-	for (auto token : tokens)
+	for (const auto &token : tokens)
 	{
-		QString cleaned;
-		for (int index = 0; index < token.size(); ++index)
+		// A field code standing alone may expand to zero, one or two arguments.
+		if (token.size() == 2 && token.at(0) == '%')
 		{
-			if (token.at(index) == '%' && index + 1 < token.size())
+			const QChar code = token.at(1);
+			if (code == QLatin1Char('i'))
 			{
-				const QChar code = token.at(index + 1);
-				if (code == '%')
-					cleaned += '%';
-				// Every field code expands to nothing for a plain launch.
-				++index;
+				if (!icon.isEmpty())
+					result << QStringLiteral("--icon") << icon;
 				continue;
 			}
-			cleaned += token.at(index);
+			if (code == QLatin1Char('c'))
+			{
+				if (!name.isEmpty())
+					result << name;
+				continue;
+			}
+			if (code == QLatin1Char('k'))
+			{
+				result << desktop;
+				continue;
+			}
+			if (QStringLiteral("fFuUdDnNvVm").contains(code))
+				continue; // File arguments do not apply here; the deprecated codes are suppressed.
+			if (code != QLatin1Char('%'))
+				return {}; // An unknown field code invalidates the entry.
 		}
+		QString cleaned;
+		for (int index = 0; index < token.size() && valid; ++index)
+		{
+			if (token.at(index) != '%')
+			{
+				cleaned += token.at(index);
+				continue;
+			}
+			if (index + 1 >= token.size())
+			{
+				valid = false;
+				break;
+			}
+			const QChar code = token.at(++index);
+			if (code == QLatin1Char('%'))
+				cleaned += '%';
+			else if (code == QLatin1Char('c'))
+				cleaned += name;
+			else if (code == QLatin1Char('k'))
+				cleaned += desktop;
+			else if (code == QLatin1Char('i'))
+				cleaned += icon.isEmpty() ? QString() : QStringLiteral("--icon ") + icon;
+			else if (!QStringLiteral("fFuUdDnNvVm").contains(code))
+				valid = false;
+		}
+		if (!valid)
+			return {};
 		if (!cleaned.isEmpty())
 			result << cleaned;
 	}
