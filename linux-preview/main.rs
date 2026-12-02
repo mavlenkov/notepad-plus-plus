@@ -1196,15 +1196,23 @@ unsafe extern "C" fn sort_line_order(
 
 include!(concat!(env!("PREVIEW_BUILD_DIR"), "/version.rs"));
 
+// The same text the Command Line Arguments dialog shows, from help-text.txt.
+const HELP_TEXT: &str = include_str!("help-text.txt");
+
 fn main() {
     // --version prints and exits only before the `--` separator; everything
     // after `--` is a literal file name, even one called exactly `--version`.
+    // --help is answered here, before the Qt application and its platform
+    // plugin even exist: asking for help must also work on a headless terminal.
     let mut literal = false;
     for arg in std::env::args_os().skip(1) {
         if !literal && arg == "--" {
             literal = true;
         } else if !literal && arg == "--version" {
             println!("Notepad++ Linux preview {VERSION_TEXT}");
+            return;
+        } else if !literal && arg == "--help" {
+            print!("{HELP_TEXT}");
             return;
         }
     }

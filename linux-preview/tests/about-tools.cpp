@@ -7,11 +7,15 @@
 #include <QApplication>
 #include <QDialog>
 #include <QClipboard>
+#include <QCoreApplication>
 #include <QFile>
 #include <QLabel>
 #include <QMainWindow>
 #include <QMenu>
 #include <QPlainTextEdit>
+#include <QDesktopServices>
+#include <QTextBrowser>
+#include <QProcess>
 #include <QPushButton>
 #include <QTabWidget>
 #include <QTimer>
@@ -109,17 +113,15 @@ void selectAll(ScintillaEditBase &page)
 	page.send(SCI_SETSEL, 0, page.send(SCI_GETLENGTH));
 }
 
-QString intercepted()
-{
-	QFile file(QStringLiteral("intercepted.log"));
-	if (!file.open(QIODevice::ReadOnly))
-		return {};
-	return QString::fromUtf8(file.readAll());
-}
-
 void urlCommands(QMainWindow &window)
 {
-	check(!qEnvironmentVariable("NPP_URL_INTERCEPTOR").isEmpty(), "url interceptor armed");
+	// A registered QTextBrowser signal captures the desktop requests of the
+	// normal QDesktopServices::openUrl path inside this very process; no
+	// interceptor executable and no browser ever run.
+	QTextBrowser receiver;
+	QStringList opened;
+	QObject::connect(&receiver, &QTextBrowser::anchorClicked, [&](const QUrl &url) { opened.append(url.toString()); });
+	QDesktopServices::setUrlHandler(QStringLiteral("https"), &receiver, "anchorClicked");
 	const struct { int id; const char *url; } cases[] = {
 		{IDM_HOMESWEETHOME, "https://notepad-plus-plus.org/"},
 		{IDM_PROJECTPAGE, "https://github.com/notepad-plus-plus/notepad-plus-plus/"},
@@ -128,17 +130,14 @@ void urlCommands(QMainWindow &window)
 	};
 	for (const auto &entry : cases)
 	{
-		const QString before = intercepted();
+		const int before = opened.size();
 		command(window, entry.id);
-		QString logged = before;
-		for (int spin = 0; spin < 100 && logged == before; ++spin)
-		{
+		for (int spin = 0; spin < 100 && opened.size() == before; ++spin)
 			QTest::qWait(20);
-			logged = intercepted();
-		}
-		const auto lines = logged.split(u'\n');
-		check(lines.count(QLatin1String(entry.url)) == 1, "exact official url intercepted once");
+		check(opened.size() == before + 1, "desktop service invoked exactly once per command");
+		check(opened.last() == QLatin1String(entry.url), "exact official url opened through the desktop service");
 	}
+	QDesktopServices::unsetUrlHandler(QStringLiteral("https"));
 }
 
 void cmdLineArgsDialog(QMainWindow &window)
@@ -159,6 +158,14 @@ void cmdLineArgsDialog(QMainWindow &window)
 	check(shownDialog(window, "CmdLineArgsDlg") == dialog, "cmdline dialog reused");
 	inside<QPushButton>(dialog, "okButton")->click();
 	QApplication::processEvents();
+	// CLI/GUI consistency: the running binary answers --help byte-identically.
+	QProcess cli;
+	cli.start(QCoreApplication::applicationFilePath(), {QStringLiteral("--help")});
+	check(cli.waitForFinished(10000) && cli.exitCode() == 0, "--help exits successfully");
+	const QByteArray output = cli.readAllStandardOutput();
+	check(output == NppAbout::helpText().toUtf8(), "--help output byte-identical to the dialog text");
+	check(output.contains("treated as file names"), "unknown options documented as file names");
+	check(!output.contains("rejected"), "no rejection wording for file arguments");
 }
 
 void debugInfoDialog(QMainWindow &window, bool russian)
@@ -179,6 +186,15 @@ void debugInfoDialog(QMainWindow &window, bool russian)
 	auto *info = inside<QPlainTextEdit>(dialog, "debugInfoText");
 	const QString text = info->toPlainText();
 	check(text.contains(QLatin1String("Notepad++ Linux preview")), "preview version fact");
+	// The version line carries exactly what --version prints for the same binary.
+	QProcess versionCli;
+	versionCli.start(QCoreApplication::applicationFilePath(), {QStringLiteral("--version")});
+	check(versionCli.waitForFinished(10000) && versionCli.exitCode() == 0, "--version exits successfully");
+	const QString versionLine = QString::fromUtf8(versionCli.readAllStandardOutput()).trimmed();
+	check(versionLine.startsWith(QLatin1String("Notepad++ Linux preview ")), "--version format");
+	check(text.contains(versionLine), "debug info version identical to --version output");
+	check(text.contains(QLatin1String("Qt platform: offscreen")), "actual QPA platform reported, not the environment");
+	check(text.contains(QLatin1String("Display server: none (offscreen platform)")), "factual headless display state");
 	check(text.contains(QLatin1String("Qt version: 6")), "real qt version fact");
 	check(text.contains(QLatin1String("Scintilla/Lexilla included: 5.6.9/5.5.5")), "scintilla/lexilla versions from this tree");
 	check(text.contains(QLatin1String("Built with: GCC")), "compiler fact");

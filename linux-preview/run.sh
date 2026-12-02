@@ -63,6 +63,12 @@ mkdir -p -- "$work/tmp"
             break
         fi
     done
+    {
+        printf 'inline const char *nppHelpTextBytes = R"NPPHELP('
+        cat -- "$preview/help-text.txt"
+        printf ')NPPHELP";\n'
+    } > "$work/help-text.inc.new"
+    if cmp -s -- "$work/help-text.inc.new" "$work/help-text.inc"; then rm -- "$work/help-text.inc.new"; else mv -- "$work/help-text.inc.new" "$work/help-text.inc"; fi
     scih="$repo/scintilla/include/Scintilla.h"
     boosth="$repo/scintilla/include/BoostRegexSearch.h"
     lexh="$repo/lexilla/include/SciLexer.h"
@@ -84,7 +90,7 @@ mkdir -p -- "$work/tmp"
         "$preview/search-results.h" -nt "$bridge" || "$preview/view-options.h" -nt "$bridge" || "$work/view-data.inc" -nt "$bridge" ||
         "$preview/bookmarks.h" -nt "$bridge" || "$preview/editor-status.h" -nt "$bridge" || "$preview/folding.h" -nt "$bridge" || "$preview/recent-files.h" -nt "$bridge" || "$repo/PowerEditor/src/rgba_icons.h" -nt "$bridge" ||
         "$preview/navigation.h" -nt "$bridge" || "$preview/editor-toolbar.h" -nt "$bridge" || "$work/toolbar-data.inc" -nt "$bridge" || "$preview/edit-commands.h" -nt "$bridge" ||
-        "$preview/line-sort.h" -nt "$bridge" || "$preview/locale-sort.h" -nt "$bridge" || "$preview/blank-operations.h" -nt "$bridge" || "$preview/comments.h" -nt "$bridge" || "$preview/hash-tools.h" -nt "$bridge" || "$preview/about-tools.h" -nt "$bridge" || "$preview/quotes-data.inc" -nt "$bridge" || "$preview/about-licence.inc" -nt "$bridge" ||
+        "$preview/line-sort.h" -nt "$bridge" || "$preview/locale-sort.h" -nt "$bridge" || "$preview/blank-operations.h" -nt "$bridge" || "$preview/comments.h" -nt "$bridge" || "$preview/hash-tools.h" -nt "$bridge" || "$preview/about-tools.h" -nt "$bridge" || "$preview/quotes-data.inc" -nt "$bridge" || "$preview/about-licence.inc" -nt "$bridge" || "$work/bridge-version.inc" -nt "$bridge" || "$work/help-text.inc" -nt "$bridge" ||
         "$preview/column-edit.h" -nt "$bridge" || "$preview/column-dialog.h" -nt "$bridge" || "$preview/mark.h" -nt "$bridge" ||
         "$preview/mark-styles.h" -nt "$bridge" || "$work/mark-colours.inc" -nt "$bridge" ||
         "$preview/languages.h" -nt "$bridge" || "$work/language-data.inc" -nt "$bridge" ||
@@ -101,8 +107,15 @@ mkdir -p -- "$work/tmp"
         describe=$(git -C "$repo" describe --tags --always --dirty 2>/dev/null || echo unknown)
         sciver=$(sed -E 's/^([0-9])([0-9])([0-9]).*/\1.\2.\3/' "$repo/scintilla/version.txt")
         lexver=$(sed -E 's/^([0-9])([0-9])([0-9]).*/\1.\2.\3/' "$repo/lexilla/version.txt")
+        verinc="$work/bridge-version.inc"
+        {
+            printf '#define NPP_VERSION_TEXT "%s (%s)"\n' "$upstream" "$describe"
+            printf '#define NPP_SCINTILLA_TEXT "%s"\n' "$sciver"
+            printf '#define NPP_LEXILLA_TEXT "%s"\n' "$lexver"
+        } > "$verinc.new"
+        if cmp -s -- "$verinc.new" "$verinc"; then rm -- "$verinc.new"; else mv -- "$verinc.new" "$verinc"; fi
         c++ -std=c++17 -O1 -fPIC -shared -Wl,-z,defs -DSCINTILLA_QT=1 -DSCI_OWNREGEX \
-            -DNPP_VERSION_TEXT=\""$upstream ($describe)"\" -DNPP_SCINTILLA_TEXT=\"$sciver\" -DNPP_LEXILLA_TEXT=\"$lexver\" \
+            -include "$verinc" \
             -I"$repo/scintilla/qt/ScintillaEditBase" -I"$repo/scintilla/include" \
             -I"$repo/scintilla/src" -I"$repo/lexilla/include" -I"$work" "$preview/window.cpp" "$preview/encoding-detect.cpp" "$tab_icons" "$detector" \
             -L"$engines" -lScintillaEditBase -llexilla "@$work/qt-widgets.flags" "@$work/gio.flags" \

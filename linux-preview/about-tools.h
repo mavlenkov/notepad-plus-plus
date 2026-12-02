@@ -10,12 +10,11 @@
 #include <QClipboard>
 #include <QCoreApplication>
 #include <QDesktopServices>
+#include <QGuiApplication>
 #include <QDialog>
 #include <QFileInfo>
 #include <QLabel>
 #include <QPlainTextEdit>
-#include <QProcess>
-#include <QProcessEnvironment>
 #include <QPushButton>
 #include <QUrl>
 #include <QVBoxLayout>
@@ -26,6 +25,7 @@
 #include "ui-language.h"
 #include "quotes-data.inc"
 #include "about-licence.inc"
+#include <help-text.inc>
 
 #ifndef NPP_VERSION_TEXT
 #define NPP_VERSION_TEXT "unknown"
@@ -45,53 +45,18 @@ inline constexpr const char *docsUrl = "https://npp-user-manual.org/";
 inline constexpr const char *forumUrl = "https://community.notepad-plus-plus.org/";
 
 // Opens the address with the desktop service, like upstream ShellExecute "open".
-// NPP_URL_INTERCEPTOR names an executable that receives the address as its only
-// argument instead; it exists so acceptance tests can intercept the desktop call
-// without ever launching the user's browser. The interceptor runs without the
-// dynamic linker injection variables, because the instrumented test probes are
-// preloaded into the application and cannot load inside a plain shell.
 inline void openUrl(const QString &url)
 {
-	const QString interceptor = qEnvironmentVariable("NPP_URL_INTERCEPTOR");
-	if (!interceptor.isEmpty())
-	{
-		auto *process = new QProcess;
-		auto environment = QProcessEnvironment::systemEnvironment();
-		environment.remove(QStringLiteral("LD_PRELOAD"));
-		environment.remove(QStringLiteral("LD_LIBRARY_PATH"));
-		process->setProcessEnvironment(environment);
-		process->setProgram(interceptor);
-		process->setArguments({url});
-		QObject::connect(process, qOverload<int, QProcess::ExitStatus>(&QProcess::finished), process, &QObject::deleteLater);
-		QObject::connect(process, &QProcess::errorOccurred, process, &QObject::deleteLater);
-		process->start();
-		return;
-	}
 	QDesktopServices::openUrl(QUrl(url));
 }
 
-// The exact options the Linux binary accepts, shared by the --help output and
-// the Command Line Arguments dialog so both always agree.
+// The exact options the Linux binary accepts. The text lives in help-text.txt,
+// which the Rust entry point prints for --help before Qt even starts; the build
+// wraps the same file into help-text.inc for this dialog, so CLI and GUI agree
+// by construction.
 inline QString helpText()
 {
-	return QStringLiteral(
-		"Usage: npp-linux-preview [options] [--] [file ...]\n"
-		"\n"
-		"Options accepted by this Linux binary:\n"
-		"  --version                  print the version and exit (only before \"--\")\n"
-		"  --help                     print this help and exit (only before \"--\")\n"
-		"  -nosession                 start without restoring the previous session\n"
-		"  -openSession               treat file arguments as session files to load\n"
-		"  -openFoldersAsWorkspace    open folder arguments in the workspace panel\n"
-		"  -monitor                   open files in monitoring (tail) mode\n"
-		"  --demo                     start in demo mode without touching the session\n"
-		"  --                         end of options; the rest are literal file names\n"
-		"\n"
-		"Every remaining argument is a file path to open.\n"
-		"The Win32-only switches of upstream Notepad++ (-multiInst, -notepadStyleCmdline,\n"
-		"-pluginMessage, -x/-y/-c/-n/-l, -systemtray, -loadingTime, -alwaysOnTop,\n"
-		"-opengl and the like) are not implemented by the Linux port and are rejected\n"
-		"as plain file names.\n");
+	return QString::fromUtf8(nppHelpTextBytes);
 }
 
 inline QString bitness()
@@ -113,20 +78,31 @@ inline QString debugInfoText()
 	text += QStringLiteral("Scintilla/Lexilla included: %1/%2\n").arg(QLatin1String(NPP_SCINTILLA_TEXT), QLatin1String(NPP_LEXILLA_TEXT));
 	text += QStringLiteral("Path: %1\n").arg(QCoreApplication::applicationFilePath());
 	text += QStringLiteral("Command Line: %1\n").arg(QCoreApplication::arguments().mid(1).join(u' '));
-	text += QStringLiteral("Qt platform: %1\n").arg(qEnvironmentVariable("QT_QPA_PLATFORM"));
+	// The platform actually selected by Qt, not the environment variable that
+	// may have been overridden by -platform or absent during autodetection.
+	const QString platform = QGuiApplication::platformName();
+	text += QStringLiteral("Qt platform: %1\n").arg(platform);
 	const QString sessionType = qEnvironmentVariable("XDG_SESSION_TYPE");
 	text += QStringLiteral("Session type: %1\n").arg(sessionType.isEmpty() ? QStringLiteral("unknown") : sessionType);
 	text += QStringLiteral("OS: %1 %2 (%3)\n").arg(QSysInfo::prettyProductName(), QSysInfo::kernelVersion(), QSysInfo::currentCpuArchitecture());
 	text += QStringLiteral("CPU: %1\n").arg(QSysInfo::currentCpuArchitecture());
-	const QString display = qEnvironmentVariable("DISPLAY");
-	const QString wayland = qEnvironmentVariable("WAYLAND_DISPLAY");
+	// The display endpoint is reported for the backend actually in use: a stray
+	// WAYLAND_DISPLAY next to a working xcb connection must not mislead diagnostics.
 	QString server;
-	if (!wayland.isEmpty())
-		server = QStringLiteral("Wayland (%1)").arg(wayland);
-	else if (!display.isEmpty())
-		server = QStringLiteral("X11 (%1)").arg(display);
+	if (platform == QLatin1String("xcb"))
+	{
+		const QString display = qEnvironmentVariable("DISPLAY");
+		server = display.isEmpty() ? QStringLiteral("X11") : QStringLiteral("X11 (%1)").arg(display);
+	}
+	else if (platform == QLatin1String("wayland"))
+	{
+		const QString wayland = qEnvironmentVariable("WAYLAND_DISPLAY");
+		server = wayland.isEmpty() ? QStringLiteral("Wayland") : QStringLiteral("Wayland (%1)").arg(wayland);
+	}
+	else if (platform == QLatin1String("offscreen") || platform == QLatin1String("minimal") || platform == QLatin1String("minimalegl"))
+		server = QStringLiteral("none (%1 platform)").arg(platform);
 	else
-		server = QStringLiteral("none");
+		server = QStringLiteral("unknown (%1 platform)").arg(platform);
 	text += QStringLiteral("Display server: %1\n").arg(server);
 	return text;
 }

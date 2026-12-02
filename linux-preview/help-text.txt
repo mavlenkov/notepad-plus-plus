@@ -1,0 +1,17 @@
+Usage: npp-linux-preview [options] [--] [file ...]
+
+Options accepted by this Linux binary:
+  --version                  print the version and exit (only before "--")
+  --help                     print this help and exit (only before "--")
+  -nosession                 start without restoring the previous session
+  -openSession               treat file arguments as session files to load
+  -openFoldersAsWorkspace    open folder arguments in the workspace panel
+  -monitor                   open files in monitoring (tail) mode
+  --demo                     start in demo mode without touching the session
+  --                         end of options; the rest are literal file names
+
+Every remaining argument is a file path to open, even one spelled like an option.
+The Win32-only switches of upstream Notepad++ (-multiInst, -notepadStyleCmdline,
+-pluginMessage, -x/-y/-c/-n/-l, -systemtray, -loadingTime, -alwaysOnTop,
+-opengl and the like) are not implemented by the Linux port; like any unknown
+argument they are treated as file names.

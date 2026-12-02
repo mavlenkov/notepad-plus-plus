@@ -4852,11 +4852,6 @@ extern "C" int open_window(int argc, char **argv, TrackEdit track, EditorGone ed
 			parseOptions = false;
 		else if (parseOptions && arg == "--demo")
 			demo = true;
-		else if (parseOptions && arg == "--help")
-		{
-			QTextStream(stdout) << NppAbout::helpText();
-			return 0;
-		}
 		else if (parseOptions && arg == "-nosession")
 			noSession = true;
 		else if (parseOptions && arg == "-openSession")

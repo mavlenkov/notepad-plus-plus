@@ -16,7 +16,7 @@ if [[ $probe == document-list || $probe == windows-dialog || $probe == window-or
 fi
 c++ -std=c++17 -fPIC -shared -Wall -Wextra -DSCINTILLA_QT=1 \
     -I"$repo/scintilla/qt/ScintillaEditBase" -I"$repo/scintilla/include" -I"$repo/scintilla/src" \
-    -I"$repo/PowerEditor/src" -I"$preview" "$preview/tests/$probe.cpp" "@$preview/work/qt-widgets.flags" "${probe_flags[@]}" -o "$case_dir/test.so"
+    -I"$repo/PowerEditor/src" -I"$preview" -I"$preview/work" "$preview/tests/$probe.cpp" "@$preview/work/qt-widgets.flags" "${probe_flags[@]}" -o "$case_dir/test.so"
 cd -- "$case_dir"
 printf '\xFF\xFE\x2F\x04\x3C\xD8\x0D\xDF\x0D\x00\x0A\x00' > unicode.txt
 touch second.txt
@@ -124,14 +124,22 @@ sys.stdout.buffer.write(bytes(range(256)) + b'\x00TAIL-AFTER-NUL\xff\xfe' + byte
     exit 0
 fi
 if [[ $probe == about-tools ]]; then
-    cat > intercept-url.sh <<'SCRIPT'
-#!/usr/bin/env bash
-printf '%s\n' "$1" >> "$(dirname -- "$0")/intercepted.log"
-SCRIPT
-    chmod +x intercept-url.sh
+    # Headless regressions: --help/--version answer before Qt and its platform
+    # plugin exist, so a terminal without any display must not abort.
+    for args in --help --version; do
+        env -u DISPLAY -u WAYLAND_DISPLAY -u QT_QPA_PLATFORM timeout 15s "$preview/work/npp-linux-preview" "$args" > "headless-$args.out" || {
+            echo "FAIL headless $args" >&2; exit 1; }
+    done
+    cmp --silent "headless---help.out" "$preview/help-text.txt" || { echo "FAIL --help differs from canonical help-text.txt" >&2; exit 1; }
+    grep -q '^Notepad++ Linux preview ' "headless---version.out" || { echo "FAIL --version format" >&2; exit 1; }
+    # A file literally called --help after the separator opens as a document:
+    # the process keeps running the GUI instead of printing and exiting.
+    touch -- ./--help
+    if env -u DISPLAY -u WAYLAND_DISPLAY timeout 15s "$preview/work/npp-linux-preview" -nosession -- --help < /dev/null > /dev/null 2>&1; then
+        echo "FAIL file named --help after the separator did not open as a document" >&2; exit 1
+    fi
     for run in "$NPP_UI_LANGUAGE" english; do
-        rm -f intercepted.log
-        timeout 30s "${probe_env[@]}" NPP_UI_LANGUAGE="$run" NPP_URL_INTERCEPTOR="$case_dir/intercept-url.sh" "$preview/work/npp-linux-preview" -nosession second.txt
+        timeout 30s "${probe_env[@]}" NPP_UI_LANGUAGE="$run" "$preview/work/npp-linux-preview" -nosession second.txt
     done
     exit 0
 fi
