@@ -687,7 +687,13 @@ unsafe extern "C" fn sort_line_order(
     }
 }
 
+include!(concat!(env!("PREVIEW_BUILD_DIR"), "/version.rs"));
+
 fn main() {
+    if std::env::args_os().skip(1).any(|arg| arg == "--version") {
+        println!("Notepad++ Linux preview {VERSION_TEXT}");
+        return;
+    }
     let mut args: Vec<_> = std::env::args_os()
         .map(|value| {
             CString::new(value.as_bytes())

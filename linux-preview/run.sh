@@ -117,11 +117,19 @@ mkdir -p -- "$work/tmp"
 
     binary="$work/npp-linux-preview"
     if [[ ! -x "$binary" || "$preview/main.rs" -nt "$binary" || "$preview/sort_lines.rs" -nt "$binary" || "$preview/summary.rs" -nt "$binary" || "$preview/search_results.rs" -nt "$binary" || "$preview/encoding.rs" -nt "$binary" || "$preview/search.rs" -nt "$binary" || "$preview/пример.rs" -nt "$binary" ||
-        "$preview/legacy.rs" -nt "$binary" || "$work/legacy-tables.rs" -nt "$binary" ||
+        "$preview/legacy.rs" -nt "$binary" || "$work/legacy-tables.rs" -nt "$binary" || "$work/version.rs" -nt "$binary" || ! -s "$work/version.rs" ||
         "$scih" -nt "$binary" || "$boosth" -nt "$binary" || "$bridge" -nt "$binary" ]]; then
         touch -- "$started"
         sed -nE 's/^#define ((SCI_|SCFIND_|SC_CP_|SC_EOL_)[A-Z0-9_]+)[[:blank:]]+(0x[[:xdigit:]]+|[0-9]+)[[:space:]]*$/pub const \1: u32 = \3;/p' \
             "$scih" "$boosth" > "$work/messages.rs"
+        upstream=$(sed -nE 's/^#define VERSION_PRODUCT_VALUE L"([0-9.]+).*/\1/p' "$repo/PowerEditor/src/resource.h")
+        describe=$(git -C "$repo" describe --tags --always --dirty 2>/dev/null || echo unknown)
+        printf 'pub const VERSION_TEXT: &str = "%s (%s)";\n' "$upstream" "$describe" > "$work/version.rs.new"
+        if cmp -s -- "$work/version.rs.new" "$work/version.rs"; then
+            rm -- "$work/version.rs.new"
+        else
+            mv -- "$work/version.rs.new" "$work/version.rs"
+        fi
         PREVIEW_BUILD_DIR="$work" rustc --edition=2024 "$preview/main.rs" \
             -L "native=$work" -L "native=$engines" -l dylib=preview-window \
             -C "link-arg=-Wl,--enable-new-dtags,-rpath,\$ORIGIN:\$ORIGIN/engines" -o "$binary.new"

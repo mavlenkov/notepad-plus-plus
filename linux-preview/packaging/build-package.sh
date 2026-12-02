@@ -24,7 +24,7 @@ out="$preview/work/packages"
 mkdir -p -- "$out"
 
 srcdir=${1:-$repo}
-version=$(git -C "$srcdir" describe --always --dirty 2>/dev/null || git -C "$srcdir" rev-parse --short HEAD)
+version=$(git -C "$srcdir" describe --tags --always --dirty 2>/dev/null || git -C "$srcdir" rev-parse --short HEAD)
 name="notepad-plus-plus-linux-x86_64-$version"
 
 scratch=$(mktemp -d -- "$out/build.XXXXXX")
@@ -95,7 +95,16 @@ if grep -rIl --exclude='*.so' --exclude='npp-linux-preview' "$scratch" "$root" 2
 fi
 
 echo "== packing"
+# Package permissions must not depend on the builder account or umask:
+# directories 0755, executables keep their x bit, everything else 0644,
+# owner root:root inside the archive.
+find "$scratch/package" -type d -exec chmod 0755 {} +
+find "$scratch/package" -type f ! -perm -0100 -exec chmod 0644 {} +
+find "$scratch/package" -type f -perm -0100 -exec chmod 0755 {} +
 cd "$scratch/package"
-tar -cJf "$out/$name.tar.xz" "$name"
-sha256sum "$out/$name.tar.xz" | tee "$out/$name.tar.xz.sha256"
+tar --owner=0 --group=0 --numeric-owner --sort=name -cJf "$out/$name.tar.xz" "$name"
+# The checksum file names the tarball relatively so `sha256sum -c` works
+# after the pair is copied elsewhere.
+(cd -- "$out" && sha256sum "$name.tar.xz" > "$name.tar.xz.sha256")
+cat "$out/$name.tar.xz.sha256"
 echo "PACKAGE: $out/$name.tar.xz"

@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
-# Remove exactly the files recorded by install.sh. User settings, sessions,
-# backups and projects under ~/.config/notepad-plus-plus are never removed.
+# Remove exactly the files recorded by install.sh in the package manifest.
+# User settings, sessions, backups and projects under ~/.config/notepad-plus-plus
+# are never removed, and neither is any file that does not belong to the package
+# payload: foreign files in a shared prefix are outside the manifest by design.
+# Shared freedesktop caches are regenerated, never deleted.
 set -euo pipefail
 
 prefix="$HOME/.local"
@@ -20,6 +23,8 @@ if [[ ! -f "$list" ]]; then
 	exit 1
 fi
 
+# Entries are relative paths recorded at install time; only paths inside the
+# package's own footprint are accepted, everything else is skipped.
 while read -r entry; do
 	case "$entry" in
 		lib/notepad-plus-plus/*|bin/notepad-plus-plus|share/applications/notepad-plus-plus.desktop|share/icons/hicolor/*/apps/notepad-plus-plus.png|share/mime/packages/notepad-plus-plus.xml|share/doc/notepad-plus-plus/*)
@@ -27,14 +32,20 @@ while read -r entry; do
 	esac
 done < "$list"
 
-# Drop only directories owned by this installation, never user content.
-rmdir -p --ignore-fail-on-non-empty "$target/lib/notepad-plus-plus/engines" 2>/dev/null || true
-for dir in lib/notepad-plus-plus/plugins/xmltools lib/notepad-plus-plus/plugins lib/notepad-plus-plus share/doc/notepad-plus-plus; do
+# Drop only directories owned by this installation and only when empty.
+for dir in lib/notepad-plus-plus/plugins/xmltools lib/notepad-plus-plus/plugins lib/notepad-plus-plus/engines lib/notepad-plus-plus share/doc/notepad-plus-plus; do
 	rmdir -- "$target/$dir" 2>/dev/null || true
 done
-# Regenerated caches are part of the installation footprint.
-rm -f -- "$target/share/applications/mimeinfo.cache" "$target/share/icons/hicolor/icon-theme.cache"
-if command -v update-desktop-database >/dev/null; then
+
+# Shared caches are regenerated to drop our entries; the cache files themselves
+# belong to the prefix, not to this package.
+if command -v update-desktop-database >/dev/null && [[ -d "$target/share/applications" ]]; then
 	update-desktop-database "$target/share/applications" 2>/dev/null || true
+fi
+if command -v update-mime-database >/dev/null && [[ -d "$target/share/mime" ]]; then
+	update-mime-database "$target/share/mime" 2>/dev/null || true
+fi
+if command -v gtk-update-icon-cache >/dev/null && [[ -d "$target/share/icons/hicolor" ]]; then
+	gtk-update-icon-cache -q "$target/share/icons/hicolor" 2>/dev/null || true
 fi
 echo "Removed installed files. User settings and sessions in ~/.config/notepad-plus-plus were kept."

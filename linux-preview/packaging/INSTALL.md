@@ -21,12 +21,19 @@ notepad-plus-plus-linux-x86_64-<версия>/
 
 ## Системные зависимости при выполнении (ALT Workstation K 11.5)
 
-- qt6-base (модули Qt6Widgets/Qt6DBus), qt6-core5compat
-- glib2 (libgio), libX11, fontconfig
-- xdg-utils для интеграции «открыть в стандартном приложении»; PowerShell —
-  только для команд запуска PowerShell в терминале.
+Проверено по фактически загружаемым библиотекам и установленным пакетам машины
+сборки (имена — пакеты ALT, версия дистрибутива p11/11.5):
 
-Зависимости сборки из чистого дерева перечислены в заголовке `build-package.sh`.
+- libqt6-widgets (тянет libqt6-core, libqt6-gui), libqt6-dbus, libqt6-concurrent,
+  libqt6-core5compat
+- libgio (glib2), libX11 — обычно уже установлены в KDE-окружении
+- shared-mime-info и xdg-utils — регистрация типов и интеграция «открыть
+  в стандартном приложении»; PowerShell — только для команд запуска
+  PowerShell в терминале.
+
+Зависимости сборки из чистого дерева перечислены в заголовке `build-package.sh`
+(проверено: git, python3, gcc-c++, rustc, qt6-base-devel — даёт qmake-qt6 и rcc —
+и qt6-core5compat-devel либо документированные переменные SDK).
 
 ## Установка
 
@@ -42,9 +49,17 @@ cd notepad-plus-plus-linux-x86_64-*/
 штатными (`-nosession`, `-monitor`, файлы и каталоги). Проверка установки:
 
 ```sh
-~/.local/bin/notepad-plus-plus --version 2>/dev/null || echo "запускается как GUI"
+~/.local/bin/notepad-plus-plus --version   # печатает версию и выходит без GUI
 ~/.local/bin/notepad-plus-plus -nosession файл.xml
 ```
+
+Установка в общий префикс безопасна: манифест содержит только файлы самого
+пакета, при столкновении с чужим файлом в точном месте установки скрипт
+отказывает до начала копирования (ничего не изменяется), а удаление убирает
+только файлы манифеста и опустевшие собственные каталоги. Чужие файлы внутри
+`lib/notepad-plus-plus/plugins/` и `share/doc/notepad-plus-plus/`, настройки
+и независимо установленные модули не удаляются и не перезаписываются; общие
+кэши freedesktop регенерируются, а не удаляются.
 
 ## Удаление
 

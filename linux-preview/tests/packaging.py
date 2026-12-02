@@ -22,23 +22,74 @@ from sessions import work, preview
 PROBE_SOURCE = Path(__file__).with_suffix(".cpp")
 
 
+def verify_pair(tarball):
+    """Verify the tarball against its .sha256 the way a user would after copying
+    the pair elsewhere: relative `sha256sum -c` from the tarball's directory."""
+    checksum = Path(str(tarball) + ".sha256")
+    assert checksum.exists(), f"checksum file next to {tarball.name}"
+    subprocess.run(["sha256sum", "-c", checksum.name], cwd=checksum.parent,
+                   check=True, stdout=subprocess.DEVNULL)
+    digest = hashlib.sha256(tarball.read_bytes()).hexdigest()
+    return digest
+
+
+def describe_head():
+    out = subprocess.run(["git", "describe", "--tags", "--always"],
+                         cwd=preview.parent, check=True, capture_output=True, text=True)
+    dirty = subprocess.run(["git", "status", "--porcelain", "--untracked-files=no"],
+                           cwd=preview.parent, check=True, capture_output=True, text=True).stdout.strip()
+    return out.stdout.strip(), bool(dirty)
+
+
 def build_package():
+    explicit = os.environ.get("NPP_PACKAGE_FILE")
+    if explicit:
+        tarball = Path(explicit).resolve()
+        assert tarball.exists(), f"explicit package {tarball}"
+        digest = verify_pair(tarball)
+        print(f"PASS package: explicit file verified, sha256={digest}", flush=True)
+        return tarball
     packages = work / "packages"
-    existing = sorted(packages.glob("notepad-plus-plus-linux-x86_64-*.tar.xz"),
-                      key=lambda p: p.stat().st_mtime) if packages.exists() else []
-    if existing and not os.environ.get("NPP_REBUILD_PACKAGE"):
-        print("reusing", existing[-1].name, flush=True)
-        return existing[-1]
+    describe, dirty = describe_head()
+    expected = packages / f"notepad-plus-plus-linux-x86_64-{describe}.tar.xz"
+    # Reuse is allowed only for a clean tree whose exact-revision artifact exists;
+    # a dirty worktree always rebuilds because uncommitted content is otherwise untested.
+    if expected.exists() and not dirty and not os.environ.get("NPP_REBUILD_PACKAGE"):
+        digest = verify_pair(expected)
+        print(f"reusing {expected.name} (matches HEAD {describe}), sha256 verified", flush=True)
+        return expected
+    print(f"building package for {describe}{' (dirty tree)' if dirty else ''}", flush=True)
     log = work / "package-build.log"
     subprocess.run([preview / "packaging/build-package.sh"], check=True,
                    stdout=log.open("w"), stderr=subprocess.STDOUT)
     tarballs = sorted(packages.glob("notepad-plus-plus-linux-x86_64-*.tar.xz"),
                       key=lambda p: p.stat().st_mtime)
     tarball = tarballs[-1]
-    recorded = Path(str(tarball) + ".sha256").read_text().split()[0]
-    digest = hashlib.sha256(tarball.read_bytes()).hexdigest()
-    assert digest == recorded, "sha256 file matches the tarball"
-    print(f"PASS package: clean-tree build, sha256={digest}", flush=True)
+    assert describe.split("-dirty")[0] in tarball.name or dirty, \
+        f"tarball {tarball.name} names the built revision"
+    digest = verify_pair(tarball)
+    # The checksum must be relocatable: copy the pair and re-verify elsewhere.
+    elsewhere = work / "checksum-copy"
+    elsewhere.mkdir(exist_ok=True)
+    import shutil
+    copied = elsewhere / tarball.name
+    shutil.copy2(tarball, copied)
+    shutil.copy2(Path(str(tarball) + ".sha256"), elsewhere / (tarball.name + ".sha256"))
+    subprocess.run(["sha256sum", "-c", tarball.name + ".sha256"], cwd=elsewhere,
+                   check=True, stdout=subprocess.DEVNULL)
+    # Archive hygiene: root ownership, 0755 directories, no 0600 payloads.
+    listing = subprocess.run(["tar", "-tvJf", tarball], check=True,
+                             capture_output=True, text=True).stdout
+    for line in listing.splitlines():
+        mode, owner = line.split()[0], line.split()[1]
+        assert owner.startswith("root/") or owner == "0/0", f"root ownership in archive: {line}"
+        kind = mode[0]
+        if kind == "d":
+            assert mode == "drwxr-xr-x", f"directory mode 0755 in archive: {line}"
+        elif kind == "-" and "x" not in mode:
+            assert mode == "-rw-r--r--", f"regular file mode 0644 in archive: {line}"
+    print(f"PASS package: clean-tree build, relocatable checksum, root ownership, "
+          f"archive modes, sha256={digest}", flush=True)
     return tarball
 
 
@@ -49,8 +100,10 @@ def install_isolated(tarball, root):
     inner = next(unpack.iterdir())
     destdir = root / "destdir"
     prefix = "/opt/npp-test"
+    # umask 077 must not leak into installed permissions.
     subprocess.run([inner / "install.sh", "--prefix", prefix, "--destdir", str(destdir)],
-                   check=True, stdout=subprocess.DEVNULL)
+                   check=True, stdout=subprocess.DEVNULL,
+                   preexec_fn=lambda: os.umask(0o077))
     target = destdir / prefix.lstrip("/")
     libdir = target / "lib/notepad-plus-plus"
     for required in ("npp-linux-preview", "libpreview-window.so", "ui-languages.rcc",
@@ -69,8 +122,89 @@ def install_isolated(tarball, root):
     assert "lib/notepad-plus-plus" in str(binary), "launcher resolves into the libdir"
     manifest = target / "lib/notepad-plus-plus/install-manifest.txt"
     assert manifest.exists() and "xmltools.so" in manifest.read_text()
-    print("PASS install: layout, manifest, permissions, desktop/icon, no source paths", flush=True)
+    # Manifest must contain only the package payload, nothing else from the prefix.
+    entries = manifest.read_text().splitlines()
+    assert all(e.startswith(("lib/notepad-plus-plus/", "bin/notepad-plus-plus",
+                             "share/applications/notepad-plus-plus.desktop",
+                             "share/icons/hicolor/", "share/mime/packages/notepad-plus-plus.xml",
+                             "share/doc/notepad-plus-plus/")) for e in entries), entries
+    # Installed permissions are umask-independent and world-readable.
+    for f, expect in ((libdir / "npp-linux-preview", 0o755), (libdir / "ui-languages.rcc", 0o644),
+                      (target / "share/icons/hicolor/256x256/apps/notepad-plus-plus.png", 0o644)):
+        assert (f.stat().st_mode & 0o777) == expect, oct(f.stat().st_mode & 0o777)
+    assert (libdir.stat().st_mode & 0o777) == 0o755, "created dirs 0755 even under umask 077"
+    # --version is real and names the upstream product version.
+    out = subprocess.run([binary, "--version"], capture_output=True, text=True, timeout=15)
+    assert out.returncode == 0 and "8.9.9.1" in out.stdout, out.stdout + out.stderr
+    # MIME: workspace type registered in the isolated prefix database, not a
+    # "session"; the .desktop file carries the association.
+    globs = target / "share/mime/globs2"
+    assert globs.exists(), "update-mime-database ran at install"
+    assert "application/x-notepad-plus-plus-workspace:*.nppwsp" in globs.read_text(), \
+        "nppwsp glob in the generated mime database"
+    mime_xml = target / "share/mime/packages/notepad-plus-plus.xml"
+    assert "workspace" in mime_xml.read_text() and "session" not in mime_xml.read_text()
+    desktop = (target / "share/applications/notepad-plus-plus.desktop").read_text()
+    assert "application/x-notepad-plus-plus-workspace;" in desktop, "desktop association"
+    print("PASS install: layout, payload-only manifest, umask-independent permissions, "
+          "desktop/icon, real --version, workspace MIME, no source paths", flush=True)
     return target, binary, inner
+
+
+def foreign_protection(inner, scratch):
+    """Foreign files in a shared prefix: pre-existing ones inside package dirs,
+    a collision at an exact payload path, files added after installation,
+    reinstall/upgrade, uninstall - foreign bytes must survive bit-exact while
+    the package's own files disappear."""
+    prefix = "/opt/npp-foreign"
+    destdir = scratch / "foreign-destdir"
+    target = destdir / prefix.lstrip("/")
+    foreign = {
+        target / "lib/notepad-plus-plus/plugins/separate-plugin/personal.txt": "мои личные данные\n".encode(),
+        target / "share/doc/notepad-plus-plus/my-operations-notes.txt": "операционные заметки\n".encode(),
+        target / "bin/unrelated-cli": b"#!/bin/sh\necho unrelated\n",
+    }
+    for path, data in foreign.items():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+    collision = target / "bin/notepad-plus-plus"
+    collision.parent.mkdir(parents=True, exist_ok=True)
+    collision.write_bytes(b"#!/bin/sh\necho FOREIGN LAUNCHER - not the package\n")
+
+    def install():
+        return subprocess.run([inner / "install.sh", "--prefix", prefix, "--destdir", str(destdir)],
+                              capture_output=True, text=True)
+
+    # 1. Collision at an exact payload path: abort before touching anything.
+    refused = install()
+    assert refused.returncode != 0 and "foreign" in refused.stderr.lower(), refused.stderr
+    assert not (target / "lib/notepad-plus-plus/npp-linux-preview").exists(), "nothing copied on refusal"
+    assert collision.read_bytes().startswith(b"#!/bin/sh\necho FOREIGN"), "foreign bytes untouched"
+    # 2. Remove the foreign collision; install must succeed.
+    collision.unlink()
+    assert install().returncode == 0
+    # 3. A second foreign file appears after installation (independent plugin).
+    after = target / "lib/notepad-plus-plus/plugins/other-plugin/independent.so-note.txt"
+    after.parent.mkdir(parents=True, exist_ok=True)
+    after.write_bytes("появился после установки\n".encode())
+    # 4. Reinstall/upgrade over the populated prefix succeeds.
+    assert install().returncode == 0, "reinstall over populated prefix"
+    # 5. Uninstall removes the package but never foreign files.
+    subprocess.run([inner / "uninstall.sh", "--prefix", prefix, "--destdir", str(destdir)],
+                   check=True, stdout=subprocess.DEVNULL)
+    assert not (target / "lib/notepad-plus-plus/npp-linux-preview").exists(), "package binary removed"
+    assert not (target / "lib/notepad-plus-plus/install-manifest.txt").exists(), "manifest removed"
+    assert not (target / "lib/notepad-plus-plus/plugins/xmltools/xmltools.so").exists(), "plugin removed"
+    assert not (target / "share/applications/notepad-plus-plus.desktop").exists()
+    for path, data in foreign.items():
+        assert path.read_bytes() == data, f"foreign file intact: {path.name}"
+    assert after.read_bytes() == "появился после установки\n".encode(), "post-install foreign file intact"
+    assert (target / "lib/notepad-plus-plus/plugins/separate-plugin").is_dir(), "foreign dirs kept"
+    # Shared caches are regenerated, not deleted.
+    assert (target / "share/applications/mimeinfo.cache").exists() or \
+           not (target / "share/applications").exists(), "shared desktop cache preserved"
+    print("PASS foreign files: collision aborts before copying, payload-only removal, "
+          "pre/post-install foreign bytes intact, reinstall safe, caches regenerated", flush=True)
 
 
 def verify_uninstall(inner, target):
@@ -177,6 +311,7 @@ def wayland_scenarios(root, env, probe, binary):
 def exercise(root, env):
     tarball = build_package()
     target, binary, inner = install_isolated(tarball, root / "install-root")
+    foreign_protection(inner, root)
     verify_uninstall(inner, target)
     probe = root / "libsession-probe.so"  # built by sessions.main from PROBE_SOURCE
     x11_scenarios(root, env, probe, binary)
