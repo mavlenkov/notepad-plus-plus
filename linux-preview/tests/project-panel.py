@@ -33,6 +33,10 @@ def exercise(root, env):
         use_workspace_extension(cli)
         workspace(cli.directory / "запуск.NPPWSP", "Проект запуска", ["файл.rs"])
         cli.run("project-open-workspace", "запуск.NPPWSP")
+        workspace(cli.directory / "внутри.NPPWSP", "Вложенный проект", ["файл.rs"])
+        workspace(cli.directory / "снаружи.NPPWSP", "Внешний проект", ["внутри.NPPWSP", "файл.rs"])
+        (cli.directory / "файл.rs").write_text("вложенный файл\n", encoding="utf-8")
+        cli.run("project-open-nested", "-nosession", "снаружи.NPPWSP")
 
         profile = Profile(root / language, env)
         use_workspace_extension(profile)

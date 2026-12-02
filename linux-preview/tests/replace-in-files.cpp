@@ -26,6 +26,7 @@
 #include <QTimer>
 #include <atomic>
 #include <fcntl.h>
+#include <cstdio>
 
 namespace {
 const QString project = QStringLiteral("Проект замены #1");
@@ -212,6 +213,68 @@ void ignoreUnsaved(QMainWindow &w, ScintillaEditBase &editor)
 	editor.send(SCI_SETSAVEPOINT);
 }
 
+
+void runSafetyReplacement(Replace &r, const QString &folder, const QString &needle, const QString &insert,
+	bool expectError, bool externalRace = false)
+{
+	if (externalRace)
+	{
+		slowDirectory = QFile::encodeName(folder + '/');
+		readsUntilHold = 1;
+	}
+	bool confirmed = false, errorSeen = false, mutated = false;
+	QTimer watcher;
+	QObject::connect(&watcher, &QTimer::timeout, [&] {
+		if (externalRace && !mutated && reading.tryAcquire())
+		{
+			const auto temp = folder + QStringLiteral("/новая-версия");
+			QFile file(temp);
+			check(file.open(QIODevice::WriteOnly), "create external replacement");
+			file.write("EXTERNAL\n");
+			file.close();
+			check(::rename(QFile::encodeName(temp).constData(), QFile::encodeName(folder + QStringLiteral("/цель.txt")).constData()) == 0,
+				"atomically replace the race target");
+			mutated = true;
+			releaseRead.release();
+		}
+		auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+		if (!box)
+			return;
+		if (box->objectName() == "replaceInFilesConfirm")
+		{
+			confirmed = true;
+			box->button(QMessageBox::Ok)->click();
+		}
+		else if (box->standardButtons() == QMessageBox::Ok)
+		{
+			errorSeen = true;
+			box->button(QMessageBox::Ok)->click();
+		}
+	});
+	watcher.start(5);
+	r.fill(needle, insert, "*.txt", folder);
+	r.replace.click();
+	waitUntil([&] { return confirmed && errorSeen == expectError && !QApplication::activeModalWidget(); },
+		QStringLiteral("replacement confirmation/error flow for %1").arg(folder));
+	watcher.stop();
+	check(!externalRace || mutated, "external replacement raced the file read");
+}
+
+void safetyReplacement(QMainWindow &w, ScintillaEditBase &editor)
+{
+	Replace r(shortcut(w, editor));
+	const auto base = absolute(QStringLiteral("Безопасность"));
+	runSafetyReplacement(r, base + QStringLiteral("/ссылки"), QStringLiteral("HIT"), QStringLiteral("HIT+"), false);
+	const auto aliasBytes = disk(QStringLiteral("Безопасность/ссылки/цель.txt"));
+	check(aliasBytes == "HIT+\n", "a symlinked physical target is replaced exactly once even when the replacement contains the needle: " + aliasBytes);
+	runSafetyReplacement(r, base + QStringLiteral("/заблокировано"), QStringLiteral("HIT"), QStringLiteral("NO"), true);
+	check(disk(QStringLiteral("Безопасность/заблокировано/цель.txt")) == "HIT\n",
+		"an unwritable target keeps its original bytes");
+	runSafetyReplacement(r, base + QStringLiteral("/гонка"), QStringLiteral("HIT"), QStringLiteral("NO"), true, true);
+	check(disk(QStringLiteral("Безопасность/гонка/цель.txt")) == "EXTERNAL\n",
+		"an externally replaced revision is never overwritten by batch replacement");
+}
+
 void cancelReplacement(QMainWindow &w, ScintillaEditBase &editor)
 {
 	Replace r(shortcut(w, editor));
@@ -260,6 +323,8 @@ void schedule()
 						ignoreUnsaved(*window, *static_cast<ScintillaEditBase *>(main.currentWidget()));
 					else if (stage == "replace-files-cancel")
 						cancelReplacement(*window, *static_cast<ScintillaEditBase *>(main.currentWidget()));
+					else if (stage == "replace-files-safety")
+						safetyReplacement(*window, *static_cast<ScintillaEditBase *>(main.currentWidget()));
 					else
 						qFatal("Replace in Files: unknown stage %s", stage.constData());
 					check(window->close(), "normal exit after replacement checks");

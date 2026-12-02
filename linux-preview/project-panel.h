@@ -224,7 +224,7 @@ public:
 	{
 		if (path.isEmpty())
 			return false;
-		if (!force && !_workspaceFilePath.isEmpty())
+		if (!force)
 		{
 			if (path == _workspaceFilePath)
 				return true;
@@ -305,13 +305,18 @@ public:
 		QString directory = _workspaceFilePath;
 		if (directory.isEmpty())
 			directory = _lastDirectory;
-		auto path = QFileDialog::getSaveFileName(window(), menuLabel(IDM_PROJECT_SAVEASWS), directory,
-			workspaceFileFilter());
-		if (path.isEmpty())
-			return false;
+		QFileDialog dialog(window(), menuLabel(IDM_PROJECT_SAVEASWS), directory, workspaceFileFilter());
+		dialog.setAcceptMode(QFileDialog::AcceptSave);
+		dialog.setFileMode(QFileDialog::AnyFile);
 		const auto extension = workspaceFileExtension();
-		if (!extension.isEmpty() && QFileInfo(path).suffix().isEmpty())
-			path += extension;
+		if (!extension.isEmpty())
+			dialog.setDefaultSuffix(extension.mid(1));
+		if (dialog.exec() != QDialog::Accepted)
+			return false;
+		const auto selected = dialog.selectedFiles();
+		if (selected.isEmpty())
+			return false;
+		auto path = selected.constFirst();
 		if (!writeWorkspace(path, !copy))
 			return false;
 		_lastDirectory = QFileInfo(path).absolutePath();
@@ -703,9 +708,9 @@ private:
 		if (ProjectTree::kind(item) == ProjectTree::File)
 		{
 			const auto path = ProjectTree::path(item);
+			updateIcon(item);
 			if (QFileInfo(path).isFile())
 				_openFile(path);
-			updateIcon(item);
 		}
 		else
 			item->setExpanded(!item->isExpanded());

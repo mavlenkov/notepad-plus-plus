@@ -78,6 +78,27 @@ def exercise(root, env):
         assert (project / READONLY).read_bytes() == READONLY_ORIGINAL
         print(f"PASS {language}: confirmation, safe Cancel default, dirty shared buffer, UTF-16 BOM/CRLF, read-only skip, history and disk-only mode", flush=True)
 
+    safety = Profile(root / "safety", env)
+    base = safety.directory / "Безопасность"
+    alias = base / "ссылки"
+    alias.mkdir(parents=True)
+    (alias / "цель.txt").write_text("HIT\n", encoding="utf-8")
+    (alias / "связь.txt").symlink_to("цель.txt")
+    blocked = base / "заблокировано"
+    blocked.mkdir()
+    (blocked / "цель.txt").write_text("HIT\n", encoding="utf-8")
+    (blocked / "цель.txt").chmod(0o666)
+    blocked.chmod(0o555)
+    race = base / "гонка"
+    race.mkdir()
+    (race / "цель.txt").write_text("HIT\n", encoding="utf-8")
+    safety.run("replace-files-safety", "-nosession")
+    blocked.chmod(0o755)
+    assert (alias / "цель.txt").read_text(encoding="utf-8") == "HIT+\n"
+    assert (blocked / "цель.txt").read_text(encoding="utf-8") == "HIT\n"
+    assert (race / "цель.txt").read_text(encoding="utf-8") == "EXTERNAL\n"
+    print("PASS replacement safety: physical target once, write failure and external revision are reported", flush=True)
+
     slow = Profile(root / "cancel", env)
     folder = slow.directory / "ЗадержкаЗамены"
     folder.mkdir()

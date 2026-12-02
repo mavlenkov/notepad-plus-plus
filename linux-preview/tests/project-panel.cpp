@@ -334,6 +334,36 @@ void verifyWorkspaceOpen(QMainWindow &window)
 	closeWindow(window);
 }
 
+
+void verifyNestedWorkspaceOpen(QMainWindow &window)
+{
+	auto &first = panel(window, 1);
+	check(first.isVisible() && first.workspaceFilePath() == absolute("снаружи.NPPWSP"), "outer workspace opens in the first panel");
+	auto *tree = first.tree();
+	auto *inner = fileItem(first, "внутри.NPPWSP"), *plain = fileItem(first, "файл.rs");
+	check(inner && plain, "outer workspace lists the nested workspace and a plain file");
+
+	// Make the workspace dirty, then Cancel the save prompt: activation must leave the tree untouched.
+	tree->setCurrentItem(plain);
+	menuAction(first, "projectFileMenu", IDM_PROJECT_MOVEUP).trigger();
+	check(first.isDirty(), "reordering a file marks the outer workspace dirty");
+	tree->setCurrentItem(inner);
+	tree->setFocus();
+	answerModal(QMessageBox::Cancel);
+	key(*tree, Qt::Key_Return);
+	QApplication::processEvents();
+	check(first.workspaceFilePath() == absolute("снаружи.NPPWSP") && fileItem(first, "внутри.NPPWSP") && first.isDirty(),
+		"cancelling the dirty prompt keeps the outer workspace");
+
+	// Saving the dirty outer workspace allows the intercepted open. Rebuilding the tree during activation must not crash.
+	answerModal(QMessageBox::Yes);
+	key(*tree, Qt::Key_Return);
+	waitFor([&] { return first.workspaceFilePath() == absolute("внутри.NPPWSP"); }, "nested workspace replaces the saved outer workspace");
+	check(first.tree()->root() && first.tree()->root()->text(0) == QStringLiteral("внутри.NPPWSP") &&
+		fileItem(first, "файл.rs"), "nested workspace tree loaded after activation");
+	closeWindow(window);
+}
+
 void verifyNoSession(QMainWindow &window)
 {
 	auto &first = panel(window, 1), &second = panel(window, 2);
@@ -355,6 +385,8 @@ void verify()
 		exercisePanels(*window);
 	else if (stage == "project-open-workspace")
 		verifyWorkspaceOpen(*window);
+	else if (stage == "project-open-nested")
+		verifyNestedWorkspaceOpen(*window);
 	else if (stage == "project-restart")
 		verifyRestart(*window);
 	else if (stage == "project-nosession")

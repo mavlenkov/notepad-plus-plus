@@ -738,7 +738,8 @@ private:
 	QString replaceFiles(const FindDialog::FileRequest &request);
 	QList<ProjectPanel::FileEntry> projectFiles(unsigned panels) const;
 	bool isWorkspaceFile(const QString &path) const;
-	bool saveReplacedFile(ScintillaEditBase &editor, DocumentPage *page, const QString &path, DocumentInfo &info);
+	bool saveReplacedFile(ScintillaEditBase &editor, DocumentPage *page, const QString &path, DocumentInfo &info,
+		const QString &approved, QString *failureReason);
 	QString finishFindAll(qsizetype filesSearched);
 	void showFindFiles(const QString &directory = {});
 	QString markAll(const QByteArray &needle, unsigned mode, unsigned flags, QString &hint, bool &succeeded);
@@ -3776,14 +3777,34 @@ QString PreviewWindow::findFiles(const FindDialog::FileRequest &request)
 }
 
 
-bool PreviewWindow::saveReplacedFile(ScintillaEditBase &editor, DocumentPage *page, const QString &path, DocumentInfo &info)
+bool PreviewWindow::saveReplacedFile(ScintillaEditBase &editor, DocumentPage *page, const QString &path, DocumentInfo &info,
+	const QString &approved, QString *failureReason)
 {
 	auto disk = NppFileStatus::inspect(path);
 	if (disk.state != NppFileStatus::State::Present || disk.readOnly)
+	{
+		if (failureReason)
+			*failureReason = disk.state == NppFileStatus::State::Present
+				? NppUiLanguage::message("ReadOnlyFileCannotBeSaved", "message")
+				: QString::fromLocal8Bit(std::strerror(disk.error));
 		return false;
-	SaveDestination destination(path, disk.stamp);
-	if (_save(&editor, &destination, &info, true))
+	}
+	SaveDestination destination(path, approved);
+	if (const char *error = _save(&editor, &destination, &info, true))
+	{
+		if (failureReason)
+		{
+			if (destination.targetChanged)
+				*failureReason = NppUiLanguage::port("file.changed-during-save");
+			else if (destination.systemError)
+				*failureReason = QString::fromLocal8Bit(std::strerror(destination.systemError));
+			else if (destination.file.error() != QFileDevice::NoError)
+				*failureReason = destination.file.errorString();
+			else
+				*failureReason = NppUiLanguage::port(error);
+		}
 		return false;
+	}
 	if (page)
 	{
 		page->doc->savedEncoding = info.encoding;
@@ -3827,6 +3848,15 @@ QString PreviewWindow::replaceFiles(const FindDialog::FileRequest &request)
 	const auto flags = (request.flags | FindDialog::Wrap) & ~(FindDialog::InSelection | FindDialog::Backwards);
 	const auto options = readOptions(-1, NppNewDocument::settings(_preferences));
 	qsizetype processed = 0, total = 0;
+	QSet<QString> physicalTargets;
+	QString failurePath, failureReason;
+	const auto recordFailure = [&failurePath, &failureReason](const QString &path, const QString &reason) {
+		if (failureReason.isEmpty())
+		{
+			failurePath = path;
+			failureReason = reason;
+		}
+	};
 	for (const auto &path : files->files)
 	{
 		progress.setLabelText(path);
@@ -3834,9 +3864,27 @@ QString PreviewWindow::replaceFiles(const FindDialog::FileRequest &request)
 		if (progress.wasCanceled())
 			break;
 		++processed;
-		const auto disk = NppFileStatus::inspect(path);
+		auto disk = NppFileStatus::inspect(path);
 		if (disk.state != NppFileStatus::State::Present || disk.readOnly)
 			continue;
+		// Atomic replacement creates a new inode, so symlink aliases must be compared by canonical path.
+		const auto target = QFileInfo(path).canonicalFilePath();
+		if (target.isEmpty() || physicalTargets.contains(target))
+			continue;
+		physicalTargets.insert(target);
+		QString approved;
+		if (useBuffers)
+		{
+			if (auto *existing = open.value(fileKey(path)).data())
+				approved = existing->doc->diskStamp;
+		}
+		if (approved.isEmpty())
+			approved = NppFileStatus::revision(path, disk);
+		if (!NppFileStatus::matchesRevision(path, disk, approved))
+		{
+			recordFailure(path, NppUiLanguage::port("file.changed-during-save"));
+			continue;
+		}
 		auto *page = open.isEmpty() ? nullptr : open.value(fileKey(path)).data();
 		if (page && (page->doc->userReadOnly || page->doc->diskReadOnly || page->send(SCI_GETREADONLY)))
 			continue;
@@ -3868,12 +3916,19 @@ QString PreviewWindow::replaceFiles(const FindDialog::FileRequest &request)
 		}
 		if (!replaced)
 			continue;
-		if (saveReplacedFile(scratch, page, path, *info))
+		QString saveFailure;
+		if (saveReplacedFile(scratch, page, path, *info, approved, &saveFailure))
 			total += replaced;
-		else if (page)
-			scratch.send(SCI_UNDO);
+		else
+		{
+			recordFailure(path, saveFailure);
+			if (page)
+				scratch.send(SCI_UNDO);
+		}
 	}
 	progress.hide();
+	if (!failureReason.isEmpty())
+		showFileError(NppUiLanguage::message("FileLockedWarning", "title"), failureReason, failurePath);
 	auto message = NppUiLanguage::misc(total == 1 ? "find-status-replaceinfiles-1-replaced" : "find-status-replaceinfiles-nb-replaced",
 		total == 1 ? "Replace in Files: 1 occurrence was replaced." : "Replace in Files: $INT_REPLACE$ occurrences were replaced.");
 	message.replace("$INT_REPLACE$", QString::number(total));
