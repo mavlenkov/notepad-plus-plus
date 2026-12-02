@@ -86,6 +86,7 @@ def build_parent_package():
         subprocess.run(["git", "clone", "-q", "--no-hardlinks", str(preview.parent), str(clone)],
                        check=True)
         subprocess.run(["git", "-C", str(clone), "checkout", "-q", parent], check=True)
+        work.mkdir(parents=True, exist_ok=True)
         log = (work / "upgrade-parent-build.log").open("w")
         try:
             subprocess.run([preview / "packaging/build-package.sh", str(clone)],

@@ -65,6 +65,7 @@ def build_package():
         print(f"reusing {expected.name} (matches HEAD {describe}), sha256 verified", flush=True)
         return expected
     print(f"building package for {describe}{' (dirty tree)' if dirty else ''}", flush=True)
+    work.mkdir(parents=True, exist_ok=True)  # clean trees have no work/ yet
     log = work / "package-build.log"
     subprocess.run([preview / "packaging/build-package.sh"], check=True,
                    stdout=log.open("w"), stderr=subprocess.STDOUT)
