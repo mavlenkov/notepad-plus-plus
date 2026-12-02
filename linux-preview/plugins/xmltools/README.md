@@ -34,13 +34,29 @@ accepts as-is). The clone used for verification is kept out of the tree at
 - The upstream license text (GPL v3) ships in `LICENSE` next to this file.
 - Menu glue and the plugin host (`plugin-api.h`, `window.cpp`) are pilot-specific.
 
+## Agreed scope for the first release
+
+The user-approved plugin compatibility boundary for the first release is exactly
+one standard command: **Pretty print** (`Ctrl+Alt+Shift+B`) of the real XML Tools.
+It is covered by the installed-package acceptance (`tests/packaging.py`,
+stage `packaging-pretty`) on X11 and on headless KWin Wayland: shortcut dispatch,
+whole-document output matching the upstream QuickXml engine byte for byte,
+selection scoped strictly to the selected fragment, single-step Undo, disk bytes
+untouched until Save, saved bytes equal to the reference with BOM/CRLF preserved.
+The other already-working commands above (indent attributes, Linearize, Current
+XML Path, Check XML syntax) stay supported as a bonus, but are not required.
+
+Out of scope for the first release: a general Win32 DLL plugin ABI, XSD/DTD
+validation, XPath evaluation, XSL transformation, and every remaining unsupported
+command.
+
 ## Not supported (and why)
 
 Validate now, XPath evaluation, XSL transformation — all MSXML-based upstream;
 Escape/Unescape selection, Comment/Uncomment, tag auto-close, error navigation,
-options dialog — not part of the minimal pilot set. Windows DLLs cannot be loaded:
-the upstream binary is an MFC/x64 DLL using Win32 `SendMessage` against Scintilla
-HWNDs plus MSXML COM, none of which exist here.
+options dialog — outside the first-release boundary. Windows DLLs cannot be
+loaded: the upstream binary is an MFC/x64 DLL using Win32 `SendMessage` against
+Scintilla HWNDs plus MSXML COM, none of which exist here.
 
 ## Reproducing
 

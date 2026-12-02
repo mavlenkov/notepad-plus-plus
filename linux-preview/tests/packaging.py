@@ -21,6 +21,12 @@ from sessions import work, preview
 
 PROBE_SOURCE = Path(__file__).with_suffix(".cpp")
 
+# Same input as tests/xmltools.py: BOM + CRLF body; the reference outputs live in
+# packaging.cpp and were verified against the upstream QuickXml engine build.
+PRETTY_BODY = ('<?xml version="1.0"?>\r\n<root><head/><piece extra="1" more="2"><a>Кириллица</a>'
+               '<empty></empty></piece><tail>конец</tail></root>').encode()
+PRETTY_SAMPLE = b"\xef\xbb\xbf" + PRETTY_BODY
+
 
 def verify_pair(tarball):
     """Verify the tarball against its .sha256 the way a user would after copying
@@ -306,6 +312,7 @@ def x11_scenarios(root, env, probe, binary):
         ("packaging-installed", "sample.xml",
          "<?xml version=\"1.0\"?>\r\n<корень><а>Кириллица</a></корень>\r\n".encode()),
         ("packaging-bom", "bom.xml", b"\xef\xbb\xbf" + "<root><x>текст</x></root>\r\n".encode()),
+        ("packaging-pretty", "pretty.xml", PRETTY_SAMPLE),
     ):
         p = profile(root / ("x11-" + stage), base)
         p.env.update(base)
@@ -338,7 +345,7 @@ def x11_scenarios(root, env, probe, binary):
                                capture_output=True, text=True, timeout=15)
     assert nodisplay.returncode == 0 and "8.9.9.1" in nodisplay.stdout
     print("PASS X11: cyrillic open, edit/undo, plain save bytes, save-as copy bytes, "
-          "installed XML Tools linearize, BOM/CRLF decoding, --version separator", flush=True)
+          "installed XML Tools linearize, BOM/CRLF decoding, --version separator, Pretty print by shortcut and selection matching the upstream reference", flush=True)
 
 
 def wayland_scenarios(root, env, probe, binary):
@@ -368,13 +375,19 @@ def wayland_scenarios(root, env, probe, binary):
                     raise RuntimeError("private KWin Wayland compositor startup failed")
                 time.sleep(.05)
             wl.update(WAYLAND_DISPLAY=socket, QT_QPA_PLATFORM="wayland")
-            p = profile(root / "wayland", wl)
-            p.env.update(wl, LD_PRELOAD=probe.name, LD_LIBRARY_PATH=str(root))
-            fixture = p.directory / "sample.xml"
-            fixture.write_bytes("<?xml version=\"1.0\"?>\r\n<корень><а>Кириллица</a></корень>\r\n".encode())
-            run_editor(binary, "packaging-installed", p.directory, "sample.xml", p.env)
-            copy = p.directory / "копия.xml"
-            assert copy.exists() and copy.read_bytes().startswith("⚠".encode()), "wayland copy bytes"
+            for dirname, stage, fixture_name, data in (
+                ("wayland", "packaging-installed", "sample.xml",
+                 "<?xml version=\"1.0\"?>\r\n<корень><а>Кириллица</a></корень>\r\n".encode()),
+                ("wayland-pretty", "packaging-pretty", "pretty.xml", PRETTY_SAMPLE),
+            ):
+                p = profile(root / dirname, wl)
+                p.env.update(wl, LD_PRELOAD=probe.name, LD_LIBRARY_PATH=str(root))
+                fixture = p.directory / fixture_name
+                fixture.write_bytes(data)
+                run_editor(binary, stage, p.directory, fixture_name, p.env)
+                if stage == "packaging-installed":
+                    copy = p.directory / "копия.xml"
+                    assert copy.exists() and copy.read_bytes().startswith("⚠".encode()), "wayland copy bytes"
         finally:
             wm.terminate()
             try:
