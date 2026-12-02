@@ -117,5 +117,7 @@
   "status.mixed-endings-tip": "Смешанные окончания строк. При вводе: %1",
   "summary.read-error": "Не удалось прочитать текст из редактора.",
   "project.workspace-filter": "Файл рабочей области",
-  "project.all-files-filter": "Все файлы (*)"
+  "project.all-files-filter": "Все файлы (*)",
+  "project.confirm-overwrite-title": "Подтверждение сохранения",
+  "project.confirm-overwrite-message": "%1 уже существует.\nЗаменить его?"
 }

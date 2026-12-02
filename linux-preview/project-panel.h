@@ -308,15 +308,26 @@ public:
 		QFileDialog dialog(window(), menuLabel(IDM_PROJECT_SAVEASWS), directory, workspaceFileFilter());
 		dialog.setAcceptMode(QFileDialog::AcceptSave);
 		dialog.setFileMode(QFileDialog::AnyFile);
+		// Native dialogs validate only the typed name, while the default extension is appended
+		// after that check. On KDE typing a bare "existing" silently targets "existing.nppwsp".
+		// Suppress the dialog confirmation and confirm the final path ourselves exactly once.
+		dialog.setOption(QFileDialog::DontConfirmOverwrite, true);
 		const auto extension = workspaceFileExtension();
 		if (!extension.isEmpty())
 			dialog.setDefaultSuffix(extension.mid(1));
-		if (dialog.exec() != QDialog::Accepted)
-			return false;
-		const auto selected = dialog.selectedFiles();
-		if (selected.isEmpty())
-			return false;
-		auto path = selected.constFirst();
+		QString path;
+		for (;;)
+		{
+			if (dialog.exec() != QDialog::Accepted)
+				return false;
+			const auto selected = dialog.selectedFiles();
+			if (selected.isEmpty())
+				return false;
+			path = selected.constFirst();
+			if (!QFileInfo::exists(path) || confirmWorkspaceOverwrite(path))
+				break;
+			dialog.selectFile(path);
+		}
 		if (!writeWorkspace(path, !copy))
 			return false;
 		_lastDirectory = QFileInfo(path).absolutePath();
@@ -613,6 +624,20 @@ private:
 					break;
 			}
 		}
+	}
+	bool confirmWorkspaceOverwrite(const QString &path)
+	{
+		QMessageBox box(QMessageBox::Warning, NppUiLanguage::port("project.confirm-overwrite-title"),
+			NppUiLanguage::port("project.confirm-overwrite-message").replace("%1", QFileInfo(path).fileName()),
+			QMessageBox::Yes | QMessageBox::No, window());
+		box.setObjectName(QStringLiteral("workspaceOverwriteConfirm"));
+#if QT_VERSION >= QT_VERSION_CHECK(6, 6, 0)
+		box.setOption(QMessageBox::Option::DontUseNativeDialog);
+#endif
+		box.setTextFormat(Qt::PlainText);
+		box.setDefaultButton(QMessageBox::No);
+		box.setEscapeButton(QMessageBox::No);
+		return box.exec() == QMessageBox::Yes;
 	}
 	bool writeWorkspace(const QString &target, bool updateRoot)
 	{

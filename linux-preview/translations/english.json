@@ -115,5 +115,7 @@
   "status.mixed-endings-tip": "Mixed line endings. New lines use %1.",
   "summary.read-error": "Could not read the text from the editor.",
   "project.workspace-filter": "Workspace file",
-  "project.all-files-filter": "All files (*)"
+  "project.all-files-filter": "All files (*)",
+  "project.confirm-overwrite-title": "Confirm Save As",
+  "project.confirm-overwrite-message": "%1 already exists.\nDo you want to replace it?"
 }
