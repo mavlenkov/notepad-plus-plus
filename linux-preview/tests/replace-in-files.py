@@ -111,6 +111,7 @@ def exercise(root, env):
     print("PASS Cancel during replacement keeps the completed file and leaves the pending file unchanged", flush=True)
 
     exercise_stale(root, env)
+    exercise_races(root, env)
     exercise_responsive(root, env)
 
 
@@ -134,6 +135,36 @@ def exercise_stale(root, env):
             assert document.read_bytes() == b"EXTERNAL EDIT TO KEEP\nalpha HIT\n"
     print("PASS stale open documents: no false conflict without matches, external version kept with matches, "
           "same-size same-timestamp substitution detected", flush=True)
+
+
+def exercise_races(root, env):
+    # A concurrent writer edits the target inode while the background reader is working:
+    # the replacement computed from the older snapshot must be skipped with a warning,
+    # never overwriting the newer bytes. append-race lands mid-read of a multi-chunk file,
+    # rewrite-race rewrites in place after the last old byte was read.
+    profile = Profile(root / "append-race", env)
+    profile.env["NPP_UI_LANGUAGE"] = "english"
+    folder = profile.directory / "targets"
+    folder.mkdir()
+    document = folder / "document.txt"
+    filler = (bytes(range(256)) * 4096)[:1024 * 1024]
+    original = b"HIT\n" + filler + filler
+    document.write_bytes(original)
+    profile.env["NPP_RACE_TARGET"] = str(document)
+    profile.run("replace-files-append-race", "-nosession")
+    assert document.read_bytes() == original + b"other process appended a line\n"
+    print("PASS append race: external append during the read survives, conflict reported, nothing written", flush=True)
+
+    profile = Profile(root / "rewrite-race", env)
+    profile.env["NPP_UI_LANGUAGE"] = "english"
+    folder = profile.directory / "targets"
+    folder.mkdir()
+    document = folder / "document.txt"
+    document.write_bytes(b"alpha HIT\n")
+    profile.env["NPP_RACE_TARGET"] = str(document)
+    profile.run("replace-files-rewrite-race", "-nosession")
+    assert document.read_bytes() == b"rewritten!"
+    print("PASS rewrite race: in-place rewrite during the read survives, conflict reported, nothing written", flush=True)
 
 
 def exercise_responsive(root, env):

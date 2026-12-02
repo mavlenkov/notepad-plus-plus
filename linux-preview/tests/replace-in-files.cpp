@@ -36,6 +36,7 @@ const QString word = QStringLiteral("МЕТКА"), replacement = QStringLiteral(
 QByteArray slowDirectory, waitingFile;
 std::atomic<int> readsUntilHold{0};
 QSemaphore reading, releaseRead;
+std::atomic<int> raceReadFd{-1};
 
 QString absolute(const QString &name) { return QDir::current().absoluteFilePath(name); }
 QString label(const char *en, const char *ru) { return QString::fromUtf8(qgetenv("NPP_UI_LANGUAGE") == "russian" ? ru : en); }
@@ -424,6 +425,47 @@ void responsiveLargeFile(QMainWindow &w, ScintillaEditBase &editor)
 	r.find.close();
 }
 
+// A concurrent writer edits the target inode after the background reader started.
+// The replacement is computed from the older snapshot and must never clobber the
+// newer bytes: the conflict is reported and nothing is written.
+void concurrentWriteRace(QMainWindow &w, ScintillaEditBase &editor, bool append)
+{
+	Replace r(shortcut(w, editor));
+	const auto folder = absolute(QStringLiteral("targets"));
+	const auto file = folder + QStringLiteral("/document.txt");
+	bool warned = false, confirmed = false;
+	QTimer watcher;
+	QObject::connect(&watcher, &QTimer::timeout, [&] {
+		auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+		if (!box)
+			return;
+		if (box->objectName() == "replaceInFilesConfirm")
+		{
+			confirmed = true;
+			box->button(QMessageBox::Ok)->click();
+		}
+		else if (box->standardButtons() == QMessageBox::Ok)
+		{
+			warned = true;
+			check(box->informativeText().contains(QStringLiteral("document.txt")), "race warning names the target");
+			box->button(QMessageBox::Ok)->click();
+		}
+	});
+	watcher.start(5);
+	r.fill(QStringLiteral("HIT"), QStringLiteral("CHANGED"), "*.txt", folder);
+	r.replace.click();
+	waitUntil([&] { return confirmed && !QApplication::activeModalWidget() && !r.status.text().isEmpty(); },
+		"concurrent write race flow finishes");
+	watcher.stop();
+	const auto bytes = disk(QStringLiteral("targets/document.txt"));
+	qInfo().noquote() << "RACE" << append << bytes.left(80);
+	check(warned, append ? "a concurrent append during the read is reported as a conflict"
+		: "a concurrent in-place rewrite during the read is reported as a conflict");
+	check(!bytes.contains("CHANGED"), "the newer external bytes are never overwritten");
+	check(r.status.text().contains('0'), "a conflicted file is not counted as replaced");
+	r.find.close();
+}
+
 void schedule()
 {
 	const auto stage = qgetenv("NPP_SESSION_TEST_STAGE");
@@ -457,6 +499,10 @@ void schedule()
 						disguisedSubstitution(*window, *static_cast<ScintillaEditBase *>(main.currentWidget()));
 					else if (stage == "replace-files-responsive")
 						responsiveLargeFile(*window, *static_cast<ScintillaEditBase *>(main.currentWidget()));
+					else if (stage == "replace-files-append-race")
+						concurrentWriteRace(*window, *static_cast<ScintillaEditBase *>(main.currentWidget()), true);
+					else if (stage == "replace-files-rewrite-race")
+						concurrentWriteRace(*window, *static_cast<ScintillaEditBase *>(main.currentWidget()), false);
 					else
 						qFatal("Replace in Files: unknown stage %s", stage.constData());
 					check(window->close(), "normal exit after replacement checks");
@@ -478,7 +524,43 @@ extern "C" int open_read_nonblocking(const char *path)
 		reading.release();
 		check(releaseRead.tryAcquire(1, 7000), "editor responds to cancellation during pending replacement I/O");
 	}
+	if (fd >= 0 && qgetenv("NPP_RACE_TARGET") == path)
+		raceReadFd.store(fd);
 	return fd;
+}
+
+#include <sys/syscall.h>
+#include <unistd.h>
+// Once the background reader receives the first bytes of the race target, another
+// process edit lands on the same inode: an append for replace-files-append-race,
+// an in-place rewrite for replace-files-rewrite-race. The edit must be detected
+// through the pre-read metadata binding instead of being silently overwritten.
+extern "C" ssize_t read(int fd, void *bytes, size_t length)
+{
+	const auto result = static_cast<ssize_t>(::syscall(SYS_read, fd, bytes, length));
+	int expected = fd;
+	if (result > 0 && raceReadFd.compare_exchange_strong(expected, -1))
+	{
+		const auto stage = qgetenv("NPP_SESSION_TEST_STAGE");
+		const auto fixture = QFile::encodeName(QString::fromLocal8Bit(qgetenv("NPP_RACE_TARGET")));
+		if (stage == "replace-files-append-race")
+		{
+			const int writer = ::open(fixture.constData(), O_WRONLY | O_APPEND | O_CLOEXEC);
+			static const char line[] = "other process appended a line\n";
+			if (writer < 0 || ::write(writer, line, sizeof(line) - 1) != sizeof(line) - 1)
+				std::_Exit(7);
+			::close(writer);
+		}
+		else
+		{
+			const int writer = ::open(fixture.constData(), O_WRONLY | O_CLOEXEC);
+			static const char edit[] = "rewritten!";
+			if (writer < 0 || ::pwrite(writer, edit, sizeof(edit) - 1, 0) != sizeof(edit) - 1)
+				std::_Exit(7);
+			::close(writer);
+		}
+	}
+	return result;
 }
 #include <QCryptographicHash>
 #include <dlfcn.h>

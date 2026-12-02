@@ -328,10 +328,16 @@ impl PreparedDocument {
         options: FileReadOptions,
         stop_search: Option<&dyn Fn() -> bool>,
     ) -> Result<Self, &'static CStr> {
+        // Bind the metadata before reading: the snapshot is bounded to this length,
+        // so the stamp and the digest describe the same bytes even when a concurrent
+        // writer appends to the inode while it is being read. A stat taken after the
+        // read would already describe the appended content and break the binding.
+        let before = file.metadata().ok();
+        let size = before.as_ref().map(|m| m.len()).unwrap_or(size);
         let data = read_snapshot(&file, size, stop_search)?;
         // The descriptor still names the inode that was read even when an atomic
         // replacement already published a different file at the same path.
-        let stat = file.metadata().ok().map(|m| {
+        let stat = before.map(|m| {
             (
                 m.dev(),
                 m.ino(),

@@ -232,6 +232,10 @@ struct SaveDestination
 	NppFileStatus::Observation written;
 	int systemError = 0;
 	bool targetChanged = false;
+	// Batch replacement verifies revisions on a worker thread. At commit time it must
+	// not hash the whole target on the interface thread, so any new uncertainty
+	// preserves the external file instead of confirming it.
+	bool strictRevision = false;
 
 	SaveDestination(const QString &path, QString revision) : file(path), approved(std::move(revision)) {}
 };
@@ -262,7 +266,10 @@ extern "C" bool commit_bytes(void *destination, const char *bytes, size_t length
 		return false;
 	}
 	auto target = NppFileStatus::inspect(file.fileName());
-	if (target.readOnly || !NppFileStatus::matchesRevision(file.fileName(), target, save.approved))
+	const bool unchanged = save.strictRevision
+		? target.state == NppFileStatus::State::Present && target.stamp == save.approved.section(':', 0, 6)
+		: NppFileStatus::matchesRevision(file.fileName(), target, save.approved);
+	if (target.readOnly || !unchanged)
 	{
 		save.targetChanged = true;
 		file.cancelWriting();
@@ -3795,6 +3802,7 @@ bool PreviewWindow::saveReplacedFile(ScintillaEditBase &editor, DocumentPage *pa
 		return false;
 	}
 	SaveDestination destination(path, approved);
+	destination.strictRevision = true;
 	if (const char *error = _save(&editor, &destination, &info, true))
 	{
 		if (failureReason)
