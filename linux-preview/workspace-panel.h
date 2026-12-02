@@ -213,7 +213,14 @@ private:
 			case IDM_FILEBROWSER_POWERSHELLHERE:
 			{
 				const QString directory = folder ? path : QFileInfo(path).absolutePath();
-				NppDesktopFolders::openPowerShell(directory);
+				if (!QFileInfo(directory).isDir() || !NppDesktopFolders::openPowerShell(directory))
+				{
+					QMessageBox box(QMessageBox::Warning, menuLabel(id),
+						NppUiLanguage::port("file.terminal-open-failed"), QMessageBox::Ok, window());
+					box.setTextFormat(Qt::PlainText);
+					box.setInformativeText(directory);
+					box.exec();
+				}
 				break;
 			}
 			case IDM_FILEBROWSER_EXPLORERHERE:

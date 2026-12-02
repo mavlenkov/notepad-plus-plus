@@ -94,6 +94,72 @@ inline bool start(const QString &name, QStringList args, const QString &director
 	return QProcess::startDetached(program, args, directory);
 }
 
+// The program and fixed arguments of a desktop service, per the desktop entry
+// specification: double quoting, backslash escapes inside quotes and field codes.
+inline QStringList desktopExec(const QString &service)
+{
+	const auto desktop = QStandardPaths::locate(QStandardPaths::GenericDataLocation,
+		QStringLiteral("applications/") + service, QStandardPaths::LocateFile);
+	if (desktop.isEmpty())
+		return {};
+	const QSettings settings(desktop, QSettings::IniFormat);
+	const auto exec = settings.value(QStringLiteral("Desktop Entry/Exec")).toString();
+	if (exec.isEmpty())
+		return {};
+	QStringList tokens;
+	QString current;
+	bool quoted = false, started = false;
+	for (int index = 0; index < exec.size(); ++index)
+	{
+		const QChar ch = exec.at(index);
+		if (quoted && ch == '\\' && index + 1 < exec.size())
+		{
+			current += exec.at(++index);
+			continue;
+		}
+		if (ch == '"')
+		{
+			quoted = !quoted;
+			started = true;
+			continue;
+		}
+		if (!quoted && ch.isSpace())
+		{
+			if (started || !current.isEmpty())
+			{
+				tokens << current;
+				current.clear();
+				started = false;
+			}
+			continue;
+		}
+		current += ch;
+	}
+	if (started || !current.isEmpty())
+		tokens << current;
+	QStringList result;
+	for (auto token : tokens)
+	{
+		QString cleaned;
+		for (int index = 0; index < token.size(); ++index)
+		{
+			if (token.at(index) == '%' && index + 1 < token.size())
+			{
+				const QChar code = token.at(index + 1);
+				if (code == '%')
+					cleaned += '%';
+				// Every field code expands to nothing for a plain launch.
+				++index;
+				continue;
+			}
+			cleaned += token.at(index);
+		}
+		if (!cleaned.isEmpty())
+			result << cleaned;
+	}
+	return result;
+}
+
 inline QString kdePreference(const QString &reader, const QString &key)
 {
 	if (!reader.isEmpty())
@@ -147,12 +213,17 @@ inline bool openTerminal(const QString &directory, const QString &commandToRun =
 		// D-Bus activated terminal windows may otherwise inherit the older process's cwd.
 		if (!selected.isEmpty() && detail::start(selected, {}, directory, commandToRun))
 			return true;
-		if (!service.isEmpty() && commandToRun.isEmpty())
+		if (!service.isEmpty() && selected.isEmpty())
 		{
-			const auto desktop = QStandardPaths::locate(QStandardPaths::GenericDataLocation, QStringLiteral("applications/") + service);
-			if (!desktop.isEmpty())
-				return detail::start(QStringLiteral("gio"), {QStringLiteral("launch"), desktop}, directory) ||
-					detail::start(QStringLiteral("gtk-launch"), {service}, directory);
+			// A third-party terminal desktop service: run its entry program directly so
+			// the working directory and the command reach it, instead of assuming Konsole.
+			auto command = detail::desktopExec(service);
+			if (!command.isEmpty())
+			{
+				const auto program = command.takeFirst();
+				if (detail::start(program, command, directory, commandToRun))
+					return true;
+			}
 		}
 		// KDE also falls back to Konsole if its configured desktop service is no longer installed.
 		if (detail::start(QStringLiteral("konsole"), {}, directory, commandToRun))

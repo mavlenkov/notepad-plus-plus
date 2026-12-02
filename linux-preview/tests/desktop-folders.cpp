@@ -15,6 +15,7 @@
 #include <QFile>
 #include <QMainWindow>
 #include <QMenu>
+#include <QMessageBox>
 #include <QMenuBar>
 #include <QTabBar>
 #include <QTabWidget>
@@ -264,11 +265,27 @@ void schedule()
 					if (kdeTerminal && window->windowFilePath() == absolute(filePath))
 					{
 						ready->stop();
-						auto &terminal = command(*window, IDM_FILE_OPEN_CMD);
+						const bool power = qgetenv("NPP_TEST_TERMINAL_COMMAND") == "powershell";
+						auto &terminal = command(*window, power ? IDM_FILE_OPEN_POWERSHELL : IDM_FILE_OPEN_CMD);
 						check(terminal.isEnabled(), "KDE terminal command enabled on the active file");
-						terminal.trigger();
-						waitFor([] { return !readBytes(qEnvironmentVariable("NPP_TEST_TERMINAL_LOG")).isEmpty(); },
-							"KDE launched its preferred terminal");
+						// The failure dialog is modal, so the trigger call only returns after it closes.
+						auto dialogSeen = std::make_shared<QString>();
+						auto *closer = new QTimer(window);
+						QObject::connect(closer, &QTimer::timeout, [dialogSeen] {
+							if (auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget()))
+							{
+								check(box->informativeText() == QDir::current().absoluteFilePath(QStringLiteral("Папка #1 100%")),
+									"the terminal failure dialog names the containing folder");
+								*dialogSeen = box->text();
+								box->done(QDialog::Accepted);
+							}
+						});
+						closer->start(25);
+						QTimer::singleShot(0, qApp, [&terminal] { terminal.trigger(); });
+						waitFor([dialogSeen] {
+							return !readBytes(qEnvironmentVariable("NPP_TEST_TERMINAL_LOG")).isEmpty() || !dialogSeen->isEmpty();
+						}, "KDE launched its preferred terminal or reported the failure");
+						closer->stop();
 						check(window->close(), "normal close after KDE terminal launch");
 					}
 					else if (!kdeTerminal && main && sub && main->count() == 2 && sub->count() == 2 && sub->tabText(1) == right)

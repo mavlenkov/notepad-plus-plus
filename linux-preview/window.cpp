@@ -2860,7 +2860,10 @@ void PreviewWindow::openContainingFolder(int command)
 	if (command == IDM_FILE_OPEN_FOLDER)
 		NppDesktopFolders::revealFile(path, this, failed);
 	else if (command == IDM_FILE_OPEN_POWERSHELL)
-		NppDesktopFolders::openPowerShell(directory);
+	{
+		if (!NppDesktopFolders::openPowerShell(directory))
+			failed();
+	}
 	else if (!NppDesktopFolders::openTerminal(directory))
 		failed();
 }

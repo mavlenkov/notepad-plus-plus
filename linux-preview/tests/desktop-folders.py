@@ -55,6 +55,41 @@ def check_kde_terminals(profile, named, terminal, logfile):
     assert named.read_bytes() == BODY
     print("PASS KDE terminal arguments, working directory and Konsole fallback for a removed system service", flush=True)
 
+    # A third-party terminal selected through TerminalService: its desktop entry program runs
+    # in the document folder for both the plain terminal and PowerShell, without Konsole.
+    (bin_dir / "konsole").unlink()
+    applications = system / "applications"
+    applications.mkdir()
+    (applications / "org.test.Terminal.desktop").write_text(
+        "[Desktop Entry]\nType=Application\nName=Fixture Terminal\nExec=custom-terminal --profile compact %U\n")
+    launch("TerminalService=org.test.Terminal.desktop", "", "custom-terminal", ["--profile", "compact"])
+    pwsh = bin_dir / "pwsh"
+    profile.env["NPP_TEST_TERMINAL_COMMAND"] = "powershell"
+    launch("TerminalService=org.test.Terminal.desktop", "", "custom-terminal",
+           ["--profile", "compact", "-e", str(pwsh)])
+    print("PASS KDE TerminalService desktop entry program, its fixed arguments, working directory and PowerShell command", flush=True)
+
+    # xdg-terminal-exec keeps priority over the configured KDE service when it is available.
+    terminal.write_text('#!/bin/sh\nprintf "%s\\0" "${0##*/}" "$PWD" "$#" "$@" > "$NPP_TEST_TERMINAL_LOG"\n')
+    terminal.chmod(0o700)
+    profile.env.pop("NPP_TEST_TERMINAL_COMMAND")
+    launch("TerminalService=org.test.Terminal.desktop", "", "xdg-terminal-exec", ["--dir=" + str(named.parent)])
+    terminal.unlink()
+    print("PASS xdg-terminal-exec takes priority over the KDE TerminalService selection", flush=True)
+
+    # Without pwsh no terminal launches and the failure dialog names the folder; the probe closes it.
+    pwsh.rename(bin_dir / "pwsh-away")
+    profile.env["NPP_TEST_TERMINAL_COMMAND"] = "powershell"
+    logfile.unlink()
+    user_config.write_text("[General]\nTerminalService=org.test.Terminal.desktop\n")
+    (system / "kdeglobals").write_text("[General]\n")
+    profile.run("kde-terminal", "-nosession", str(named))
+    assert not logfile.exists(), logfile.read_bytes() if logfile.exists() else None
+    (bin_dir / "pwsh-away").rename(pwsh)
+    profile.env.pop("NPP_TEST_TERMINAL_COMMAND")
+    assert named.read_bytes() == BODY
+    print("PASS PowerShell command reports the failure and launches nothing when pwsh is not installed", flush=True)
+
 
 def exercise(root, env):
     # No service directories: this bus cannot activate a desktop file manager.
