@@ -26,6 +26,7 @@ SCENARIOS = {
     "readonly-target":     (1, 0, 1, 0, 1, 0, 0, 0, 0),
 }
 KEYS = ("own", "native", "errors", "saved", "preserved", "valid", "created", "createdvalid", "extensionless")
+CAPTIONS = {"english": ("Overwrite", "Cancel"), "russian": ("Перезаписать", "Отмена")}
 
 
 def kde_theme_available():
@@ -50,7 +51,7 @@ def compile_probe(root, env):
     return probe
 
 
-def isolated_env(root, base, display, mode):
+def isolated_env(root, base, display, mode, language):
     env = dict(base)
     for var, sub in (("HOME", "home"), ("XDG_CONFIG_HOME", "config"), ("XDG_CACHE_HOME", "cache"),
                      ("XDG_STATE_HOME", "state"), ("XDG_DATA_HOME", "data")):
@@ -62,7 +63,7 @@ def isolated_env(root, base, display, mode):
     env["XDG_RUNTIME_DIR"] = f"/proc/{os.getpid()}/cwd/runtime"
     env["TMPDIR"] = f"/proc/{os.getpid()}/cwd/tmp"
     env.update(DISPLAY=display, QT_QPA_PLATFORM="xcb", LC_ALL="C.UTF-8", LANGUAGE="en_US",
-               GVFS_DISABLE_FUSE="1", NO_AT_BRIDGE="1", NPP_UI_LANGUAGE="english",
+               GVFS_DISABLE_FUSE="1", NO_AT_BRIDGE="1", NPP_UI_LANGUAGE=language,
                NPP_UI_CATALOGS=str(work / "ui-languages.rcc"))
     for var in ("WAYLAND_DISPLAY", "SESSION_MANAGER", "GTK_USE_PORTAL", "QT_USE_PORTAL"):
         env.pop(var, None)
@@ -75,8 +76,8 @@ def isolated_env(root, base, display, mode):
     return env
 
 
-def run_mode(mode, probe, root, base_env):
-    mode_root = root / mode
+def run_mode(mode, language, probe, root, base_env):
+    mode_root = root / f"{mode}-{language}"
     mode_root.mkdir()
     shutil.copy2(probe, mode_root / probe.name)
     results = {}
@@ -85,7 +86,7 @@ def run_mode(mode, probe, root, base_env):
         try:
             assert select.select([server.stdout], [], [], 10)[0], "Xvfb did not start"
             display = ":" + server.stdout.readline().strip().decode()
-            env = isolated_env(mode_root, base_env, display, mode)
+            env = isolated_env(mode_root, base_env, display, mode, language)
             previous = os.getcwd()
             os.chdir(mode_root)
             command = [str(mode_root / probe.name)]
@@ -101,13 +102,19 @@ def run_mode(mode, probe, root, base_env):
                 finally:
                     os.chdir(previous)
             output = (mode_root / "probe.log").read_bytes().decode(errors="replace")
-            (work / f"workspace-save-{mode}.log").write_text(output, encoding="utf-8")
+            (work / f"workspace-save-{mode}-{language}.log").write_text(output, encoding="utf-8")
             assert not timed_out, f"probe timed out in {mode}: {output[-1500:]}"
             for line in output.splitlines():
                 if line.startswith("shell=") and mode == "kde":
                     assert "KDEPlatformFileDialog" in line, f"not a native KDE dialog: {line}"
                 if line.startswith("shell=") and mode == "qt":
                     assert "QFileDialog" in line, f"not the standard Qt dialog: {line}"
+                if line.startswith("confirm-own buttons="):
+                    shown = line.split("text=", 1)[0][len("confirm-own buttons="):].strip().split("|")
+                    overwrite, cancel = CAPTIONS[language]
+                    assert overwrite in shown and cancel in shown, \
+                        f"{mode}/{language}: confirmation shows {shown}, expected {overwrite}/{cancel}"
+                    assert len(shown) == 2, f"{mode}/{language}: unexpected confirmation buttons {shown}"
                 if line.startswith("RESULT "):
                     fields = dict(item.split("=", 1) for item in line.split()[1:])
                     name = fields.pop("scenario")
@@ -136,16 +143,15 @@ def exercise():
     with tempfile.TemporaryDirectory(prefix="workspace-save-", dir=work, ignore_cleanup_errors=True) as temp:
         root = Path(temp)
         probe = compile_probe(root, env)
-        if kde_theme_available():
-            results = run_mode("kde", probe, root, env)
-            check_results("kde", results)
-            print("PASS kde: exactly one overwrite confirmation for the final path on the real KFileWidget, "
-                  "Cancel preserves bytes, Overwrite writes valid XML, explicit suffix not warned twice", flush=True)
-        else:
-            print("SKIP kde: KDEPlasmaPlatformTheme plugin is not installed", flush=True)
-        results = run_mode("qt", probe, root, env)
-        check_results("qt", results)
-        print("PASS qt: same confirmation behavior through the standard Qt file dialog", flush=True)
+        for mode in ("kde", "qt"):
+            if mode == "kde" and not kde_theme_available():
+                print("SKIP kde: KDEPlasmaPlatformTheme plugin is not installed", flush=True)
+                continue
+            for language in ("english", "russian"):
+                results = run_mode(mode, language, probe, root, env)
+                check_results(mode, results)
+                print(f"PASS {mode}/{language}: exactly one confirmation with explicit Overwrite/Cancel captions "
+                      "for the final path, Cancel preserves bytes, Overwrite writes valid XML", flush=True)
 
 
 if __name__ == "__main__":

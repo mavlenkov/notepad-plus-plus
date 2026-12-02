@@ -629,15 +629,18 @@ private:
 	{
 		QMessageBox box(QMessageBox::Warning, NppUiLanguage::port("project.confirm-overwrite-title"),
 			NppUiLanguage::port("project.confirm-overwrite-message").replace("%1", QFileInfo(path).fileName()),
-			QMessageBox::Yes | QMessageBox::No, window());
+			QMessageBox::NoButton, window());
 		box.setObjectName(QStringLiteral("workspaceOverwriteConfirm"));
 #if QT_VERSION >= QT_VERSION_CHECK(6, 6, 0)
 		box.setOption(QMessageBox::Option::DontUseNativeDialog);
 #endif
 		box.setTextFormat(Qt::PlainText);
-		box.setDefaultButton(QMessageBox::No);
-		box.setEscapeButton(QMessageBox::No);
-		return box.exec() == QMessageBox::Yes;
+		auto *overwrite = box.addButton(NppUiLanguage::port("project.confirm-overwrite-overwrite"), QMessageBox::AcceptRole);
+		auto *cancel = box.addButton(NppUiLanguage::port("project.confirm-overwrite-cancel"), QMessageBox::RejectRole);
+		box.setDefaultButton(cancel);
+		box.setEscapeButton(cancel);
+		box.exec();
+		return box.clickedButton() == overwrite;
 	}
 	bool writeWorkspace(const QString &target, bool updateRoot)
 	{

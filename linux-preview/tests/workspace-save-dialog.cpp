@@ -96,7 +96,9 @@ private:
 	{
 		for (auto *combo : shell->findChildren<QComboBox *>())
 		{
-			const int index = combo->findText(QStringLiteral("All files"), Qt::MatchStartsWith);
+			int index = combo->findText(QStringLiteral("All files"), Qt::MatchStartsWith);
+			if (index < 0)
+				index = combo->findText(QString::fromUtf8("\xd0\x92\xd1\x81\xd0\xb5 \xd1\x84\xd0\xb0\xd0\xb9\xd0\xbb\xd1\x8b"), Qt::MatchStartsWith);
 			if (index < 0)
 				continue;
 			if (combo->currentIndex() != index)
@@ -143,22 +145,38 @@ private:
 		return nullptr;
 	}
 
+	QPushButton *dialogButtonAny(QWidget *shell, const QStringList &captions)
+	{
+		for (const auto &caption : captions)
+			if (auto *button = dialogButton(shell, caption))
+				return button;
+		return nullptr;
+	}
+
+	QStringList confirmCaptions(bool overwrite)
+	{
+		// The box must show exactly these translated actions; both languages are accepted
+		// here so the driver clicks the actually shown caption, and the runner verifies
+		// the captions against the active interface language.
+		return overwrite ? QStringList{QStringLiteral("Overwrite"), QString::fromUtf8("\xd0\x9f\xd0\xb5\xd1\x80\xd0\xb5\xd0\xb7\xd0\xb0\xd0\xbf\xd0\xb8\xd1\x81\xd0\xb0\xd1\x82\xd1\x8c")}
+			: QStringList{QStringLiteral("Cancel"), QString::fromUtf8("\xd0\x9e\xd1\x82\xd0\xbc\xd0\xb5\xd0\xbd\xd0\xb0")};
+	}
+
+	QString captionOf(QAbstractButton *button)
+	{
+		return button->text().remove('&').remove('_');
+	}
+
 	void clickConfirm(QMessageBox *box, bool overwrite)
 	{
-		QAbstractButton *button = box->button(overwrite ? QMessageBox::Yes : QMessageBox::No);
-		if (!button)
+		QAbstractButton *button = nullptr;
+		const auto captions = confirmCaptions(overwrite);
+		for (auto *candidate : box->findChildren<QPushButton *>())
 		{
-			// KDE-style native confirmation uses Overwrite/Cancel instead of Yes/No.
-			for (auto *candidate : box->findChildren<QPushButton *>())
+			if (candidate->isVisible() && captions.contains(captionOf(candidate)))
 			{
-				const auto text = candidate->text().remove('&');
-				const bool match = overwrite ? text.contains(QStringLiteral("Overwrite"), Qt::CaseInsensitive)
-					: text.contains(QStringLiteral("Cancel"), Qt::CaseInsensitive);
-				if (candidate->isVisible() && match)
-				{
-					button = candidate;
-					break;
-				}
+				button = candidate;
+				break;
 			}
 		}
 		if (!button)
@@ -185,8 +203,11 @@ private:
 			auto *box = qobject_cast<QMessageBox *>(w);
 			if (!box || !box->isVisible())
 				continue;
-			if (box->text().contains(QStringLiteral("already exists"))
-				|| box->informativeText().contains(QStringLiteral("already exists")))
+			const bool overwriteText = box->text().contains(QStringLiteral("already exists"))
+				|| box->informativeText().contains(QStringLiteral("already exists"))
+				|| box->text().contains(QString::fromUtf8("\xd1\x83\xd0\xb6\xd0\xb5 \xd1\x81\xd1\x83\xd1\x89\xd0\xb5\xd1\x81\xd1\x82\xd0\xb2\xd1\x83\xd0\xb5\xd1\x82"))
+				|| box->informativeText().contains(QString::fromUtf8("\xd1\x83\xd0\xb6\xd0\xb5 \xd1\x81\xd1\x83\xd1\x89\xd0\xb5\xd1\x81\xd1\x82\xd0\xb2\xd1\x83\xd0\xb5\xd1\x82"));
+			if (overwriteText)
 			{
 				if (!overwriteBox)
 					overwriteBox = box;
@@ -205,7 +226,11 @@ private:
 				if (ownIncident)
 				{
 					++_confirmsOwn;
-					line(QStringLiteral("confirm-own text=%1").arg(overwriteBox->text()));
+					QStringList captions;
+					for (auto *candidate : overwriteBox->findChildren<QPushButton *>())
+						if (candidate->isVisible())
+							captions << captionOf(candidate);
+					line(QStringLiteral("confirm-own buttons=%1 text=%2").arg(captions.join('|'), overwriteBox->text()));
 				}
 				else
 				{
@@ -263,7 +288,7 @@ private:
 				return;
 			case SaveClick:
 				if (_shell)
-					if (auto *save = dialogButton(_shell, QStringLiteral("Save")))
+					if (auto *save = dialogButtonAny(_shell, {QStringLiteral("Save"), QString::fromUtf8("\xd0\xa1\xd0\be\xd1\x85\xd1\x80\xd0\xb0\xd0\xbd\xd0\xb8\xd1\x82\xd1\x8c")}))
 					{
 						line("save-clicked");
 						_state = Watch;
@@ -272,7 +297,7 @@ private:
 				return;
 			case Watch:
 				if (_cancelShell && _shell && _shell->isVisible())
-					if (auto *cancel = dialogButton(_shell, QStringLiteral("Cancel")))
+					if (auto *cancel = dialogButtonAny(_shell, {QStringLiteral("Cancel"), QString::fromUtf8("\xd0\x9e\xd1\x82\xd0\xbc\xd0\xb5\xd0\xbd\xd0\xb0")}))
 					{
 						_cancelShell = false;
 						QTimer::singleShot(0, cancel, [cancel] { QTest::mouseClick(cancel, Qt::LeftButton); });

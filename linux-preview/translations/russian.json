@@ -119,5 +119,7 @@
   "project.workspace-filter": "Файл рабочей области",
   "project.all-files-filter": "Все файлы (*)",
   "project.confirm-overwrite-title": "Подтверждение сохранения",
-  "project.confirm-overwrite-message": "%1 уже существует.\nЗаменить его?"
+  "project.confirm-overwrite-message": "%1 уже существует.\nЗаменить его?",
+  "project.confirm-overwrite-overwrite": "Перезаписать",
+  "project.confirm-overwrite-cancel": "Отмена"
 }
