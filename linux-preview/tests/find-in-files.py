@@ -54,6 +54,12 @@ def exercise(root, env):
         profile.run("find-files-history", "-nosession", str(project / DIRTY))
         assert all((project / name).read_bytes() == data for name, data in files.items())
         print(f"PASS {language}: Ctrl+Shift+F, workspace folders, dirty clone, UTF-16 result navigation, exclusions, hidden folders and independent histories", flush=True)
+    spelling = Profile(root / "spellings", env)
+    spelling.directory.joinpath("spelled.txt").write_bytes(bytes.fromhex("eeeffa4061") + b" replaceME")
+    spelling.run("find-files-replace", "-nosession")
+    assert spelling.directory.joinpath("spelled.txt").read_bytes() == bytes.fromhex("eeeffa4061") + b" done"
+    print("PASS batch replacement in files keeps untouched ambiguous CP932 bytes exact", flush=True)
+
     slow = Profile(root / "cancel", env)
     folder = slow.directory / "Задержка"
     folder.mkdir()

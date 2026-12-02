@@ -360,12 +360,85 @@ void ambiguousBytesSession(QMainWindow &window, QTabWidget &tabs, bool restart)
 		return;
 	}
 	require(text(page) == u8"ⅰ!" && window.isWindowModified(), "recover the edit and its source encoding");
-	answerCommand(window, IDM_FILE_SAVE, {QMessageBox::AcceptRole});
-	require(bytes("alias.txt") == QByteArray::fromHex("eeef") && window.isWindowModified(),
-		"the restored byte-roundtrip guard protects the original after restart");
+	command(window, IDM_FILE_SAVE);
+	require(bytes("alias.txt") == QByteArray::fromHex("eeef21") && !window.isWindowModified(),
+		"the recovered document saves the original spelling of the unchanged character");
 	command(window, IDM_FORMAT_CONV2_AS_UTF_8);
 	command(window, IDM_FILE_SAVE);
 	require(bytes("alias.txt") == u8"ⅰ!" && !window.isWindowModified(), "explicit conversion saves the recovered text");
+}
+
+void spellingSession(QMainWindow &window, QTabWidget &tabs)
+{
+	require(tabs.count() == 1, "one mixed-spelling CP932 file");
+	auto &page = pageAt(tabs, 0);
+	command(window, IDM_FORMAT_SHIFT_JIS);
+	require(text(page) == u8"ⅰⅰa" && !window.isWindowModified(), "mixed spellings display as ordinary Unicode");
+	const QByteArray original = QByteArray::fromHex("eeeffa4061");
+	require(bytes("mixed.txt") == original, "mixed fixture on disk");
+	auto save = [&] {
+		if (!window.isWindowModified())
+			return; // Undo can return exactly to the saved content; nothing to write.
+		command(window, IDM_FILE_SAVE);
+		require(!window.isWindowModified(), "saving the mixed document succeeds");
+	};
+	auto select = [&](sptr_t from, sptr_t to, const char *with) {
+		page.send(SCI_SETSEL, from, to);
+		page.sends(SCI_REPLACESEL, 0, with);
+	};
+
+	append(page, "X");
+	save();
+	require(bytes("mixed.txt") == original + "X", "an ASCII edit at the end preserves both original spellings");
+	page.send(SCI_UNDO);
+	require(window.isWindowModified(), "Undo marks the document dirty again");
+	save();
+	require(bytes("mixed.txt") == original, "saving right after Undo restores the exact initial bytes");
+
+	select(3, 3, "b");
+	save();
+	require(bytes("mixed.txt") == QByteArray::fromHex("eeef62fa4061"), "insertion between the neighbours keeps each spelling");
+	page.send(SCI_UNDO);
+	save();
+
+	select(0, 3, "");
+	save();
+	require(bytes("mixed.txt") == QByteArray::fromHex("fa4061"), "deleting the first neighbour removes EE EF");
+	page.send(SCI_UNDO);
+	save();
+	require(bytes("mixed.txt") == original, "Undo of the deletion restores exact bytes again");
+
+	select(3, 6, "");
+	save();
+	require(bytes("mixed.txt") == QByteArray::fromHex("eeef61"), "deleting the second neighbour removes FA 40");
+	page.send(SCI_UNDO);
+	save();
+
+	select(7, 7, "ⅰ");
+	save();
+	const QByteArray grown = bytes("mixed.txt");
+	require(grown.startsWith(original) && grown.size() == original.size() + 2
+		&& (grown.endsWith(QByteArray::fromHex("eeef")) || grown.endsWith(QByteArray::fromHex("fa40"))),
+		"an inserted copy of the same character gets the two-byte canonical spelling");
+	page.send(SCI_UNDO);
+	save();
+
+	select(7, 7, "🌍");
+	answerCommand(window, IDM_FILE_SAVE, {QMessageBox::AcceptRole});
+	require(bytes("mixed.txt") == original && window.isWindowModified(),
+		"a genuinely unrepresentable character is still rejected with the disk untouched");
+	page.send(SCI_UNDO);
+	save();
+
+	command(window, IDM_VIEW_CLONE_TO_ANOTHER_VIEW);
+	auto *sub = window.findChild<QTabWidget *>("subDocumentTabs");
+	require(sub && sub->count() == 1, "the document is shared with the second view");
+	auto &clone = pageAt(*sub, 0);
+	require(text(clone) == u8"ⅰⅰa", "the clone shows the same text");
+	clone.send(SCI_SETSEL, 7, 7);
+	clone.sends(SCI_REPLACESEL, 0, "z");
+	save();
+	require(bytes("mixed.txt") == original + "z", "editing through the shared second view preserves the spellings");
 }
 
 void paint(ScintillaEditBase &page)
@@ -526,6 +599,8 @@ void verify()
 		draftTitles(*window, *tabs, stage);
 	else if (stage.startsWith("alias-"))
 		ambiguousBytesSession(*window, *tabs, stage == "alias-recovered");
+	else if (stage == "spell-edit")
+		spellingSession(*window, *tabs);
 	else if (stage.startsWith("encoding-"))
 		encodingSession(*window, *tabs, stage);
 	else if (stage.startsWith("monitor-"))

@@ -141,7 +141,13 @@ def exercise(root, env):
     assert entry.get("linuxNonRoundtripEncoding") == "932" and alias_file.read_bytes() == bytes.fromhex("eeef")
     alias.run("alias-recovered")
     assert alias_file.read_bytes() == "ⅰ!".encode()
-    print("PASS CP932 duplicate-byte protection survives restart and permits explicit UTF-8 conversion")
+    print("PASS CP932 original spellings survive restart recovery, save and explicit UTF-8 conversion")
+
+    mixed = Profile(root / "spellings", env)
+    (mixed.directory / "mixed.txt").write_bytes(bytes.fromhex("eeeffa4061"))
+    mixed.run("spell-edit", "mixed.txt")
+    assert mixed.directory.joinpath("mixed.txt").read_bytes() == bytes.fromhex("eeeffa4061") + b"z"
+    print("PASS mixed CP932 spellings: adjacent deletions differ, Undo exact, rejection and shared-view edits")
 
     viewport = Profile(root / "viewport", env)
     wide, wrapped = "wide.txt", "folds.rs"

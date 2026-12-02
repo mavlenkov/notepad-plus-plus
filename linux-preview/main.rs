@@ -1,4 +1,6 @@
 use std::borrow::Cow;
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
 use std::ffi::{CStr, CString, OsStr, c_char, c_void};
 use std::fs;
 use std::io::{self, ErrorKind, Read};
@@ -27,7 +29,7 @@ type Search =
     extern "C" fn(View, u32, u32, u32, *const c_char, *const c_char, *mut isize) -> *const c_char;
 type Load = extern "C" fn(View, *const c_char, FileReadOptions, *mut DocumentInfo) -> *const c_char;
 type Restore =
-    extern "C" fn(View, *const u8, usize, Encoding, u32, *mut DocumentInfo) -> *const c_char;
+    extern "C" fn(View, *const u8, usize, Encoding, u32, *const c_char, *mut DocumentInfo) -> *const c_char;
 type Save = extern "C" fn(View, *mut c_void, *mut DocumentInfo, bool) -> *const c_char;
 type SortLines = unsafe extern "C" fn(
     *const *const c_char,
@@ -106,6 +108,7 @@ unsafe extern "C" {
     fn open_window(
         argc: i32,
         argv: *mut *mut c_char,
+        track: extern "C" fn(isize, isize, isize, bool),
         load: Load,
         restore: Restore,
         save: Save,
@@ -268,6 +271,101 @@ fn open_file(
     Ok(Some((file, metadata.len())))
 }
 
+// Remembered original byte spellings of ambiguous multibyte characters, keyed
+// by the Scintilla document pointer so that the two views of a shared buffer
+// and every save path of the same document agree. `tags` marks the UTF-8 byte
+// position of each ambiguous character with its index into `variants`; it is
+// maintained across edits by preview_track_edit. `reference` keeps the original
+// legacy bytes as a content-alignment fallback when positional tracking is
+// unavailable or was invalidated outside the tracked editor.
+struct SpellingEntry {
+    tags: Option<Vec<u8>>,
+    variants: Vec<Vec<u8>>,
+    reference: Vec<u8>,
+    /// Tag segments of recent deletions by position and byte length. Undoing a
+    /// deletion is an insertion of the same bytes at the same position, so the
+    /// remembered segment restores the original spellings instead of zeros.
+    deleted: Vec<(usize, usize, Vec<u8>)>,
+}
+
+static SPELLINGS: OnceLock<Mutex<HashMap<isize, SpellingEntry>>> = OnceLock::new();
+
+fn spellings() -> &'static Mutex<HashMap<isize, SpellingEntry>> {
+    SPELLINGS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+// Called from the GUI thread for every text insertion and deletion in a tracked
+// or untracked editor. Untracked documents cost one failed lookup per edit.
+#[unsafe(no_mangle)]
+extern "C" fn preview_track_edit(document: isize, position: isize, length: isize, inserted: bool) {
+    if document == 0 || position < 0 || length < 0 {
+        return;
+    }
+    // A document shared between the two views notifies every view of the same
+    // edit. Genuine consecutive edits cannot be identical in all four fields,
+    // so dropping an exact repeat of the previous event is safe deduplication.
+    static LAST: OnceLock<Mutex<(isize, isize, isize, bool)>> = OnceLock::new();
+    let last = LAST.get_or_init(|| Mutex::new((0, -1, -1, false)));
+    let event = (document, position, length, inserted);
+    if let Ok(mut previous) = last.lock() {
+        if *previous == event {
+            return;
+        }
+        *previous = event;
+    }
+    let Ok(mut map) = spellings().lock() else {
+        return;
+    };
+    let Some(entry) = map.get_mut(&document) else {
+        return;
+    };
+    let Some(tags) = entry.tags.as_mut() else {
+        return;
+    };
+    let (pos, len) = (position as usize, length as usize);
+    if inserted {
+        if pos <= tags.len() {
+            let restored = entry
+                .deleted
+                .iter()
+                .rposition(|&(at, n, _)| at == pos && n == len)
+                .map(|index| entry.deleted.remove(index).2);
+            let segment = restored.unwrap_or_else(|| vec![0; len]);
+            if segment.len() == len {
+                tags.splice(pos..pos, segment);
+            } else {
+                tags.splice(pos..pos, std::iter::repeat_n(0, len));
+            }
+        }
+    } else if pos + len <= tags.len() {
+        let segment: Vec<u8> = tags.drain(pos..pos + len).collect();
+        if segment.iter().any(|&tag| tag != 0) {
+            entry.deleted.push((pos, len, segment));
+            if entry.deleted.len() > 64 {
+                entry.deleted.remove(0);
+            }
+        }
+    }
+}
+
+fn remember_spellings(view: View, entry: Option<SpellingEntry>) {
+    let document = unsafe { send_message(view, SCI_GETDOCPOINTER, 0, 0) };
+    if document == 0 {
+        return;
+    }
+    if let Ok(mut map) = spellings().lock() {
+        match entry {
+            Some(entry) => {
+                map.insert(document, entry);
+            }
+            // A reinstalled or reusing document must not inherit stale spellings.
+            None => {
+                map.remove(&document);
+            }
+        }
+    }
+}
+
 struct PreparedDocument {
     data: Vec<u8>,
     start: usize,
@@ -277,6 +375,7 @@ struct PreparedDocument {
     non_roundtrip_encoding: u32,
     detected_ansi: bool,
     stat: Option<(u64, u64, u64, i64, i64, i64, i64)>,
+    spellings: Option<SpellingEntry>,
 }
 
 impl PreparedDocument {
@@ -302,6 +401,20 @@ impl PreparedDocument {
             detected_ansi,
         } = Encoding::decode(&data, options, declaration, detect)?;
         let eol = line_endings(text.as_bytes(), options.default_eol);
+        // Legacy multibyte bodies decode into an owned UTF-8 string; capture the
+        // original byte spellings before the file bytes are dropped.
+        let spellings = if ambiguous {
+            legacy::spelling_map(encoding.0, &data, &text).map(|(tags, variants)| {
+                SpellingEntry {
+                    tags: Some(tags),
+                    variants,
+                    reference: data.clone(),
+                    deleted: Vec::new(),
+                }
+            })
+        } else {
+            None
+        };
         // Keep the original UTF-8 allocation, including any BOM before start.
         let (data, start) = match text {
             Cow::Borrowed(text) => {
@@ -317,6 +430,7 @@ impl PreparedDocument {
             eol,
             digest,
             non_roundtrip_encoding: if ambiguous { encoding.0 } else { 0 },
+            spellings,
             detected_ansi,
             stat: None,
         })
@@ -396,6 +510,12 @@ impl PreparedDocument {
             self.eol.0,
             self.info(),
             info,
+            self.spellings.as_ref().map(|entry| SpellingEntry {
+                tags: entry.tags.clone(),
+                variants: entry.variants.clone(),
+                reference: entry.reference.clone(),
+                deleted: Vec::new(),
+            }),
         )
     }
 }
@@ -535,6 +655,7 @@ extern "C" fn restore_document(
     length: usize,
     encoding: Encoding,
     mode: u32,
+    path: *const c_char,
     info: *mut DocumentInfo,
 ) -> *const c_char {
     if !encoding.supported() {
@@ -563,7 +684,37 @@ extern "C" fn restore_document(
         ctime_sec: 0,
         ctime_nsec: 0,
     };
-    install_text(view, text, eol, restored, info)
+    // A recovered or reopened legacy document can still recover the original
+    // byte spellings from the disk body: exact when the backup matches the file,
+    // as an alignment reference otherwise.
+    let spellings = if !path.is_null() && encoding.0 > 4 {
+        let name = unsafe { CStr::from_ptr(path) };
+        fs::read(OsStr::from_bytes(name.to_bytes()))
+            .ok()
+            .and_then(|body| {
+                let (disk, ambiguous) = legacy::decode(encoding.0, &body).ok()?;
+                if !ambiguous {
+                    return None;
+                }
+                let positional = if disk.as_bytes() == text {
+                    legacy::spelling_map(encoding.0, &body, &disk)
+                } else {
+                    None
+                };
+                let (tags, variants) = positional
+                    .map(|(tags, variants)| (Some(tags), variants))
+                    .unwrap_or((None, Vec::new()));
+                Some(SpellingEntry {
+                    tags,
+                    variants,
+                    reference: body,
+                    deleted: Vec::new(),
+                })
+            })
+    } else {
+        None
+    };
+    install_text(view, text, eol, restored, info, spellings)
 }
 
 fn install_text(
@@ -572,6 +723,7 @@ fn install_text(
     eol: u32,
     metadata: DocumentInfo,
     info: *mut DocumentInfo,
+    spellings: Option<SpellingEntry>,
 ) -> *const c_char {
     if view.is_null()
         || info.is_null()
@@ -580,6 +732,7 @@ fn install_text(
         return c"io.create-document".as_ptr();
     }
 
+    remember_spellings(view, spellings);
     finish_install(view, eol, metadata, info);
     unsafe { send_message(view, SCI_GOTOPOS, 0, 0) };
     ptr::null()
@@ -619,13 +772,58 @@ extern "C" fn save_document(
         return c"io.buffer-utf8".as_ptr();
     };
     let info = unsafe { &mut *info };
-    if info.non_roundtrip_encoding != 0 && info.non_roundtrip_encoding == info.encoding.0 {
-        return c"io.non-roundtrip-source".as_ptr();
+    // Characters the encoding cannot represent at all are still rejected with
+    // the disk untouched. Ambiguous source characters are not rejected: every
+    // unchanged character keeps its original byte spelling, either through the
+    // position-tracked tags or through alignment with the original body.
+    let document = send(SCI_GETDOCPOINTER, 0, 0);
+    let snapshot = (document != 0)
+        .then(|| {
+            spellings().lock().ok().map(|map| {
+                map.get(&document).map(|entry| {
+                    (
+                        entry.tags.clone(),
+                        entry.variants.clone(),
+                        entry.reference.clone(),
+                    )
+                })
+            })
+        })
+        .flatten()
+        .flatten();
+    let mut spelled = None;
+    if let Some((tags, variants, reference)) = snapshot {
+        // A document edited back to its initial content saves the initial bytes
+        // exactly, regardless of what the edits did to the tracked positions.
+        if let Ok((initial, _)) = legacy::decode(info.encoding.0, &reference)
+            && initial == source
+        {
+            spelled = Some(Ok(reference.clone()));
+        }
+        if spelled.is_none()
+            && let Some(tags) = tags
+        {
+            match legacy::encode_tagged(info.encoding.0, text, &tags, &variants) {
+                Ok(Some(bytes)) => spelled = Some(Ok(bytes)),
+                Ok(None) => (),
+                Err(error) => spelled = Some(Err(error)),
+            }
+        }
+        if spelled.is_none()
+            && let Ok(Some(bytes)) = legacy::encode_aligned(info.encoding.0, source, &reference)
+        {
+            spelled = Some(Ok(bytes));
+        }
     }
-    let bytes = match info.encoding.encode(source) {
-        Ok(bytes) => bytes,
-        Err(error) => return error.as_ptr(),
+    let bytes = match spelled {
+        Some(Ok(bytes)) => Cow::Owned(bytes),
+        Some(Err(error)) => return error.as_ptr(),
+        None => match info.encoding.encode(source) {
+            Ok(bytes) => bytes,
+            Err(error) => return error.as_ptr(),
+        },
     };
+    let bytes: &[u8] = &bytes;
     let prefix = info.encoding.prefix();
     if !unsafe {
         commit_bytes(
@@ -717,6 +915,7 @@ fn main() {
         open_window(
             args.len() as i32,
             argv.as_mut_ptr(),
+            preview_track_edit,
             load_document,
             restore_document,
             save_document,

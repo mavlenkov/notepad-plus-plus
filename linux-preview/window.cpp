@@ -159,7 +159,8 @@ struct FileLoader
 	const char *(*install)(void *view, const void *data, DocumentInfo *info, bool appendLog);
 	void (*release)(void *data);
 };
-using Restore = const char *(*)(void *, const char *, size_t, Encoding, unsigned, DocumentInfo *);
+using Restore = const char *(*)(void *, const char *, size_t, Encoding, unsigned, const char *, DocumentInfo *);
+using TrackEdit = void (*)(ptrdiff_t document, ptrdiff_t position, ptrdiff_t length, bool inserted);
 using Save = const char *(*)(void *, void *, DocumentInfo *, bool);
 using Search = const char *(*)(void *, unsigned, unsigned, unsigned, const char *, const char *, intptr_t *);
 
@@ -648,7 +649,7 @@ QString textForFind(ScintillaEditBase &editor, bool limitToFindField = true);
 class PreviewWindow final : public QMainWindow
 {
 public:
-	PreviewWindow(Load load, Restore restore, Save save, Search search, FindMatches matches, CollectStats stats, NppLineSort::Sort sort, FileLoader fileLoader);
+	PreviewWindow(TrackEdit track, Load load, Restore restore, Save save, Search search, FindMatches matches, CollectStats stats, NppLineSort::Sort sort, FileLoader fileLoader);
 	bool addDocument(Source source, const QString &path = {}, DocumentPage *replaced = nullptr, const SessionStore::Entry *entry = nullptr, int requested = -1, bool unavailable = false);
 	void openPaths(const QStringList &paths, bool monitorExisting = false);
 	void openWorkspace(const QStringList &directories, bool replace);
@@ -670,6 +671,7 @@ protected:
 private:
 	Load _load;
 	FileLoader _fileLoader;
+	TrackEdit _track;
 	Restore _restore;
 	Save _save;
 	Search _search;
@@ -1841,11 +1843,12 @@ bool PreviewWindow::addDocument(Source source, const QString &path, DocumentPage
 	const char *error;
 	if (recovered)
 		error = _restore(page.get(), entry->contents->constData(), entry->contents->size(), static_cast<Encoding>(entry->currentEncoding),
-			entry->eolMode, &page->doc->info);
+			entry->eolMode, source == Source::File ? filename.constData() : nullptr, &page->doc->info);
 	else if (page->doc->unavailable)
 	{
 		const int encoding = entry ? entry->savedEncoding : std::max(requested, 0);
-		error = _restore(page.get(), "", 0, static_cast<Encoding>(encoding), entry ? entry->eolMode : defaults.eolMode, &page->doc->info);
+		error = _restore(page.get(), "", 0, static_cast<Encoding>(encoding), entry ? entry->eolMode : defaults.eolMode,
+			source == Source::File ? filename.constData() : nullptr, &page->doc->info);
 		page->doc->diskEncoding = requested;
 		if (entry)
 			page->doc->diskStamp = entry->diskStamp;
@@ -1913,6 +1916,8 @@ DocumentPage *PreviewWindow::attachPage(std::unique_ptr<DocumentPage> page, Docu
 			return;
 		if (static_cast<int>(flags) & (SC_MOD_INSERTTEXT | SC_MOD_DELETETEXT))
 		{
+			_track(editor->send(SCI_GETDOCPOINTER, 0, 0), position, length,
+				(static_cast<int>(flags) & SC_MOD_INSERTTEXT) != 0);
 			editor->doc->needsBackup = true;
 			_sessionChanged = true;
 			if (editor->doc->source == Source::Untitled && editor->send(SCI_LINEFROMPOSITION, position) == 0
@@ -3887,6 +3892,12 @@ QString PreviewWindow::findFiles(const FindDialog::FileRequest &request)
 
 	ScintillaEditBase scratch;
 	scratch.send(SCI_SETCODEPAGE, SC_CP_UTF8);
+	connect(&scratch, &ScintillaEditBase::modified, this, [&scratch, this](Scintilla::ModificationFlags flags,
+		Scintilla::Position position, Scintilla::Position length) {
+		const int type = static_cast<int>(flags);
+		if (type & (SC_MOD_INSERTTEXT | SC_MOD_DELETETEXT))
+			_track(scratch.send(SCI_GETDOCPOINTER, 0, 0), position, length, (type & SC_MOD_INSERTTEXT) != 0);
+	});
 	const auto needle = request.pattern.toUtf8();
 	const auto flags = (request.flags | FindDialog::Wrap) & ~(FindDialog::InSelection | FindDialog::Backwards);
 	const auto options = readOptions(-1, NppNewDocument::settings(_preferences));
@@ -4000,6 +4011,12 @@ QString PreviewWindow::replaceFiles(const FindDialog::FileRequest &request)
 
 	ScintillaEditBase scratch;
 	scratch.send(SCI_SETCODEPAGE, SC_CP_UTF8);
+	connect(&scratch, &ScintillaEditBase::modified, this, [&scratch, this](Scintilla::ModificationFlags flags,
+		Scintilla::Position position, Scintilla::Position length) {
+		const int type = static_cast<int>(flags);
+		if (type & (SC_MOD_INSERTTEXT | SC_MOD_DELETETEXT))
+			_track(scratch.send(SCI_GETDOCPOINTER, 0, 0), position, length, (type & SC_MOD_INSERTTEXT) != 0);
+	});
 	const auto needle = request.pattern.toUtf8();
 	const auto insert = request.replacement.toUtf8();
 	const auto flags = (request.flags | FindDialog::Wrap) & ~(FindDialog::InSelection | FindDialog::Backwards);
@@ -4489,8 +4506,8 @@ void PreviewWindow::addLanguageActions()
 	}
 }
 
-PreviewWindow::PreviewWindow(Load load, Restore restore, Save save, Search search, FindMatches matches, CollectStats stats, NppLineSort::Sort sort, FileLoader fileLoader) :
-	_load(load), _fileLoader(fileLoader), _restore(restore), _save(save), _search(search), _matches(matches), _stats(stats), _sort(sort), _menus(menuBar())
+PreviewWindow::PreviewWindow(TrackEdit track, Load load, Restore restore, Save save, Search search, FindMatches matches, CollectStats stats, NppLineSort::Sort sort, FileLoader fileLoader) :
+	_load(load), _fileLoader(fileLoader), _track(track), _restore(restore), _save(save), _search(search), _matches(matches), _stats(stats), _sort(sort), _menus(menuBar())
 {
 	onCommand(IDM_FILE_NEW, [this] { addDocument(Source::Untitled); });
 	connect(qApp, &QGuiApplication::applicationStateChanged, this, [this](Qt::ApplicationState state) {
@@ -4646,7 +4663,7 @@ PreviewWindow::PreviewWindow(Load load, Restore restore, Save save, Search searc
 }
 }
 
-extern "C" int open_window(int argc, char **argv, Load load, Restore restore, Save save, Search search, FindMatches matches, CollectStats stats, NppLineSort::Sort sort, FileLoader fileLoader)
+extern "C" int open_window(int argc, char **argv, TrackEdit track, Load load, Restore restore, Save save, Search search, FindMatches matches, CollectStats stats, NppLineSort::Sort sort, FileLoader fileLoader)
 {
 	const QLocale regionalFormats;
 	const auto &catalog = NppUiLanguage::catalog(QFile::decodeName(argv[0]));
@@ -4668,7 +4685,7 @@ extern "C" int open_window(int argc, char **argv, Load load, Restore restore, Sa
 	if (!locale.isEmpty() && qtBase.load(QLocale(locale), "qtbase", "_", QLibraryInfo::path(QLibraryInfo::TranslationsPath)))
 		app.installTranslator(&qtBase);
 	app.setWindowIcon(QIcon(":/app/npp.ico"));
-	PreviewWindow window(load, restore, save, search, matches, stats, sort, fileLoader);
+	PreviewWindow window(track, load, restore, save, search, matches, stats, sort, fileLoader);
 	QStringList paths;
 	bool parseOptions = true, demo = false, noSession = false, openSession = false, monitor = false, foldersAsWorkspace = false;
 	for (const auto &arg : app.arguments().mid(1))

@@ -9,6 +9,7 @@
 #include <QDialog>
 #include <QDir>
 #include <QDockWidget>
+#include <QMessageBox>
 #include <QElapsedTimer>
 #include <QEventLoop>
 #include <QFile>
@@ -335,7 +336,39 @@ void schedule()
 				{
 					auto &main = control<QTabWidget>(*window, "mainDocumentTabs");
 					auto &sub = control<QTabWidget>(*window, "subDocumentTabs");
-					const bool first = stage == "find-files-search";
+				if (stage == "find-files-replace")
+			{
+				auto &page = *static_cast<ScintillaEditBase *>(main.currentWidget());
+				Search s(shortcut(*window, page), *window);
+				s.what.setEditText(QStringLiteral("replaceME"));
+				s.patterns.setEditText(QStringLiteral("*.txt"));
+				s.dir.setEditText(QStringLiteral("."));
+				control<QComboBox>(s.find, "replaceWith").setEditText(QStringLiteral("done"));
+				QTimer confirm;
+				confirm.setInterval(100);
+				int attempts = 0;
+				QObject::connect(&confirm, &QTimer::timeout, [&] {
+					if (++attempts > 50)
+						confirm.stop();
+					for (auto *widget : QApplication::topLevelWidgets())
+						if (auto *box = qobject_cast<QMessageBox *>(widget))
+							if (box->objectName() == QLatin1String("replaceInFilesConfirm"))
+							{
+								box->button(QMessageBox::Ok)->click();
+								confirm.stop();
+							}
+				});
+				confirm.start();
+				control<QPushButton>(s.find, "replaceInFiles").click();
+				const QByteArray expected = QByteArray::fromHex("eeeffa4061") + " done";
+				waitUntil([&] {
+					QFile file(QStringLiteral("spelled.txt"));
+					return file.open(QIODevice::ReadOnly) && file.readAll() == expected;
+				}, "batch replacement preserves the ambiguous byte spellings");
+				check(window->close(), "normal exit after batch replacement");
+				return;
+			}
+				const bool first = stage == "find-files-search";
 					if (main.count() != (first ? 2 : 1) || sub.count() != (first ? 1 : 0) ||
 						(stage != "find-files-cancel" && window->windowFilePath() != absolute(dirtyFile)))
 						return;

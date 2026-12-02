@@ -185,6 +185,281 @@ pub(crate) fn decode(page: u32, bytes: &[u8]) -> Result<(String, bool), &'static
     Ok((text, ambiguous))
 }
 
+// Byte length of the sequence starting at `lead` for the stateless multibyte
+// pages. The scan is validated against the decoded text length by callers, so a
+// wrong rule can only disable alignment, never corrupt it.
+fn sequence_length(page: u32, lead: u8) -> usize {
+    match page {
+        // CP932 single bytes: ASCII plus half-width katakana; 0x81-0x9F and
+        // 0xE0-0xFC lead double-byte sequences.
+        932 if lead <= 0x80 || (0xa1..=0xdf).contains(&lead) => 1,
+        932 => 2,
+        _ if lead < 0x80 => 1,
+        _ => 2,
+    }
+}
+
+// Byte span of every character of a reference body, validated against the
+// decoded text. Returns None when the scan and the decode disagree.
+fn character_spans(page: u32, body: &[u8], text: &str) -> Option<Vec<(usize, usize)>> {
+    let mut spans = Vec::with_capacity(text.chars().count());
+    let mut position = 0;
+    while position < body.len() {
+        let length = sequence_length(page, body[position]);
+        if position + length > body.len() {
+            return None;
+        }
+        spans.push((position, length));
+        position += length;
+    }
+    if spans.len() != text.chars().count() {
+        return None;
+    }
+    Some(spans)
+}
+
+// Longest common subsequence alignment of two small character slices.
+// Returns pairs of matching indices ordered by position.
+fn lcs_matches(original: &[char], current: &[char]) -> Vec<(usize, usize)> {
+    let (n, m) = (original.len(), current.len());
+    let mut table = vec![vec![0u32; m + 1]; n + 1];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            table[i][j] = if original[i] == current[j] {
+                table[i + 1][j + 1] + 1
+            } else {
+                table[i + 1][j].max(table[i][j + 1])
+            };
+        }
+    }
+    let mut matches = Vec::new();
+    let (mut i, mut j) = (0, 0);
+    while i < n && j < m {
+        if original[i] == current[j] {
+            matches.push((i, j));
+            i += 1;
+            j += 1;
+        } else if table[i + 1][j] >= table[i][j + 1] {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    matches
+}
+
+// Positional spelling map of a freshly decoded body: for every character whose
+// original bytes differ from the canonical encoding, the UTF-8 byte position of
+// its first byte gets a nonzero tag indexing `variants` (tag - 1). Returns None
+// when the body scan does not align with the decoded text.
+pub(crate) fn spelling_map(page: u32, body: &[u8], text: &str) -> Option<(Vec<u8>, Vec<Vec<u8>>)> {
+    multibyte(page)?;
+    let spans = character_spans(page, body, text)?;
+    let mut tags = vec![0u8; text.len()];
+    let mut variants: Vec<Vec<u8>> = Vec::new();
+    let mut utf8 = 0;
+    let mut found = false;
+    for (i, ch) in text.chars().enumerate() {
+        let (offset, length) = spans[i];
+        let piece = &body[offset..offset + length];
+        let single = ch.encode_utf8(&mut [0; 4]).to_owned();
+        if encode(page, &single).ok().as_deref() != Some(piece) {
+            let id = variants
+                .iter()
+                .position(|v| v.as_slice() == piece)
+                .map(|p| p + 1)
+                .unwrap_or_else(|| {
+                    variants.push(piece.to_vec());
+                    variants.len()
+                });
+            if id > u8::MAX as usize {
+                return None;
+            }
+            tags[utf8] = id as u8;
+            found = true;
+        }
+        utf8 += ch.len_utf8();
+    }
+    found.then_some((tags, variants))
+}
+
+// Encode UTF-8 `text` in `page`, emitting the remembered original byte spelling
+// at every tagged byte position and the canonical encoding elsewhere. Returns
+// Ok(None) when the tags are stale or inconsistent, so the caller can fall back
+// to alignment or canonical encoding; Err when a character is unrepresentable.
+pub(crate) fn encode_tagged(
+    page: u32,
+    text: &[u8],
+    tags: &[u8],
+    variants: &[Vec<u8>],
+) -> Result<Option<Vec<u8>>, &'static CStr> {
+    if multibyte(page).is_none() || tags.len() != text.len() {
+        return Ok(None);
+    }
+    let mut output = Vec::with_capacity(text.len() + 16);
+    let mut pending = 0;
+    let mut pos = 0;
+    while pos < text.len() {
+        let width = match text[pos].leading_ones() {
+            0 => 1,
+            n @ 2..=4 => n as usize,
+            _ => return Ok(None),
+        };
+        if pos + width > text.len() {
+            return Ok(None);
+        }
+        let tag = tags[pos];
+        if tag == 0 {
+            pos += width;
+            continue;
+        }
+        if pending < pos {
+            let run = std::str::from_utf8(&text[pending..pos]).map_err(|_| c"io.buffer-utf8")?;
+            output.extend_from_slice(&encode(page, run)?);
+        }
+        let Some(variant) = variants.get(usize::from(tag - 1)) else {
+            return Ok(None);
+        };
+        // A stale tag must point at the same character its spelling decodes to.
+        let current = std::str::from_utf8(&text[pos..pos + width]).map_err(|_| c"io.buffer-utf8")?;
+        match decode(page, variant) {
+            Ok((decoded, _)) if decoded == current => (),
+            _ => return Ok(None),
+        }
+        output.extend_from_slice(variant);
+        pos += width;
+        pending = pos;
+    }
+    if pending < text.len() {
+        let run = std::str::from_utf8(&text[pending..]).map_err(|_| c"io.buffer-utf8")?;
+        output.extend_from_slice(&encode(page, run)?);
+    }
+    // Every emitted byte spelling decodes to the character in the buffer, so
+    // the roundtrip is exact by construction; verify the invariant once.
+    match decode(page, &output) {
+        Ok((decoded, _)) if decoded.as_bytes() == text => Ok(Some(output)),
+        _ => Ok(None),
+    }
+}
+
+// Encode `current` in `page`, reusing the exact original byte spellings of the
+// reference body for every unchanged aligned character. Inserted or replaced
+// characters get the canonical encoding. Returns None when the reference cannot
+// serve as an alignment source; the caller then uses the canonical encoding.
+pub(crate) fn encode_aligned(
+    page: u32,
+    current: &str,
+    reference_body: &[u8],
+) -> Result<Option<Vec<u8>>, &'static CStr> {
+    if multibyte(page).is_none() {
+        return Ok(None);
+    }
+    // Validate representability first: the emission below relies on every
+    // non-aligned character being encodable.
+    encode(page, current)?;
+    let Ok((original, _)) = decode(page, reference_body) else {
+        return Ok(None);
+    };
+    if original == current {
+        return Ok(Some(reference_body.to_vec()));
+    }
+    let Some(spans) = character_spans(page, reference_body, &original) else {
+        return Ok(None);
+    };
+    let original_chars: Vec<char> = original.chars().collect();
+    let current_chars: Vec<char> = current.chars().collect();
+
+    // Common prefix and suffix align exactly; the middle uses LCS when small.
+    let mut prefix = 0;
+    while prefix < original_chars.len()
+        && prefix < current_chars.len()
+        && original_chars[prefix] == current_chars[prefix]
+    {
+        prefix += 1;
+    }
+    let mut suffix = 0;
+    while suffix < original_chars.len() - prefix
+        && suffix < current_chars.len() - prefix
+        && original_chars[original_chars.len() - 1 - suffix] == current_chars[current_chars.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+    let original_middle = &original_chars[prefix..original_chars.len() - suffix];
+    let current_middle = &current_chars[prefix..current_chars.len() - suffix];
+    const CAP: usize = 4_000_000;
+    let aligned_middle = original_middle.len() * current_middle.len() <= CAP;
+    if !aligned_middle && original_middle != current_middle {
+        // Too large to align exactly: only prefix/suffix keep original spellings.
+    }
+
+    let mut output = Vec::with_capacity(reference_body.len() + current_middle.len() * 2);
+    for &(offset, length) in &spans[..prefix] {
+        output.extend_from_slice(&reference_body[offset..offset + length]);
+    }
+
+    if original_middle == current_middle {
+        for i in 0..original_middle.len() {
+            let (offset, length) = spans[prefix + i];
+            output.extend_from_slice(&reference_body[offset..offset + length]);
+        }
+    } else if aligned_middle {
+        // Walk both middle slices emitting original bytes for LCS matches,
+        // canonical encoding for inserted/replaced characters, nothing for
+        // deleted ones.
+        let matches = lcs_matches(original_middle, current_middle);
+        let (mut oi, mut ci) = (0, 0);
+        let mut pending = String::new();
+        let flush = |pending: &mut String, output: &mut Vec<u8>| {
+            if !pending.is_empty() {
+                if let Ok(bytes) = encode(page, pending) {
+                    output.extend_from_slice(&bytes);
+                } else {
+                    // Canonic encode of the whole document already succeeded,
+                    // so a slice of it encodes as well; unreachable in practice.
+                }
+                pending.clear();
+            }
+        };
+        for &(om, cm) in &matches {
+            while oi < om {
+                oi += 1; // deleted original character: emit nothing
+            }
+            while ci < cm {
+                pending.push(current_middle[ci]);
+                ci += 1;
+            }
+            flush(&mut pending, &mut output);
+            let (offset, length) = spans[prefix + oi];
+            output.extend_from_slice(&reference_body[offset..offset + length]);
+            oi += 1;
+            ci += 1;
+        }
+        while ci < current_middle.len() {
+            pending.push(current_middle[ci]);
+            ci += 1;
+        }
+        flush(&mut pending, &mut output);
+    } else {
+        let inserted: String = current_middle.iter().collect();
+        if let Ok(bytes) = encode(page, &inserted) {
+            output.extend_from_slice(&bytes);
+        }
+    }
+
+    for i in 0..suffix {
+        let (offset, length) = spans[original_chars.len() - suffix + i];
+        output.extend_from_slice(&reference_body[offset..offset + length]);
+    }
+
+    // Safety net: the aligned output must decode back to the current text.
+    // If anything in the scan or alignment disagreed, prefer the canonical
+    // encoding, which is always correct content-wise.
+    match decode(page, &output) {
+        Ok((roundtrip, _)) if roundtrip == current => Ok(Some(output)),
+        _ => Ok(None),
+    }
+}
+
 pub(crate) fn encode(page: u32, text: &str) -> Result<Vec<u8>, &'static CStr> {
     if let Some(high) = single_byte(page) {
         let reverse: HashMap<u32, u8> = high
@@ -264,6 +539,77 @@ mod tests {
             [0xf9, 0xf9, 0xf9, 0xe9, 0xf9, 0xea, 0xf9, 0xeb]
         );
         assert_eq!(decode(950, &[0xa2, 0xa4]).unwrap(), ("═".into(), true));
+    }
+
+    #[test]
+    fn aligned_encode_preserves_original_spellings_through_edits() {
+        // CP932: EE EF and FA 40 both decode to U+2170 (ⅰ). Mixed in one file.
+        let body = [0xee, 0xef, 0xfa, 0x40, b'a'];
+        let (text, ambiguous) = decode(932, &body).unwrap();
+        assert!(ambiguous);
+        assert_eq!(text, "ⅰⅰa");
+
+        // Unchanged text encodes back to the exact original bytes.
+        assert_eq!(encode_aligned(932, &text, &body).unwrap().unwrap(), body);
+
+        // ASCII edit next to the ambiguous characters: both spellings survive.
+        let edited = format!("{text}X");
+        let expected = [0xee, 0xef, 0xfa, 0x40, b'a', b'X'];
+        assert_eq!(encode_aligned(932, &edited, &body).unwrap().unwrap(), expected);
+
+        // Edit in the middle, between the two neighbours: each keeps its bytes.
+        let edited = format!("{}X{}", "ⅰ", "ⅰa");
+        let expected = [0xee, 0xef, b'X', 0xfa, 0x40, b'a'];
+        assert_eq!(encode_aligned(932, &edited, &body).unwrap().unwrap(), expected);
+
+        // Adjacent identical characters are indistinguishable by content alone:
+        // alignment pairs the survivor with the first original instance either
+        // way. The application distinguishes the two deletions through the
+        // position-tracked spelling tags instead; alignment is only the fallback
+        // for restored or externally produced documents.
+        let mut chars: Vec<char> = text.chars().collect();
+        chars.remove(0);
+        let first_deleted: String = chars.iter().collect();
+        assert_eq!(encode_aligned(932, &first_deleted, &body).unwrap().unwrap(), [0xee, 0xef, b'a']);
+        let mut chars: Vec<char> = text.chars().collect();
+        chars.remove(1);
+        let second_deleted: String = chars.iter().collect();
+        assert_eq!(encode_aligned(932, &second_deleted, &body).unwrap().unwrap(), [0xee, 0xef, b'a']);
+
+        // An inserted copy of the same character keeps the content exact; which
+        // of the identical neighbours counts as inserted is inherently ambiguous
+        // to content alignment (the positional tags in the application know).
+        let inserted = format!("ⅰ{text}");
+        let bytes = encode_aligned(932, &inserted, &body).unwrap().unwrap();
+        assert_eq!(bytes.len(), body.len() + 2);
+        assert_eq!(decode(932, &bytes).unwrap().0, inserted);
+
+        // CP950: A2 A4 vs F9 F9 both decode to U+2550 (═).
+        let body = [0xa2, 0xa4, 0xf9, 0xf9, b'z'];
+        let (text, ambiguous) = decode(950, &body).unwrap();
+        assert!(ambiguous);
+        assert_eq!(encode_aligned(950, &text, &body).unwrap().unwrap(), body);
+        let edited = format!("{}Q{}", "═", "═z");
+        assert_eq!(
+            encode_aligned(950, &edited, &body).unwrap().unwrap(),
+            [0xa2, 0xa4, b'Q', 0xf9, 0xf9, b'z']
+        );
+
+        // Edits at several separated positions still align every unchanged character.
+        let mut chars: Vec<char> = "xⅰyⅰz".chars().collect();
+        let body = [0xee, 0xef, 0xfa, 0x40];
+        let (text, _) = decode(932, &body).unwrap();
+        assert_eq!(text, "ⅰⅰ");
+        let rebuilt = format!("x{}y{}z", text.chars().next().unwrap(), text.chars().nth(1).unwrap());
+        assert_eq!(rebuilt, "xⅰyⅰz");
+        chars.clear();
+        assert_eq!(
+            encode_aligned(932, &rebuilt, &body).unwrap().unwrap(),
+            [b'x', 0xee, 0xef, b'y', 0xfa, 0x40, b'z']
+        );
+
+        // A reference that does not decode is no alignment source.
+        assert!(encode_aligned(932, &text, &[0x82]).unwrap().is_none());
     }
 
     #[test]
