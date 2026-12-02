@@ -6,8 +6,9 @@ X11 (private Xvfb through the sessions harness) and headless KWin Wayland:
     verifies the exact bytes and sha256 independently of the editor;
   * save-fail — controlled ENOSPC injected mid-write of the temporary output
     file (LD_PRELOAD interposition in the probe, no real disk pressure):
-    error dialog, original bytes intact, edit retained in the window,
-    successful retry;
+    the error dialog must actually appear (the probe requires it before the
+    retry), original bytes exactly intact, exact dirty editor content,
+    successful retry verified byte for byte against independent fixtures;
   * saveas-fail — the same for Save As: no partial output file, the tab keeps
     its original binding, successful retry rebinds to the copy;
   * large-crash/large-recovered — unsaved edit of the large file backed up by
@@ -74,6 +75,44 @@ def run(binary, profile_dir, stage, *args, extra_env=None, timeout=180):
     return log.read_bytes().decode(errors="replace")
 
 
+def require_exact(actual, expected, what):
+    """Full byte comparison with a first-divergence report; no length/suffix shortcuts."""
+    if actual == expected:
+        return
+    common = 0
+    for a, b in zip(actual, expected):
+        if a != b:
+            break
+        common += 1
+    raise AssertionError(f"{what}: diverge at byte {common} "
+                         f"(len {len(actual)} vs {len(expected)}, sha256 {sha256(actual)} vs {sha256(expected)})")
+
+
+def write_expectations(root, label, stage, **blobs):
+    """Independent Python-computed fixtures the probe compares against, byte for byte."""
+    directory = root / f"{label}-{stage}-expect"
+    directory.mkdir(parents=True, exist_ok=True)
+    env = {}
+    for key, data in blobs.items():
+        path = directory / key
+        path.write_bytes(data)
+        env[f"NPP_EXPECT_{key.upper().replace('-', '_')}"] = str(path)
+    return env
+
+
+def negative_control():
+    """The exactness comparisons must catch a single corrupted byte in the middle."""
+    base = bytearray(big_content(128 * 1024))
+    for middle in (len(base) // 2, len(base) // 3):
+        corrupted = bytes(base[:middle] + bytes([base[middle] ^ 0xFF]) + base[middle + 1:])
+        try:
+            require_exact(corrupted, bytes(base), "negative control")
+        except AssertionError:
+            continue
+        raise RuntimeError("negative control: middle-byte corruption went undetected")
+    print("PASS negative control: middle-byte corruption detected by the exact comparison", flush=True)
+
+
 class Profile:
     def __init__(self, directory, base_env):
         self.directory = directory
@@ -89,12 +128,20 @@ class Profile:
         self.session = Path(self.env["XDG_CONFIG_HOME"]) / "notepad-plus-plus" / "session"
 
 
+def cut_lines(data, limit):
+    # valid UTF-8 fixture slice: end at the last CRLF at or before the limit
+    end = data.rfind(b"\r\n", 0, limit)
+    assert end > 0, "fixture has no CRLF before the limit"
+    return data[:end + 2]
+
+
 def fault_env(profile_dir, basename, after):
     return {"NPP_FAULT_DIR": str(profile_dir.directory) + "/", "NPP_FAULT_BASE": basename,
             "NPP_FAULT_AFTER": str(after)}
 
 
 def scenarios(root, env, binary, big, label):
+    negative_control()
     big_len = editor_length(big)
     start_mark = b"START-MARK\r\n"
     end_mark = b"\r\nEND-MARK"
@@ -115,39 +162,46 @@ def scenarios(root, env, binary, big, label):
     p = Profile(root / f"{label}-large-reopen", env)
     (p.directory / BIG).write_bytes(edited_big)
     run(binary, p, "large-reopen", "-nosession", BIG,
-        extra_env={"NPP_LARGE_LEN2": str(edited_len)})
+        extra_env={"NPP_LARGE_LEN2": str(edited_len),
+                   **write_expectations(root, label, "large-reopen",
+                                        editor=start_mark + big[3:] + end_mark)})
     assert sha256((p.directory / BIG).read_bytes()) == sha256(edited_big)
     print(f"PASS {label} large-reopen: reload verified in-editor and by hash", flush=True)
-
-    def cut_lines(data, limit):
-        # valid UTF-8 fixture slice: end at the last CRLF at or before the limit
-        end = data.rfind(b"\r\n", 0, limit)
-        assert end > 0, "fixture has no CRLF before the limit"
-        return data[:end + 2]
 
     # 3. controlled write failure on save of an existing document
     medium = cut_lines(big, 8 * 1024 * 1024)
     p = Profile(root / f"{label}-save-fail", env)
     (p.directory / MEDIUM).write_bytes(medium)
+    retry_mark = b"\r\nRETRY-MARK"
     run(binary, p, "save-fail", "-nosession", MEDIUM,
         extra_env={"NPP_MEDIUM_LEN": str(editor_length(medium)),
-                   **fault_env(p, MEDIUM, 256 * 1024)})
+                   **fault_env(p, MEDIUM, 256 * 1024),
+                   **write_expectations(root, label, "save-fail",
+                                        editor=medium[3:] + retry_mark,
+                                        disk_original=medium,
+                                        disk_final=medium + retry_mark)})
     final = (p.directory / MEDIUM).read_bytes()
-    assert final.endswith(b"\r\nRETRY-MARK") and len(final) == len(medium) + len(b"\r\nRETRY-MARK")
+    require_exact(final, medium + retry_mark, "save-fail final bytes")
     print(f"PASS {label} save-fail: mid-write ENOSPC, error dialog, disk intact, edit retained, retry saved", flush=True)
 
     # 4. controlled write failure on Save As
     source = cut_lines(big, 2 * 1024 * 1024)
     p = Profile(root / f"{label}-saveas-fail", env)
     (p.directory / SOURCE).write_bytes(source)
+    copy_mark = b"\r\nCOPY-MARK"
     run(binary, p, "saveas-fail", "-nosession", SOURCE,
-        extra_env=fault_env(p, COPY, 256 * 1024))
+        extra_env={**fault_env(p, COPY, 256 * 1024),
+                   **write_expectations(root, label, "saveas-fail",
+                                        editor=source[3:] + copy_mark,
+                                        disk_original=source,
+                                        disk_final=source + copy_mark)})
     copy_bytes = (p.directory / COPY).read_bytes()
-    assert copy_bytes.endswith(b"\r\nCOPY-MARK")
-    assert (p.directory / SOURCE).read_bytes() == source
+    require_exact(copy_bytes, source + copy_mark, "save-as copy bytes")
+    require_exact((p.directory / SOURCE).read_bytes(), source, "save-as source bytes")
     print(f"PASS {label} saveas-fail: no partial output, binding kept, retry exact", flush=True)
 
     # 5. crash recovery of an unsaved large-file edit after the periodic snapshot
+    crash_editor = big[3:] + b"\r\nCRASH-MARK"
     p = Profile(root / f"{label}-large-crash", env)
     (p.directory / BIG).write_bytes(big)
     env_run = dict(os.environ)
@@ -168,7 +222,7 @@ def scenarios(root, env, binary, big, label):
                     name = entry.get("backupFilePath")
                     if entry.get("filename") == str(p.directory / BIG) and name and Path(name).name == name:
                         backup = (p.session / name).read_bytes()
-                        if backup.endswith("\r\nCRASH-MARK".encode()):
+                        if backup == crash_editor:
                             backed_up = True
             except (FileNotFoundError, ElementTree.ParseError):
                 pass
@@ -184,8 +238,37 @@ def scenarios(root, env, binary, big, label):
             app.kill()
             app.wait()
     run(binary, p, "large-recovered", BIG,
-        extra_env={"NPP_LARGE_LEN3": str(big_len + len(b"\r\nCRASH-MARK"))})
-    print(f"PASS {label} large-crash/recovered: snapshot backup, SIGKILL, exact recovery", flush=True)
+        extra_env={"NPP_LARGE_LEN3": str(big_len + len(b"\r\nCRASH-MARK")),
+                   **write_expectations(root, label, "large-recovered", editor=crash_editor)})
+    require_exact((p.directory / BIG).read_bytes(), big, "original file untouched before an explicit save")
+    print(f"PASS {label} large-crash/recovered: whole snapshot, SIGKILL, byte-exact recovery, original intact", flush=True)
+
+
+
+def negative_probe_control(root, env, binary, big, label):
+    """The in-probe comparisons must catch a single corrupted byte in the middle
+    of the independent editor fixture: the save-fail scenario has to die."""
+    medium = cut_lines(big, 8 * 1024 * 1024)
+    retry_mark = b"\r\nRETRY-MARK"
+    editor = bytearray(medium[3:] + retry_mark)
+    middle = len(editor) // 2
+    editor[middle] ^= 0xFF
+    p = Profile(root / f"{label}-save-fail-negative", env)
+    (p.directory / MEDIUM).write_bytes(medium)
+    try:
+        run(binary, p, "save-fail", "-nosession", MEDIUM,
+            extra_env={"NPP_MEDIUM_LEN": str(editor_length(medium)),
+                       **fault_env(p, MEDIUM, 256 * 1024),
+                       **write_expectations(root, label, "save-fail-negative",
+                                            editor=bytes(editor),
+                                            disk_original=medium,
+                                            disk_final=medium + retry_mark)})
+    except RuntimeError as failure:
+        assert "exact unsaved content" in str(failure),             f"negative probe control: unexpected failure mode: {str(failure)[-300:]}"
+        print("PASS negative probe control: middle-byte fixture corruption fails the scenario "
+              "inside the probe", flush=True)
+        return
+    raise RuntimeError("negative probe control: middle-byte corruption went undetected by the probe")
 
 
 def compile_injector(out_path):
@@ -198,6 +281,7 @@ def x11_exercise(binary, big):
         compile_injector(root / "libwritefault.so")
         env = dict(env, LD_PRELOAD="libsession-probe.so libwritefault.so")
         scenarios(root, env, str(binary), big, "x11")
+        negative_probe_control(root, env, str(binary), big, "x11")
     return exercise
 
 

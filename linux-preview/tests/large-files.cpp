@@ -39,6 +39,15 @@ QByteArray bytes(const QString &name)
 	return file.readAll();
 }
 
+QByteArray expectation(const char *var)
+{
+	const auto path = qgetenv(var);
+	require(!path.isEmpty(), (QByteArray("expectation variable ") + var + " is set").constData());
+	QFile file(QString::fromUtf8(path));
+	require(file.open(QIODevice::ReadOnly), (QByteArray("expectation file readable: ") + path).constData());
+	return file.readAll();
+}
+
 QByteArray text(const ScintillaEditBase &page)
 {
 	return {reinterpret_cast<const char *>(page.send(SCI_GETCHARACTERPOINTER)), page.send(SCI_GETLENGTH)};
@@ -75,23 +84,26 @@ struct Context
 	ScintillaEditBase *page = nullptr;
 	QByteArray stage;
 	int step = 0;
+	bool errorSeen = false;
 };
 
 Context context;
 
 // Dismiss the next modal message box, recording its text into the log.
-void expectErrorDialog(const QByteArray &needle, bool &seen, int attempts = 100)
+void expectErrorDialog(const QByteArray &needle, int attempts = 100)
 {
 	// The write happens only after the file dialog's nested loop unwinds, so poll
 	// instead of a single shot: the modal widget may still be the file dialog or
-	// nothing at all while writeFile has not reached the error path yet.
-	QTimer::singleShot(50, [&seen, needle, attempts] {
+	// nothing at all while writeFile has not reached the error path yet. The stage
+	// must additionally require context.errorSeen: the polling chain alone cannot
+	// prove the dialog appeared if the scenario finishes before the attempts end.
+	QTimer::singleShot(50, [needle, attempts] {
 		auto *dialog = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
 		if (!dialog)
 		{
 			if (attempts <= 0)
 				qFatal("Large-file stage %s: expected error dialog did not appear", context.stage.constData());
-			expectErrorDialog(needle, seen, attempts - 1);
+			expectErrorDialog(needle, attempts - 1);
 			return;
 		}
 		fprintf(stderr, "error dialog: %s\n", qPrintable(dialog->text() + " / " + dialog->informativeText()));
@@ -101,7 +113,7 @@ void expectErrorDialog(const QByteArray &needle, bool &seen, int attempts = 100)
 			"error dialog names the write failure cause");
 		if (!needle.isEmpty())
 			require(whole.contains(QString::fromUtf8(needle)), "error dialog text");
-		seen = true;
+		context.errorSeen = true;
 		for (auto *button : dialog->buttons())
 			if (dialog->buttonRole(button) == QMessageBox::AcceptRole)
 			{
@@ -144,9 +156,7 @@ void largeReopen()
 		return;
 	require(!context.window->isWindowModified(), "reopened large file is clean");
 	const auto content = text(page);
-	require(content.startsWith("START-MARK\r\n"), "start edit present after reopen");
-	require(content.endsWith("\r\nEND-MARK"), "end edit present after reopen");
-	require(content.indexOf("\r\n") > 0, "CRLF line endings retained");
+	require(content == expectation("NPP_EXPECT_EDITOR"), "reopened content exactly matches the saved document");
 	fprintf(stderr, "large-reopen: verified %lld bytes in editor\n", qlonglong(content.size()));
 	context.window->close();
 }
@@ -162,10 +172,7 @@ void saveFail()
 	case 0:
 		append(page, "\r\nRETRY-MARK");
 		require(context.window->isWindowModified(), "edit pending before failed save");
-		{
-			static bool seen = false;
-			expectErrorDialog({}, seen);
-		}
+		expectErrorDialog({});
 		command(*context.window, IDM_FILE_SAVE);
 		context.step = 1;
 		return;
@@ -174,10 +181,11 @@ void saveFail()
 		// After the failed save: original bytes intact on disk, edits retained.
 		if (!faultFired())
 			return; // save still in progress or injection missed
+		require(context.errorSeen, "error dialog actually shown before the retry");
 		require(context.window->isWindowModified(), "edits retained after the failed save");
-		require(text(page).endsWith("\r\nRETRY-MARK"), "editor keeps the unsaved edit");
-		const auto disk = bytes(QStringLiteral("сбой.txt"));
-		require(!disk.contains("RETRY-MARK"), "disk bytes untouched by the failed save");
+		require(text(page) == expectation("NPP_EXPECT_EDITOR"), "editor keeps the exact unsaved content");
+		require(bytes(QStringLiteral("сбой.txt")) == expectation("NPP_EXPECT_DISK_ORIGINAL"),
+			"disk bytes exactly untouched by the failed save");
 		fprintf(stderr, "save-fail: first attempt failed as injected, disk intact, retrying\n");
 		command(*context.window, IDM_FILE_SAVE);
 		context.step = 2;
@@ -186,7 +194,8 @@ void saveFail()
 	case 2:
 		if (!context.window->isWindowModified())
 		{
-			require(bytes(QStringLiteral("сбой.txt")).endsWith("\r\nRETRY-MARK"), "successful retry wrote the edit");
+			require(bytes(QStringLiteral("сбой.txt")) == expectation("NPP_EXPECT_DISK_FINAL"),
+				"successful retry wrote the exact expected bytes");
 			fprintf(stderr, "save-fail: retry succeeded\n");
 			context.window->close();
 		}
@@ -213,10 +222,7 @@ void saveAsFail()
 			name->setText(QStringLiteral("копия.txt"));
 			QMetaObject::invokeMethod(dialog, "accept", Qt::DirectConnection);
 		});
-		{
-			static bool seen = false;
-			expectErrorDialog({}, seen);
-		}
+		expectErrorDialog({});
 		command(*context.window, IDM_FILE_SAVEAS);
 		context.step = 1;
 		return;
@@ -225,11 +231,14 @@ void saveAsFail()
 	{
 		if (!faultFired())
 			return;
+		require(context.errorSeen, "error dialog actually shown before the retry");
 		require(!QFile::exists(QStringLiteral("копия.txt")), "no partial output file after failed save-as");
 		require(context.window->isWindowModified(), "edits retained after failed save-as");
 		require(context.window->windowFilePath().endsWith(QStringLiteral("источник.txt")),
 			"tab keeps the original binding after failed save-as");
-		require(text(page).endsWith("\r\nCOPY-MARK"), "editor keeps the unsaved edit");
+		require(text(page) == expectation("NPP_EXPECT_EDITOR"), "editor keeps the exact unsaved content");
+		require(bytes(QStringLiteral("источник.txt")) == expectation("NPP_EXPECT_DISK_ORIGINAL"),
+			"source bytes exactly untouched by the failed save-as");
 		fprintf(stderr, "saveas-fail: first attempt failed, no partial file, binding intact, retrying\n");
 		QTimer::singleShot(0, [] {
 			auto *dialog = qobject_cast<QFileDialog *>(QApplication::activeModalWidget());
@@ -247,8 +256,10 @@ void saveAsFail()
 	case 2:
 		if (!context.window->isWindowModified() && QFile::exists(QStringLiteral("копия.txt")))
 		{
-			require(bytes(QStringLiteral("копия.txt")).endsWith("\r\nCOPY-MARK"), "retried save-as wrote exact bytes");
-			require(!bytes(QStringLiteral("источник.txt")).contains("COPY-MARK"), "original file untouched by save-as");
+			require(bytes(QStringLiteral("копия.txt")) == expectation("NPP_EXPECT_DISK_FINAL"),
+				"retried save-as wrote the exact expected bytes");
+			require(bytes(QStringLiteral("источник.txt")) == expectation("NPP_EXPECT_DISK_ORIGINAL"),
+				"source bytes exactly untouched by save-as");
 			require(context.window->windowFilePath().endsWith(QStringLiteral("копия.txt")),
 				"tab rebound to the copy after successful save-as");
 			fprintf(stderr, "saveas-fail: retry succeeded\n");
@@ -281,7 +292,7 @@ void largeRecovered()
 	if (page.send(SCI_GETLENGTH) != wantLength)
 		return;
 	require(context.window->isWindowModified(), "recovered large edit marked modified");
-	require(text(page).endsWith("\r\nCRASH-MARK"), "unsaved large edit recovered exactly");
+	require(text(page) == expectation("NPP_EXPECT_EDITOR"), "unsaved large edit recovered byte-exact");
 	fprintf(stderr, "large-recovered: recovered %lld bytes with the crash edit\n", qlonglong(page.send(SCI_GETLENGTH)));
 	// Discard the recovered edit on exit: the driver only verifies the recovery itself.
 	QTimer::singleShot(0, [] {
