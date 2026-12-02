@@ -180,6 +180,35 @@ void cppStreamComments(QMainWindow &window, ScintillaEditBase &page)
 	reset(page, "/* aa */");
 	select(page, 0, 8);
 	converted(window, page, IDM_EDIT_BLOCK_UNCOMMENT, "aa");
+
+	// A single shared interior space is eaten once: the outer spacing survives.
+	reset(page, "a /* */ b");
+	select(page, 2, 8);
+	converted(window, page, IDM_EDIT_STREAM_UNCOMMENT, "a  b");
+	reset(page, "a /* x */ b");
+	select(page, 2, 9);
+	converted(window, page, IDM_EDIT_STREAM_UNCOMMENT, "a x b");
+	// Empty interior, adjacent foreign bytes, whole document at the file edges.
+	// A comment glued to word characters is not matched at all (SCFIND_WORDSTART, as upstream).
+	reset(page, "q/**/z");
+	select(page, 0, page.send(SCI_GETLENGTH));
+	converted(window, page, IDM_EDIT_STREAM_UNCOMMENT, "q/**/z");
+	// Empty interior: the end delimiter can never satisfy SCFIND_WORDSTART right after the
+	// start delimiter (same punctuation class), so upstream leaves it untouched.
+	reset(page, "x /**/ y");
+	select(page, 0, page.send(SCI_GETLENGTH));
+	converted(window, page, IDM_EDIT_STREAM_UNCOMMENT, "x /**/ y");
+	// Adjacent pairs sharing no bytes: both are peeled in one command.
+	reset(page, "/* a */ /* b */");
+	select(page, 0, page.send(SCI_GETLENGTH));
+	converted(window, page, IDM_EDIT_STREAM_UNCOMMENT, "a b");
+	reset(page, "/* x */");
+	select(page, 0, 7);
+	converted(window, page, IDM_EDIT_STREAM_UNCOMMENT, "x");
+	// CRLF and the neighbouring line bytes outside the markers stay intact.
+	reset(page, "KEEP\r\n/* */\r\nTAIL", SC_EOL_CRLF);
+	select(page, 6, 11);
+	converted(window, page, IDM_EDIT_STREAM_UNCOMMENT, "KEEP\r\n\r\nTAIL");
 }
 
 void otherLanguages(QMainWindow &window, ScintillaEditBase &page)
@@ -210,6 +239,24 @@ void otherLanguages(QMainWindow &window, ScintillaEditBase &page)
 	command(window, IDM_EDIT_BLOCK_COMMENT);
 	expectText(page, "<a>\n<b>", IDM_EDIT_BLOCK_COMMENT);
 	undoRedo(page, "<!-- <a> -->\n<!-- <b> -->", "<a>\n<b>");
+
+	// Minimal and empty per-line comments: the single shared interior space is eaten once,
+	// and the deletions never reach outside the delimiters.
+	reset(page, "KEEP\r\n<!-- -->\r\nTAIL", SC_EOL_CRLF);
+	select(page, 7, 7);
+	converted(window, page, IDM_EDIT_BLOCK_COMMENT, "KEEP\r\n\r\nTAIL");
+	reset(page, "KEEP\r\n<!---->\r\nTAIL", SC_EOL_CRLF);
+	select(page, 7, 7);
+	converted(window, page, IDM_EDIT_BLOCK_COMMENT, "KEEP\r\n\r\nTAIL");
+	reset(page, "<!--  -->");
+	select(page, 0, page.send(SCI_GETLENGTH));
+	converted(window, page, IDM_EDIT_BLOCK_COMMENT, "");
+	reset(page, "<!--x-->");
+	select(page, 0, page.send(SCI_GETLENGTH));
+	converted(window, page, IDM_EDIT_BLOCK_COMMENT, "x");
+	reset(page, "<!--  x  -->");
+	select(page, 0, page.send(SCI_GETLENGTH));
+	converted(window, page, IDM_EDIT_BLOCK_COMMENT, " x ");
 
 	// XML stream comment uses the angle bracket pair.
 	reset(page, "<a/>");

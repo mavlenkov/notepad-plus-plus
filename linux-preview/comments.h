@@ -208,8 +208,22 @@ inline bool doBlockComment(ScintillaEditBase &editor, const Symbols &symbols, Mo
 					&& lineText.size() >= startSymbol.size() + endSymbol.size()
 					&& nocasePrefix(lineText, lineText.size() - endSymbol.size(), endSymbol))
 				{
-					sptr_t startLen = lineText.size() > advStartLength - 1 && lineText[advStartLength - 1] == ' ' ? advStartLength : advStartLength - 1;
-					sptr_t endLen = lineText.size() > advEndLength && lineText[lineText.size() - advEndLength] == ' ' ? advEndLength : advEndLength - 1;
+					// The interior is the content strictly between the delimiters. Each side eats at most
+					// one interior space and a single shared space is eaten once, so the two deletion
+					// ranges never overlap nor reach outside the delimiters.
+					const auto startSymbolLength = advStartLength - 1;
+					const auto endSymbolLength = advEndLength - 1;
+					const auto interiorLength = lineText.size() - startSymbolLength - endSymbolLength;
+					sptr_t startLen = startSymbolLength;
+					sptr_t startEat = 0;
+					if (interiorLength > 0 && lineText[startSymbolLength] == ' ')
+					{
+						startEat = 1;
+						startLen += 1;
+					}
+					sptr_t endLen = endSymbolLength;
+					if (interiorLength - startEat > 0 && lineText[lineText.size() - endSymbolLength - 1] == ' ')
+						endLen += 1;
 
 					editor.send(SCI_DELETERANGE, lineIndent, startLen);
 					editor.send(SCI_DELETERANGE, lineEnd - startLen - endLen, endLen);
@@ -427,18 +441,23 @@ inline bool undoStreamComment(ScintillaEditBase &editor, const Symbols &symbols,
 		sptr_t startCommentLength = startLength;
 		sptr_t endCommentLength = endLength;
 
-		// First delete end-comment, so that posStartCommentBefore does not change!
-		// A white character before the end-comment is removed too:
-		if (posEndComment > 0 && rangeBytes(editor, posEndComment - 1, posEndComment) == " ")
-		{
-			endCommentLength += 1;
-			posEndComment -= 1;
-		}
-		editor.send(SCI_DELETERANGE, posEndComment, endCommentLength);
+		// Decide both removals on the original coordinates: each side eats at most one interior
+		// space and a single shared interior space is eaten once, so the ranges never overlap
+		// nor reach outside the delimiters.
+		const auto interiorStart = posStartComment + startCommentLength;
+		const auto interiorLength = posEndComment - interiorStart;
+		sptr_t startEat = 0;
+		if (interiorLength > 0 && rangeBytes(editor, interiorStart, interiorStart + 1) == " ")
+			startEat = 1;
+		sptr_t endEat = 0;
+		if (interiorLength - startEat > 0 && posEndComment > 0 && rangeBytes(editor, posEndComment - 1, posEndComment) == " ")
+			endEat = 1;
+		startCommentLength += startEat;
+		endCommentLength += endEat;
+		posEndComment -= endEat;
 
-		// A white character after the start-comment is removed too:
-		if (rangeBytes(editor, posStartComment + startCommentLength, posStartComment + startCommentLength + 1) == " ")
-			startCommentLength += 1;
+		// First delete end-comment, so that posStartCommentBefore does not change!
+		editor.send(SCI_DELETERANGE, posEndComment, endCommentLength);
 		editor.send(SCI_DELETERANGE, posStartComment, startCommentLength);
 
 		// Determine selection movement
