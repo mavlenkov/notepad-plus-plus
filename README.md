@@ -1,7 +1,12 @@
-What is Notepad++ ?
-===================
+# Notepad++ for Linux (preview)
 
-[![GitHub release](https://img.shields.io/github/release/notepad-plus-plus/notepad-plus-plus.svg)](../../releases/latest)&nbsp;&nbsp;&nbsp;&nbsp;[![Build Status](https://img.shields.io/github/actions/workflow/status/notepad-plus-plus/notepad-plus-plus/CI_build.yml)](https://github.com/notepad-plus-plus/notepad-plus-plus/actions/workflows/CI_build.yml)
+This fork is developing an unofficial native Linux port of Notepad++. The Rust core handles file I/O, text encodings and search. The C++ interface uses Qt 6 and Scintilla, with Lexilla for syntax highlighting. The port follows the menus, keyboard shortcuts and translations of the original Windows editor.
+
+Linux development takes place on the `linux-port` branch in `linux-preview/`. To try the editor, run `./linux-preview/run.sh --demo` from the repository root. [Build and usage guide (Russian)](linux-preview/README.md) · [Porting status (Russian)](linux-preview/PORTING.md) · [Upstream Notepad++](https://github.com/notepad-plus-plus/notepad-plus-plus)
+
+## About the upstream Windows editor
+
+[![GitHub release](https://img.shields.io/github/release/notepad-plus-plus/notepad-plus-plus.svg)](https://github.com/notepad-plus-plus/notepad-plus-plus/releases/latest)&nbsp;&nbsp;&nbsp;&nbsp;[![Build Status](https://img.shields.io/github/actions/workflow/status/notepad-plus-plus/notepad-plus-plus/CI_build.yml)](https://github.com/notepad-plus-plus/notepad-plus-plus/actions/workflows/CI_build.yml)
 &nbsp;&nbsp;&nbsp;&nbsp;[![Join the discussions at https://community.notepad-plus-plus.org/](https://notepad-plus-plus.org/assets/images/NppCommunityBadge.svg)](https://community.notepad-plus-plus.org/)
 
 Notepad++ is a free (free as in both "free speech" and "free beer") source code
