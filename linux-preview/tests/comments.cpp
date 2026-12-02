@@ -202,6 +202,33 @@ void cppStreamComments(QMainWindow &window, ScintillaEditBase &page)
 	reset(page, "/* a */ /* b */");
 	select(page, 0, page.send(SCI_GETLENGTH));
 	converted(window, page, IDM_EDIT_STREAM_UNCOMMENT, "a b");
+
+	// Crossed markers (an end before the start inside the selection) are not a pair:
+	// the command leaves every byte, the dirty flag and the undo state untouched.
+	reset(page, "AA */ DONE /* KEEP-TAIL");
+	select(page, 0, page.send(SCI_GETLENGTH));
+	converted(window, page, IDM_EDIT_STREAM_UNCOMMENT, "AA */ DONE /* KEEP-TAIL");
+	// Lone markers and markers at the very document edges are not pairs either.
+	reset(page, "xx /* unfinished");
+	select(page, 0, page.send(SCI_GETLENGTH));
+	converted(window, page, IDM_EDIT_STREAM_UNCOMMENT, "xx /* unfinished");
+	reset(page, "finished */ xx");
+	select(page, 0, page.send(SCI_GETLENGTH));
+	converted(window, page, IDM_EDIT_STREAM_UNCOMMENT, "finished */ xx");
+	reset(page, "*/ x /*");
+	select(page, 0, page.send(SCI_GETLENGTH));
+	converted(window, page, IDM_EDIT_STREAM_UNCOMMENT, "*/ x /*");
+	reset(page, "int a = 1; /*");
+	select(page, 0, page.send(SCI_GETLENGTH));
+	converted(window, page, IDM_EDIT_STREAM_UNCOMMENT, "int a = 1; /*");
+	// A stray end before a valid pair does not corrupt it: only the real pair is peeled.
+	reset(page, "AA */ x /* ok */ y");
+	select(page, 0, page.send(SCI_GETLENGTH));
+	converted(window, page, IDM_EDIT_STREAM_UNCOMMENT, "AA */ x ok y");
+	// A stray start after a valid pair does not stop it either.
+	reset(page, "/* ok */ x /*");
+	select(page, 0, page.send(SCI_GETLENGTH));
+	converted(window, page, IDM_EDIT_STREAM_UNCOMMENT, "ok x /*");
 	reset(page, "/* x */");
 	select(page, 0, 7);
 	converted(window, page, IDM_EDIT_STREAM_UNCOMMENT, "x");

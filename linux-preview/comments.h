@@ -425,8 +425,11 @@ inline bool undoStreamComment(ScintillaEditBase &editor, const Symbols &symbols,
 				&& (endBeforeE != -1 && endBeforeE > selectionStart))
 			{
 				// If there are more than one stream-comment within the selection, take the first one after selectionStart!
+				// endAfterS is only the first end delimiter after selectionStart and may sit before
+				// this start (crossed or lone markers); the closing delimiter must follow the opening
+				// one, so look it up again strictly after it.
 				posStartComment = startAfterS;
-				posEndComment = endAfterS;
+				posEndComment = search(editor, endComment, posStartComment + startLength, docLength);
 			}
 			// Finally, if there is no stream-comment, return
 			else
@@ -434,6 +437,17 @@ inline bool undoStreamComment(ScintillaEditBase &editor, const Symbols &symbols,
 				editor.send(SCI_ENDUNDOACTION);
 				return result;
 			}
+		}
+
+		// Only a real pair in forward order, non-overlapping, within the document, whose bytes
+		// still are the two chosen markers, may be removed; anything else is left untouched.
+		if (posEndComment < posStartComment + startLength
+			|| posEndComment + endLength > docLength
+			|| rangeBytes(editor, posStartComment, posStartComment + startLength) != startComment
+			|| rangeBytes(editor, posEndComment, posEndComment + endLength) != endComment)
+		{
+			editor.send(SCI_ENDUNDOACTION);
+			return result;
 		}
 
 		// Ok, there are valid start-comment and valid end-comment around the caret-position.
