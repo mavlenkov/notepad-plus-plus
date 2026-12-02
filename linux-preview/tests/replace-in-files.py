@@ -110,6 +110,47 @@ def exercise(root, env):
     assert changed == 1 and unchanged == 1, (changed, unchanged)
     print("PASS Cancel during replacement keeps the completed file and leaves the pending file unchanged", flush=True)
 
+    exercise_stale(root, env)
+    exercise_responsive(root, env)
+
+
+def exercise_stale(root, env):
+    # An externally modified open document: no matches means no write and no conflict
+    # warning at all, while a real replacement must yield to the newer disk version.
+    for mode in ("stale-nomatch", "stale-match", "disguised"):
+        profile = Profile(root / mode, env)
+        profile.env["NPP_UI_LANGUAGE"] = "english"
+        folder = profile.directory / "targets"
+        folder.mkdir()
+        document = folder / "document.txt"
+        document.write_bytes(b"alpha HIT\n")
+        settings = Path(profile.env["XDG_CONFIG_HOME"]) / "notepad-plus-plus/linux-preview.ini"
+        settings.parent.mkdir(exist_ok=True)
+        settings.write_text("[File]\nAuto-detection=no\n")
+        profile.run(f"replace-files-{mode}", "-nosession", str(document))
+        if mode == "disguised":
+            assert document.read_bytes() == b"alpha HIT\x21"
+        else:
+            assert document.read_bytes() == b"EXTERNAL EDIT TO KEEP\nalpha HIT\n"
+    print("PASS stale open documents: no false conflict without matches, external version kept with matches, "
+          "same-size same-timestamp substitution detected", flush=True)
+
+
+def exercise_responsive(root, env):
+    profile = Profile(root / "responsive", env)
+    profile.env["NPP_UI_LANGUAGE"] = "english"
+    folder = profile.directory / "БольшиеФайлы"
+    folder.mkdir()
+    chunk = bytes(range(256)) * 4096
+    with (folder / "большой.bin").open("wb") as large:
+        for _ in range(64):
+            large.write(chunk)
+    assert (folder / "большой.bin").stat().st_size == 64 * 1024 * 1024
+    before = (folder / "большой.bin").read_bytes()
+    profile.run("replace-files-responsive", "-nosession")
+    assert (folder / "большой.bin").read_bytes() == before
+    print("PASS responsive: 64 MiB read and hash stay off the interface thread, Cancel during the read, bytes intact", flush=True)
+
 
 if __name__ == "__main__":
     main(exercise, Path(__file__).with_suffix(".cpp"), work / "replace-files-check")

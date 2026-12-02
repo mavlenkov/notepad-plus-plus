@@ -26,6 +26,7 @@
 #include <QTimer>
 #include <atomic>
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <cstdio>
 
 namespace {
@@ -300,6 +301,129 @@ void cancelReplacement(QMainWindow &w, ScintillaEditBase &editor)
 	check(!editor.send(SCI_GETMODIFY), "an unrelated empty editor is not modified");
 }
 
+// Drive replacement over an externally modified open document. With no matches neither
+// a write nor a conflict warning may happen; with a match the newer disk version wins.
+void staleOpenDocument(QMainWindow &w, ScintillaEditBase &editor, bool matches)
+{
+	check(contents(editor) == "alpha HIT\n", "open tab holds the original bytes");
+	{
+		QFile changed(absolute(QStringLiteral("targets/document.txt")));
+		check(changed.open(QIODevice::WriteOnly | QIODevice::Truncate), "external edit opens");
+		changed.write("EXTERNAL EDIT TO KEEP\nalpha HIT\n");
+	}
+	Replace r(shortcut(w, editor));
+	const auto folder = absolute(QStringLiteral("targets"));
+	bool warned = false, confirmed = false;
+	QTimer watcher;
+	QObject::connect(&watcher, &QTimer::timeout, [&] {
+		auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+		if (!box)
+			return;
+		if (box->objectName() == "replaceInFilesConfirm")
+		{
+			confirmed = true;
+			box->button(QMessageBox::Ok)->click();
+		}
+		else if (box->standardButtons() == QMessageBox::Ok)
+		{
+			warned = true;
+			check(box->informativeText().contains(QStringLiteral("document.txt")), "warning names the conflicted file");
+			box->button(QMessageBox::Ok)->click();
+		}
+	});
+	watcher.start(5);
+	r.fill(matches ? QStringLiteral("HIT") : QStringLiteral("ABSENT"), QStringLiteral("NO"), "*.txt", folder);
+	r.replace.click();
+	waitUntil([&] { return confirmed && !QApplication::activeModalWidget() && !r.status.text().isEmpty(); },
+		"stale replacement flow finishes");
+	watcher.stop();
+	check(warned == matches, matches ? "a real conflict is reported when replacement would overwrite external edits"
+		: "no false conflict for a file without any replacement");
+	check(disk(QStringLiteral("targets/document.txt")) == "EXTERNAL EDIT TO KEEP\nalpha HIT\n",
+		"the newer external version is never overwritten");
+	check(contents(editor) == "alpha HIT\n", "the open buffer keeps its unmodified text");
+	check(r.status.text().contains('0'), "no replacement is counted for a conflicted or unmatched file");
+	r.find.close();
+}
+
+// Same length and the same timestamps must not disguise changed bytes: the digest binds
+// the replacement to the exact bytes it was computed from.
+void disguisedSubstitution(QMainWindow &w, ScintillaEditBase &editor)
+{
+	check(contents(editor) == "alpha HIT\n", "open tab holds the original bytes");
+	const auto target = QFile::encodeName(absolute(QStringLiteral("targets/document.txt")));
+	struct stat before {};
+	check(::stat(target.constData(), &before) == 0, "stat the original fixture");
+	{
+		// Same length, same inode, one byte different: digest, not metadata, decides.
+		QFile changed(absolute(QStringLiteral("targets/document.txt")));
+		check(changed.open(QIODevice::WriteOnly), "in-place rewrite opens");
+		changed.write("alpha HIT\x21");
+	}
+	const timespec times[2] = {before.st_mtim, before.st_mtim};
+	check(::utimensat(AT_FDCWD, target.constData(), times, 0) == 0, "restore the original timestamps");
+	Replace r(shortcut(w, editor));
+	const auto folder = absolute(QStringLiteral("targets"));
+	bool warned = false, confirmed = false;
+	QTimer watcher;
+	QObject::connect(&watcher, &QTimer::timeout, [&] {
+		auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+		if (!box)
+			return;
+		if (box->objectName() == "replaceInFilesConfirm")
+		{
+			confirmed = true;
+			box->button(QMessageBox::Ok)->click();
+		}
+		else if (box->standardButtons() == QMessageBox::Ok)
+		{
+			warned = true;
+			box->button(QMessageBox::Ok)->click();
+		}
+	});
+	watcher.start(5);
+	r.fill(QStringLiteral("HIT"), QStringLiteral("NO"), "*.txt", folder);
+	r.replace.click();
+	waitUntil([&] { return confirmed && !QApplication::activeModalWidget() && !r.status.text().isEmpty(); },
+		"disguised substitution flow finishes");
+	watcher.stop();
+	check(warned, "a same-size same-timestamp substitution is reported as a conflict");
+	check(disk(QStringLiteral("targets/document.txt")) == "alpha HIT\x21", "the disguised newer bytes are preserved");
+	check(contents(editor) == "alpha HIT\n", "the open buffer keeps its unmodified text");
+	r.find.close();
+}
+
+// A large file without matches is read and hashed off the interface thread, and Cancel
+// is processed while that read is still pending. Any GUI-thread hashing aborts the probe
+// through the QCryptographicHash interposition below.
+void responsiveLargeFile(QMainWindow &w, ScintillaEditBase &editor)
+{
+	Replace r(shortcut(w, editor));
+	const auto folder = absolute(QStringLiteral("БольшиеФайлы"));
+	r.fill(QStringLiteral("ОТСУТСТВУЕТ"), replacement, "*.bin", folder);
+	slowDirectory = QFile::encodeName(folder + '/');
+	readsUntilHold = 1;
+	bool clicked = false;
+	QTimer cancelWhenReading;
+	QObject::connect(&cancelWhenReading, &QTimer::timeout, [&] {
+		auto *progress = w.findChild<QProgressDialog *>("findFilesProgress");
+		if (clicked || !progress || !progress->isVisible() || !reading.tryAcquire())
+			return;
+		auto *button = progress->findChild<QPushButton *>();
+		check(button && button->isEnabled(), "visible cancellation action during the large read");
+		clicked = true;
+		button->click();
+	});
+	cancelWhenReading.start(10);
+	r.answer(QMessageBox::Ok, folder, "*.bin");
+	check(clicked, "cancellation is processed while the large file read is pending");
+	releaseRead.release();
+	check(disk(QStringLiteral("БольшиеФайлы/большой.bin")).size() == 64 * 1024 * 1024,
+		"the cancelled replacement leaves every byte of the large file intact");
+	check(r.status.text().isEmpty() || r.status.text().contains('0'), "a cancelled replacement writes nothing");
+	r.find.close();
+}
+
 void schedule()
 {
 	const auto stage = qgetenv("NPP_SESSION_TEST_STAGE");
@@ -325,6 +449,14 @@ void schedule()
 						cancelReplacement(*window, *static_cast<ScintillaEditBase *>(main.currentWidget()));
 					else if (stage == "replace-files-safety")
 						safetyReplacement(*window, *static_cast<ScintillaEditBase *>(main.currentWidget()));
+					else if (stage == "replace-files-stale-nomatch")
+						staleOpenDocument(*window, *static_cast<ScintillaEditBase *>(main.currentWidget()), false);
+					else if (stage == "replace-files-stale-match")
+						staleOpenDocument(*window, *static_cast<ScintillaEditBase *>(main.currentWidget()), true);
+					else if (stage == "replace-files-disguised")
+						disguisedSubstitution(*window, *static_cast<ScintillaEditBase *>(main.currentWidget()));
+					else if (stage == "replace-files-responsive")
+						responsiveLargeFile(*window, *static_cast<ScintillaEditBase *>(main.currentWidget()));
 					else
 						qFatal("Replace in Files: unknown stage %s", stage.constData());
 					check(window->close(), "normal exit after replacement checks");
@@ -347,5 +479,20 @@ extern "C" int open_read_nonblocking(const char *path)
 		check(releaseRead.tryAcquire(1, 7000), "editor responds to cancellation during pending replacement I/O");
 	}
 	return fd;
+}
+#include <QCryptographicHash>
+#include <dlfcn.h>
+// Batch replacement must never hash file contents on the interface thread. The read-time
+// digest is computed by the worker that reads the bytes, and the pre-write verification
+// runs in its own worker as well.
+bool QCryptographicHash::addData(QIODevice *io)
+{
+	using Function = bool (*)(QCryptographicHash *, QIODevice *);
+	static const auto original = reinterpret_cast<Function>(dlsym(RTLD_NEXT, "_ZN18QCryptographicHash7addDataEP9QIODevice"));
+	if (!original)
+		qFatal("missing Qt hash function");
+	if (QThread::currentThread() == qApp->thread())
+		qFatal("Replace in Files [%s]: file content is hashed on the interface thread", qgetenv("NPP_SESSION_TEST_STAGE").constData());
+	return original(this, io);
 }
 Q_COREAPP_STARTUP_FUNCTION(schedule)

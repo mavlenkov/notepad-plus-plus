@@ -125,6 +125,10 @@ struct DocumentInfo
 	unsigned char digest[32];
 	unsigned nonRoundtripEncoding;
 	bool detectedAnsi;
+	// Metadata of the read inode, captured on its descriptor after the read.
+	// Zeros when the document does not come from a file snapshot.
+	uint64_t device, inode, size;
+	int64_t mtimeSec, mtimeNsec, ctimeSec, ctimeNsec;
 };
 
 struct DocumentStats
@@ -138,10 +142,11 @@ struct FileReadOptions
 	uint32_t defaultEol;
 	int32_t ansiCodepage;
 	bool openAnsiAsUtf8;
+	bool needDigest;
 };
 FileReadOptions readOptions(int requested, const NppNewDocument::Values &defaults)
 {
-	return {requested, static_cast<uint32_t>(defaults.eolMode), NppEncodings::systemAnsi(), defaults.openAnsiAsUtf8};
+	return {requested, static_cast<uint32_t>(defaults.eolMode), NppEncodings::systemAnsi(), defaults.openAnsiAsUtf8, false};
 }
 using Load = const char *(*)(void *, const char *, FileReadOptions, DocumentInfo *);
 struct FileIdentity { uint64_t device, inode; };
@@ -3846,7 +3851,10 @@ QString PreviewWindow::replaceFiles(const FindDialog::FileRequest &request)
 	const auto needle = request.pattern.toUtf8();
 	const auto insert = request.replacement.toUtf8();
 	const auto flags = (request.flags | FindDialog::Wrap) & ~(FindDialog::InSelection | FindDialog::Backwards);
-	const auto options = readOptions(-1, NppNewDocument::settings(_preferences));
+	auto options = readOptions(-1, NppNewDocument::settings(_preferences));
+	// Batch replacement writes the files it reads, so the background loader also hashes
+	// the exact bytes it read. The hash never runs on the interface thread.
+	options.needDigest = true;
 	qsizetype processed = 0, total = 0;
 	QSet<QString> physicalTargets;
 	QString failurePath, failureReason;
@@ -3872,19 +3880,6 @@ QString PreviewWindow::replaceFiles(const FindDialog::FileRequest &request)
 		if (target.isEmpty() || physicalTargets.contains(target))
 			continue;
 		physicalTargets.insert(target);
-		QString approved;
-		if (useBuffers)
-		{
-			if (auto *existing = open.value(fileKey(path)).data())
-				approved = existing->doc->diskStamp;
-		}
-		if (approved.isEmpty())
-			approved = NppFileStatus::revision(path, disk);
-		if (!NppFileStatus::matchesRevision(path, disk, approved))
-		{
-			recordFailure(path, NppUiLanguage::port("file.changed-during-save"));
-			continue;
-		}
 		auto *page = open.isEmpty() ? nullptr : open.value(fileKey(path)).data();
 		if (page && (page->doc->userReadOnly || page->doc->diskReadOnly || page->send(SCI_GETREADONLY)))
 			continue;
@@ -3916,14 +3911,55 @@ QString PreviewWindow::replaceFiles(const FindDialog::FileRequest &request)
 		}
 		if (!replaced)
 			continue;
+		// Bind the check to the exact bytes the replacement was computed from: the buffer
+		// revision for open documents, or the inode metadata and hash captured while
+		// reading the file. The descriptor stat still names the read inode even when an
+		// atomic replacement published a different file at the same path.
+		QString approved;
+		if (page)
+			approved = page->doc->diskStamp;
+		else if (info->inode)
+		{
+			const auto stamp = QStringLiteral("%1:%2:%3:%4:%5:%6:%7").arg(info->device).arg(info->inode)
+				.arg(info->size).arg(info->mtimeSec).arg(info->mtimeNsec).arg(info->ctimeSec).arg(info->ctimeNsec);
+			const QByteArray digest(reinterpret_cast<const char *>(info->digest), sizeof(info->digest));
+			approved = NppFileStatus::stampWithDigest(stamp, digest);
+		}
+		const auto abandon = [&scratch, page] {
+			if (page)
+				scratch.send(SCI_UNDO);
+		};
+		if (approved.isEmpty())
+		{
+			recordFailure(path, NppUiLanguage::port("file.changed-during-save"));
+			abandon();
+			continue;
+		}
+		// Verifying can mean hashing the target again when metadata alone is ambiguous.
+		// Run it on a worker so the interface keeps processing input and cancellation.
+		const auto verification = awaitSearchJob(QtConcurrent::run([path, approved] {
+			auto target = NppFileStatus::inspect(path);
+			auto known = approved;
+			return std::make_pair(NppFileStatus::matchesRevision(path, target, known), known);
+		}), progress);
+		if (!verification)
+		{
+			abandon();
+			break;
+		}
+		if (!verification->first)
+		{
+			recordFailure(path, NppUiLanguage::port("file.changed-during-save"));
+			abandon();
+			continue;
+		}
 		QString saveFailure;
-		if (saveReplacedFile(scratch, page, path, *info, approved, &saveFailure))
+		if (saveReplacedFile(scratch, page, path, *info, verification->second, &saveFailure))
 			total += replaced;
 		else
 		{
 			recordFailure(path, saveFailure);
-			if (page)
-				scratch.send(SCI_UNDO);
+			abandon();
 		}
 	}
 	progress.hide();

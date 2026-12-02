@@ -48,6 +48,7 @@ struct FileReadOptions {
     default_eol: u32,
     ansi_codepage: i32,
     open_ansi_as_utf8: bool,
+    need_digest: bool,
 }
 
 impl Default for FileReadOptions {
@@ -57,6 +58,7 @@ impl Default for FileReadOptions {
             default_eol: SC_EOL_CRLF,
             ansi_codepage: -1,
             open_ansi_as_utf8: true,
+            need_digest: false,
         }
     }
 }
@@ -68,6 +70,15 @@ struct DocumentInfo {
     digest: [u8; 32],
     non_roundtrip_encoding: u32,
     detected_ansi: bool,
+    // Metadata of the read inode, captured on the same file descriptor after the
+    // read. Zeros when the document does not come from a file snapshot.
+    device: u64,
+    inode: u64,
+    size: u64,
+    mtime_sec: i64,
+    mtime_nsec: i64,
+    ctime_sec: i64,
+    ctime_nsec: i64,
 }
 
 #[repr(C)]
@@ -202,26 +213,27 @@ fn read_up_to(
 }
 
 fn read_snapshot(
-    mut file: fs::File,
+    file: &fs::File,
     size: u64,
     stop_search: Option<&dyn Fn() -> bool>,
 ) -> Result<Vec<u8>, &'static CStr> {
+    let mut reader = file;
     let mut data = Vec::new();
     if size == 0 {
         // procfs can report zero even when it has text. A regular log that grew
         // since fstat instead gets its new bytes with the next snapshot.
-        read_up_to(&mut file, 8192, &mut data, stop_search)?;
+        read_up_to(&mut reader, 8192, &mut data, stop_search)?;
         if !data.is_empty() {
             if file.metadata().map_err(read_error)?.len() != 0 {
                 return Ok(Vec::new());
             }
-            read_up_to(&mut file, u64::MAX, &mut data, stop_search)?;
+            read_up_to(&mut reader, u64::MAX, &mut data, stop_search)?;
         }
     } else {
         let capacity = usize::try_from(size).map_err(|_| c"io.read-file")?;
         data.try_reserve_exact(capacity)
             .map_err(|_| c"io.read-file")?;
-        read_up_to(&mut file, size, &mut data, stop_search)?;
+        read_up_to(&mut reader, size, &mut data, stop_search)?;
     }
     Ok(data)
 }
@@ -264,6 +276,7 @@ struct PreparedDocument {
     digest: [u8; 32],
     non_roundtrip_encoding: u32,
     detected_ansi: bool,
+    stat: Option<(u64, u64, u64, i64, i64, i64, i64)>,
 }
 
 impl PreparedDocument {
@@ -305,6 +318,7 @@ impl PreparedDocument {
             digest,
             non_roundtrip_encoding: if ambiguous { encoding.0 } else { 0 },
             detected_ansi,
+            stat: None,
         })
     }
 
@@ -314,32 +328,58 @@ impl PreparedDocument {
         options: FileReadOptions,
         stop_search: Option<&dyn Fn() -> bool>,
     ) -> Result<Self, &'static CStr> {
-        let data = read_snapshot(file, size, stop_search)?;
+        let data = read_snapshot(&file, size, stop_search)?;
+        // The descriptor still names the inode that was read even when an atomic
+        // replacement already published a different file at the same path.
+        let stat = file.metadata().ok().map(|m| {
+            (
+                m.dev(),
+                m.ino(),
+                m.len(),
+                m.mtime(),
+                m.mtime_nsec(),
+                m.ctime(),
+                m.ctime_nsec(),
+            )
+        });
         if stop_search.is_some_and(|stop| stop()) {
             return Err(c"io.read-file");
         }
-        // Only editable documents and monitored snapshots need an on-disk revision.
-        let digest = if stop_search.is_some() {
+        // Editable documents, monitored snapshots and batch replacements need an
+        // on-disk revision. The hash runs on this worker thread over the exact
+        // bytes that were read, so the interface never blocks on it.
+        let digest = if stop_search.is_some() && !options.need_digest {
             [0; 32]
         } else {
             file_digest(&[], &data)
         };
-        Self::decode_requested(
+        let mut decoded = Self::decode_requested(
             data,
             digest,
             options,
             |raw| unsafe { declared_legacy_encoding(path.as_ptr(), raw.as_ptr(), raw.len()) },
             |raw| unsafe { detect_legacy_encoding(raw.as_ptr(), raw.len()) },
-        )
+        )?;
+        decoded.stat = stat;
+        Ok(decoded)
     }
 
     fn info(&self) -> DocumentInfo {
+        let (device, inode, size, mtime_sec, mtime_nsec, ctime_sec, ctime_nsec) =
+            self.stat.unwrap_or_default();
         DocumentInfo {
             endings: self.eol.1.as_ptr(),
             encoding: self.encoding,
             digest: self.digest,
             non_roundtrip_encoding: self.non_roundtrip_encoding,
             detected_ansi: self.detected_ansi,
+            device,
+            inode,
+            size,
+            mtime_sec,
+            mtime_nsec,
+            ctime_sec,
+            ctime_nsec,
         }
     }
 
@@ -509,6 +549,13 @@ extern "C" fn restore_document(
         digest: [0; 32],
         non_roundtrip_encoding: 0,
         detected_ansi: false,
+        device: 0,
+        inode: 0,
+        size: 0,
+        mtime_sec: 0,
+        mtime_nsec: 0,
+        ctime_sec: 0,
+        ctime_nsec: 0,
     };
     install_text(view, text, eol, restored, info)
 }
@@ -721,7 +768,7 @@ mod tests {
             .unwrap()
             .read_exact(&mut prefix)
             .unwrap();
-        let read = |length| read_snapshot(fs::File::open(&path).unwrap(), length, None).unwrap();
+        let read = |length| read_snapshot(&fs::File::open(&path).unwrap(), length, None).unwrap();
         assert_eq!(read(prefix.len() as u64), prefix);
         assert!(read(0).is_empty());
     }
@@ -732,7 +779,7 @@ mod tests {
         let file = fs::File::open(path).unwrap();
         let size = file.metadata().unwrap().len();
         assert_eq!(size, 0);
-        let bytes = read_snapshot(file, size, None).unwrap();
+        let bytes = read_snapshot(&file, size, None).unwrap();
         assert!(!bytes.is_empty());
         assert_eq!(bytes, fs::read(path).unwrap());
     }
