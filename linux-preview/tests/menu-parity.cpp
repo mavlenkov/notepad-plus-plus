@@ -5,10 +5,16 @@
 #include <QTimer>
 #include <cstdio>
 
-// Dump the real runtime menu: numeric id, depth, path, label, shortcut, enabled state.
-// Rows go to stdout as id|depth|path|label|shortcut|enabled for tests/menu-parity.py.
+// Dump the real runtime menu: numeric id, depth, path, label (with the legend
+// part after '\t' kept, tabs escaped), ALL shortcuts in portable form joined
+// by ';', enabled state. Rows go to stdout for tests/menu-parity.py.
 namespace
 {
+QString escape(QString text)
+{
+	return text.replace('\\', "\\\\").replace('\t', "\\t").replace('|', "\\p").replace('\n', "\\n");
+}
+
 void dump(QWidget *menu, const QString &path, int depth)
 {
 	for (auto *action : menu->actions())
@@ -17,12 +23,16 @@ void dump(QWidget *menu, const QString &path, int depth)
 			continue;
 		auto *sub = action->menu();
 		const auto id = action->data().toInt();
-		const auto label = action->text().section('\t', 0, 0);
-		std::printf("%d|%d|%s|%s|%s|%d\n", id, depth,
-			path.toUtf8().constData(), label.toUtf8().constData(),
-			action->shortcut().toString().toUtf8().constData(), action->isEnabled() ? 1 : 0);
+		QStringList keys;
+		for (const auto &sequence : action->shortcuts())
+			keys << sequence.toString(QKeySequence::PortableText);
+		const auto label = action->text();
+		std::printf("%d|%d|%s|%s|%s|%d|%d\n", id, depth,
+			path.toUtf8().constData(), escape(label).toUtf8().constData(),
+			keys.join(';').toUtf8().constData(), action->isEnabled() ? 1 : 0,
+			action->isVisible() ? 1 : 0);
 		if (sub)
-			dump(sub, path.isEmpty() ? label : path + QStringLiteral(" › ") + label, depth + 1);
+			dump(sub, path.isEmpty() ? label.section('\t', 0, 0) : path + QStringLiteral(" › ") + label.section('\t', 0, 0), depth + 1);
 	}
 }
 
