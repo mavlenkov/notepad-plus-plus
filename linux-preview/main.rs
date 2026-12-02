@@ -319,20 +319,26 @@ extern "C" fn preview_track_edit(
     if document == 0 || position < 0 || length < 0 {
         return;
     }
-    // Shared documents notify every view of the same edit. Genuine repeated
-    // edits arrive from one view, so only an immediate repeat from a DIFFERENT
-    // view is a duplicate notification rather than a real second edit.
-    static LAST: OnceLock<Mutex<(isize, isize, isize, isize, bool)>> = OnceLock::new();
-    let last = LAST.get_or_init(|| Mutex::new((0, 0, -1, -1, false)));
-    if let Ok(mut previous) = last.lock() {
-        let duplicate = previous.0 == document
-            && previous.2 == position
-            && previous.3 == length
-            && previous.4 == inserted
-            && previous.1 != view
-            && previous.1 != 0;
-        *previous = (document, view, position, length, inserted);
-        if duplicate {
+    // A document shared between the two views reports every edit once per
+    // view, always through all of them. Exactly-once processing therefore
+    // needs no content heuristics: elect one responsible view per document and
+    // forward only its copies. The election is validated live - a responsible
+    // view whose document pointer no longer matches (tab closed or document
+    // moved away) is replaced by the current notifier - so it survives tab
+    // drags and closes regardless of which area the user edits in.
+    static RESPONSIBLE: OnceLock<Mutex<HashMap<isize, isize>>> = OnceLock::new();
+    let responsible = RESPONSIBLE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(mut elected) = responsible.lock() {
+        let mut serve = *elected.get(&document).unwrap_or(&0);
+        if serve != view {
+            let still = serve != 0
+                && unsafe { send_message(serve as View, SCI_GETDOCPOINTER, 0, 0) } == document;
+            if !still {
+                serve = view;
+                elected.insert(document, view);
+            }
+        }
+        if serve != view {
             return;
         }
     }
@@ -368,13 +374,14 @@ extern "C" fn preview_track_edit(
         }
     } else if pos + len <= tags.len() {
         let segment: Vec<u16> = tags.drain(pos..pos + len).collect();
-        if segment.iter().any(|&tag| tag != 0) {
-            entry.deleted.push((pos, len, segment));
-            // Scintilla keeps effectively unlimited undo depth; cap memory, not
-            // user-visible depth: far more steps than any undo session reaches.
-            if entry.deleted.len() > 8192 {
-                entry.deleted.remove(0);
-            }
+        // Canonical (all-zero) deletions are remembered too: undoing the
+        // deletion of retyped text must consume its own history entry instead
+        // of resurrecting the tag of some older look-alike deletion.
+        entry.deleted.push((pos, len, segment));
+        // Scintilla keeps effectively unlimited undo depth; cap memory, not
+        // user-visible depth: far more steps than any undo session reaches.
+        if entry.deleted.len() > 8192 {
+            entry.deleted.remove(0);
         }
     }
 }
@@ -434,9 +441,9 @@ extern "C" fn preview_export_spellings(document: isize, length: *mut usize) -> *
             .filter(|&(_, &tag)| tag != 0)
             .map(|(pos, &tag)| (pos as u32, tag))
             .collect();
-        if nonzero.is_empty() {
-            return None;
-        }
+        // An explicitly empty set is a meaningful answer - every ambiguous
+        // character was edited away and canonical encoding is exact - and must
+        // not collapse into the "no data" of an untracked document.
         let mut out = Vec::with_capacity(8 + nonzero.len() * 6);
         out.extend_from_slice(b"NPS1");
         out.extend_from_slice(&(nonzero.len() as u32).to_le_bytes());
@@ -913,15 +920,12 @@ extern "C" fn save_document(
     let mut unprovable = false;
     if let Some((page, tags, reference)) = snapshot {
         if page == info.encoding.0 {
-            // A document edited back to its initial content saves the initial
-            // bytes exactly, regardless of the edit history.
-            if let Ok((initial, _)) = legacy::decode(info.encoding.0, &reference)
-                && initial == source
-            {
-                spelled = Some(Ok(reference.clone()));
-            }
-            if spelled.is_none()
-                && let Some(tags) = tags
+            // The tags are authoritative even when the text coincides with
+            // the initial content: a manual retype of the same Unicode text is
+            // new canonical input, not the original bytes. Only undo-restored
+            // spellings bring the original bytes back, so undo-then-save still
+            // reproduces the initial file exactly.
+            if let Some(tags) = tags
             {
                 match legacy::encode_tagged(info.encoding.0, text, &tags) {
                     Ok(Some(bytes)) => spelled = Some(Ok(bytes)),
