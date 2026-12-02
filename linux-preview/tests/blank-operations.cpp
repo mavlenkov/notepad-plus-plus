@@ -216,10 +216,62 @@ void tabsSpaces(QMainWindow &window, ScintillaEditBase &page)
 	expectText(page, "\ta\n\tb", IDM_EDIT_TAB2SW);
 	check(!page.send(SCI_CANUNDO), "rectangular tab conversion must be a no-op");
 
+	// NUL bytes and the payload after them survive in both directions: only whitespace spans change.
+	const auto nulInput = QByteArray::fromHex("410942005041594c4f41442df09f98800d0ad0b6095a");
+	check(nulInput.size() == 22 && nulInput.indexOf('\x00') == 3 && nulInput.mid(12, 4) == QByteArray::fromHex("f09f9880"),
+		"the NUL fixture is complete: the emoji marker follows the NUL byte");
+	reset(page, nulInput, SC_EOL_CRLF);
+	converted(window, page, IDM_EDIT_TAB2SW, QByteArray::fromHex("4120202042005041594c4f41442df09f98800d0ad0b62020205a"));
+	converted(window, page, IDM_EDIT_SW2TAB_ALL, nulInput);
+
 	// A selection over part of the lines converts only the expanded line range.
 	reset(page, "\tone\n\ttwo\n\tthree");
 	page.send(SCI_SETSEL, 2, 8); // inside line 0 to inside line 1
 	converted(window, page, IDM_EDIT_TAB2SW, "    one\n    two\n\tthree");
+}
+
+void legacyEncodings(QMainWindow &window, QTabWidget &tabs)
+{
+	struct Case { int tab, encoding; const char *path; QByteArray original, converted; };
+	const Case cases[]{
+		// Shift-JIS: eeef and fa40 are two spellings of one character, with tabs on both sides.
+		// Width 4: tab at column 0 -> 4 spaces, at column 5 -> 3 spaces, at column 9 -> 3 spaces.
+		{2, IDM_FORMAT_SHIFT_JIS, "cp932.txt",
+			QByteArray::fromHex("09eeef09fa40090d0a"), QByteArray::fromHex("20202020eeef202020fa402020200d0a")},
+		// Big5: a2a4 and f9f9 are the alternative and canonical spellings of the same character.
+		{3, IDM_FORMAT_BIG5, "cp950.txt",
+			QByteArray::fromHex("09a2a409f9f9090d0a"), QByteArray::fromHex("20202020a2a4202020f9f92020200d0a")},
+	};
+	for (const auto &test : cases)
+	{
+		tabs.setCurrentIndex(test.tab);
+		auto *page = qobject_cast<ScintillaEditBase *>(tabs.currentWidget());
+		check(page, "legacy encoding tab");
+		command(window, test.encoding); // rereads the file as the chosen encoding
+		page->send(SCI_SETTABWIDTH, 4);
+		command(window, IDM_EDIT_TAB2SW);
+		check(page->send(SCI_CANUNDO), "tab conversion undoable");
+		page->send(SCI_UNDO);
+		check(page->send(SCI_CANREDO), "undo of the conversion offers redo");
+		page->send(SCI_REDO);
+		command(window, IDM_FILE_SAVE);
+		QFile disk(test.path);
+		check(disk.open(QIODevice::ReadOnly), "legacy fixture readable");
+		const auto written = disk.readAll();
+		disk.close();
+		if (written != test.converted)
+			qFatal("Legacy encoding %d wrote %s, expected %s", test.encoding,
+				written.toHex().constData(), test.converted.toHex().constData());
+		// Both directions on the same file: spaces back to tabs, byte-exact again.
+		command(window, IDM_EDIT_SW2TAB_ALL);
+		page->send(SCI_UNDO);
+		page->send(SCI_REDO);
+		command(window, IDM_FILE_SAVE);
+		check(disk.open(QIODevice::ReadOnly) && disk.readAll() == test.original,
+			"spaces-to-tabs round trip restores the exact original legacy bytes");
+		disk.close();
+	}
+	tabs.setCurrentIndex(0);
 }
 
 void cloneAndReadOnly(QMainWindow &window, ScintillaEditBase &page)
@@ -275,7 +327,7 @@ void verify()
 			window = main;
 	check(window, "real preview window");
 	auto *tabs = window->findChild<QTabWidget *>("mainDocumentTabs");
-	check(tabs && tabs->count() == 2, "documents.sh opened both isolated test documents");
+	check(tabs && tabs->count() == 4, "documents.sh opened the isolated test documents");
 	tabs->setCurrentIndex(0);
 	auto *page = qobject_cast<ScintillaEditBase *>(tabs->currentWidget());
 	check(page, "real document page");
@@ -284,8 +336,9 @@ void verify()
 	eolJoin(*window, *page);
 	tabsSpaces(*window, *page);
 	diskIntact(*window, *page);
+	legacyEncodings(*window, *tabs);
 	cloneAndReadOnly(*window, *page);
-	std::puts("PASS 8 blank operations through the real menu: exact upstream-derived bytes, selections, CRLF, tab widths, UTF-8 columns, Undo/Redo, clone, read-only, disk intact");
+	std::puts("PASS 8 blank operations through the real menu: exact upstream-derived bytes, NUL payload, CP932/CP950 spellings byte-exact after Undo/Redo and Save, selections, CRLF, tab widths, UTF-8 columns, Undo/Redo, clone, read-only, disk intact");
 	qApp->quit();
 }
 void schedule() { QTimer::singleShot(0, verify); }

@@ -338,8 +338,55 @@ inline void wsTabConvert(ScintillaEditBase &editor, SpaceTab whichWay)
 
 		if (changeDataLineCount)
 		{
-			editor.send(SCI_SETTARGETRANGE, lineStart, lineEnd);
-			editor.sends(SCI_REPLACETARGET, -1, destination.constData());
+			// The conversion only rewrites whitespace: every other byte must keep its exact
+			// original spelling (NUL bytes, ambiguous multibyte characters of CP932/CP950).
+			// Aligning both lines on their non-whitespace anchors yields the minimal edit
+			// spans, so unchanged characters are never deleted and re-entered.
+			struct Span { sptr_t offset, length; QByteArray replacement; };
+			std::vector<Span> spans;
+			auto whitespace = [](char ch) { return ch == ' ' || ch == '\t'; };
+			QByteArray bodyAnchors, destAnchors;
+			for (char ch : body)
+				if (!whitespace(ch))
+					bodyAnchors += ch;
+			for (char ch : destination)
+				if (!whitespace(ch))
+					destAnchors += ch;
+			if (bodyAnchors == destAnchors)
+			{
+				sptr_t bodyPos = 0, destPos = 0, bodyAt = 0, destAt = 0;
+				auto region = [&](sptr_t bodyEnd, sptr_t destEnd) {
+					const auto replacement = destination.mid(destPos, destEnd - destPos);
+					if (body.mid(bodyPos, bodyEnd - bodyPos) != replacement)
+						spans.push_back({bodyPos, bodyEnd - bodyPos, replacement});
+					bodyPos = bodyEnd;
+					destPos = destEnd;
+				};
+				while (bodyAt < body.size() && destAt < destination.size())
+				{
+					while (bodyAt < body.size() && whitespace(body[bodyAt]))
+						++bodyAt;
+					while (destAt < destination.size() && whitespace(destination[destAt]))
+						++destAt;
+					if (bodyAt >= body.size() || destAt >= destination.size())
+						break;
+					region(bodyAt, destAt);
+					++bodyAt;
+					++destAt;
+					++bodyPos;
+					++destPos;
+				}
+				region(body.size(), destination.size());
+			}
+			else // cannot happen by construction: fall back to the upstream whole-line replace
+				spans.push_back({0, body.size(), destination});
+
+			// Apply backwards inside the line so the earlier offsets stay valid.
+			for (auto span = spans.rbegin(); span != spans.rend(); ++span)
+			{
+				editor.send(SCI_SETTARGETRANGE, lineStart + span->offset, lineStart + span->offset + span->length);
+				editor.sends(SCI_REPLACETARGET, span->replacement.size(), span->replacement.constData());
+			}
 		}
 	}
 
