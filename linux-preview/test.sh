@@ -71,3 +71,4 @@ python3 "$preview/tests/split-views.py"
 for suite in edit-commands bookmarks recent-files toolbar test-languages view-options search-results editor-status folding session-file session-store tab-preferences editor-splitter; do
     bash "$preview/tests/$suite.sh"
 done
+python3 -B "$preview/tests/packaging.py"

@@ -35,9 +35,11 @@ class Profile:
         (directory / clean).write_bytes(b"external line one\nline two\n")
         (directory / edited).write_bytes(original)
 
+    binary = work / "npp-linux-preview"
+
     def run(self, stage, *paths):
         env = dict(self.env, NPP_SESSION_TEST_STAGE=stage)
-        with subprocess.Popen([work / "npp-linux-preview", *paths], env=env, cwd=self.directory) as app:
+        with subprocess.Popen([self.binary, *paths], env=env, cwd=self.directory) as app:
             try:
                 if stage == "edit-crash":
                     deadline = time.monotonic() + 25
@@ -222,7 +224,9 @@ def exercise(root, env):
     print("PASS disabled snapshots ask before exit, cancel keeps edits, remember-only restores paths, disabling session memory clears prior drafts")
 
 
-def main(exercise=exercise, probe_source=preview / "tests/sessions.cpp", scratch=work):
+def main(exercise=exercise, probe_source=preview / "tests/sessions.cpp", scratch=work, binary=None):
+    if binary is not None:
+        Profile.binary = Path(binary)
     scratch.mkdir(parents=True, exist_ok=True)
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     with tempfile.TemporaryDirectory(prefix="sessions-", dir=scratch) as temp:
