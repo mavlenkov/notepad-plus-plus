@@ -4,11 +4,11 @@
 
 | Счётчик | Единиц |
 | --- | ---: |
-| есть ссылка в тесте (не доказательство поведения) | 191 |
+| есть ссылка в тесте (не доказательство поведения) | 196 |
 | ссылка в логике порта, тест не именует | 86 |
 | динамическое семейство | 0 |
 | согласованное отложенное поведение первого выпуска | 2 |
-| пробел: нет обработчика | 90 |
+| пробел: нет обработчика | 85 |
 | **всего** | **369** |
 
 «Есть ссылка в тесте» — текстовое совпадение id в сценарном тесте: связь, а не доказательство поведения. Структурные проверки присутствия/порядка (toolbar.cpp) и сама эта сверка из доказательств исключены. Настоящие пользовательские проверки по группам — в разделе «Поведенческие доказательства по группам» ниже.
@@ -33,7 +33,7 @@
 | IDM_CONFUPDATERPROXY | &? | Set Updater Proxy... | настройка proxy встроенного обновлятора — отложена вместе с WinGUp |
 | IDM_UPDATE_NPP | &? | Update Notepad++ | встроенная проверка обновлений WinGUp отложена решением пользователя; согласованный путь — установка нового пакета в тот же префикс (tests/upgrade.py) |
 
-## Открытые пробелы без обработчика (93 команд, семейства учтены выше)
+## Открытые пробелы без обработчика (88 команд, семейства учтены выше)
 
 | Команда | Меню | Строка ресурса | Сочетание по умолчанию |
 | --- | --- | --- | --- |
@@ -62,11 +62,6 @@
 | IDM_EDIT_PASTE_BINARY | &Edit › &Paste Special | Paste Binary Content |  |
 | IDM_EDIT_PASTE_AS_HTML | &Edit › &Paste Special | Paste HTML Content |  |
 | IDM_EDIT_PASTE_AS_RTF | &Edit › &Paste Special | Paste RTF Content |  |
-| IDM_EDIT_STREAM_COMMENT | &Edit › Co&mment/Uncomment | Block Comment | Ctrl+Shift+Q |
-| IDM_EDIT_STREAM_UNCOMMENT | &Edit › Co&mment/Uncomment | Block Uncomment |  |
-| IDM_EDIT_BLOCK_COMMENT_SET | &Edit › Co&mment/Uncomment | Single Line Comment | Ctrl+K |
-| IDM_EDIT_BLOCK_UNCOMMENT | &Edit › Co&mment/Uncomment | Single Line Uncomment | Ctrl+Shift+K |
-| IDM_EDIT_BLOCK_COMMENT | &Edit › Co&mment/Uncomment | Toggle Single Line Comment | Ctrl+Q |
 | IDM_EDIT_COPY_ALL_PATHS | &Edit › Cop&y to Clipboard | Copy All File Paths |  |
 | IDM_EDIT_COPY_ALL_NAMES | &Edit › Cop&y to Clipboard | Copy All Filenames |  |
 | IDM_EDIT_INSERT_DATETIME_CUSTOMIZED | &Edit › Insert | Date Time (customized) |  |
@@ -237,7 +232,7 @@
 | Группа | Сценарии |
 | --- | --- |
 | Файл: открытие/сохранение/сессии | documents.cpp, sessions.py, absent-files.py — открытие, правка, сохранение по байтам, авария и восстановление черновиков |
-| Правка строк/пробелы/сортировка | line-sort.cpp (16 команд на эталонах), blank-operations.cpp (8 команд, ожидания выведены из обработчиков оригинала), column-editor.cpp, edit-commands.cpp |
+| Правка строк/пробелы/сортировка | line-sort.cpp (16 команд на эталонах), blank-operations.cpp (8 команд, ожидания выведены из обработчиков оригинала), comments.cpp (5 команд по langs.model.xml), column-editor.cpp, edit-commands.cpp |
 | Буфер обмена | clipboard-history.cpp — история и вставка из панели |
 | Поиск и замена | find-in-files.py, replace-in-files.py, mark-dialog.cpp, mark-styles.cpp — включая пакетную замену с отменой |
 | Кодировки и концы строк | encodings.cpp, file-language.cpp, sessions.py (CP932/CP950 по байтам), documents.cpp (EOL) |

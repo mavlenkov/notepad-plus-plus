@@ -254,6 +254,7 @@ def generate():
                     words.append((first_style+offset, item))
         definitions.append((command, lang_types[lang], literal(canonical[command]), literal(key), literal(description), literal(lexer),
                             literal(language.get("ext","")), literal(chars),
+                            literal(language.get("commentLine","")), literal(language.get("commentStart","")), literal(language.get("commentEnd","")),
                             styles.add(merge_styles(light,names)), styles.add(merge_styles(dark,names)),
                             keywords.add(words), substyles.add(alloc),
                             properties.add((literal(k),literal(v)) for k,v in props.items()), fills.add((style,) for style in eol)))

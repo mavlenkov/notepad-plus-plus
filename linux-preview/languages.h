@@ -48,6 +48,7 @@ struct Definition
 {
 	int command, langType;
 	const char *label, *name, *description, *lexer, *extensions, *wordChars;
+	const char *commentLine, *commentStart, *commentEnd;
 	Range lightStyles, darkStyles, keywords, substyles, settings, eol;
 };
 

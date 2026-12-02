@@ -229,7 +229,7 @@ DEFERRED = {
 # the group end to end. Groups absent here have NO such proof and the report says so.
 GROUP_EVIDENCE = [
     ("Файл: открытие/сохранение/сессии", "documents.cpp, sessions.py, absent-files.py — открытие, правка, сохранение по байтам, авария и восстановление черновиков"),
-    ("Правка строк/пробелы/сортировка", "line-sort.cpp (16 команд на эталонах), blank-operations.cpp (8 команд, ожидания выведены из обработчиков оригинала), column-editor.cpp, edit-commands.cpp"),
+    ("Правка строк/пробелы/сортировка", "line-sort.cpp (16 команд на эталонах), blank-operations.cpp (8 команд, ожидания выведены из обработчиков оригинала), comments.cpp (5 команд по langs.model.xml), column-editor.cpp, edit-commands.cpp"),
     ("Буфер обмена", "clipboard-history.cpp — история и вставка из панели"),
     ("Поиск и замена", "find-in-files.py, replace-in-files.py, mark-dialog.cpp, mark-styles.cpp — включая пакетную замену с отменой"),
     ("Кодировки и концы строк", "encodings.cpp, file-language.cpp, sessions.py (CP932/CP950 по байтам), documents.cpp (EOL)"),
