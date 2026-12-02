@@ -7,7 +7,8 @@
 | есть ссылка в тесте (не доказательство поведения) | 183 |
 | ссылка в логике порта, тест не именует | 86 |
 | динамическое семейство | 0 |
-| пробел: нет обработчика | 100 |
+| согласованное отложенное поведение первого выпуска | 2 |
+| пробел: нет обработчика | 98 |
 | **всего** | **369** |
 
 «Есть ссылка в тесте» — текстовое совпадение id в сценарном тесте: связь, а не доказательство поведения. Структурные проверки присутствия/порядка (toolbar.cpp) и сама эта сверка из доказательств исключены. Настоящие пользовательские проверки по группам — в разделе «Поведенческие доказательства по группам» ниже.
@@ -23,7 +24,16 @@
 
 Образец оригинала — CONTEXTMENU_XML_CONTENT (NppConstants.h): команды Edit по именам (Cut, Copy, Paste, Delete, Select all, Begin/End Select, Begin/End Select in Column Mode, UPPERCASE, lowercase, Open File, Search on Internet, Toggle Single Line Comment, Block Comment, Block Uncomment, Hide lines) и числовые id семейства стилей токенов Mark: IDM_SEARCH_CLEARALLMARKS, IDM_SEARCH_MARKALLEXT1, IDM_SEARCH_MARKALLEXT2, IDM_SEARCH_MARKALLEXT3, IDM_SEARCH_MARKALLEXT4, IDM_SEARCH_MARKALLEXT5, IDM_SEARCH_MARKONEEXT1, IDM_SEARCH_MARKONEEXT2, IDM_SEARCH_MARKONEEXT3, IDM_SEARCH_MARKONEEXT4, IDM_SEARCH_MARKONEEXT5, IDM_SEARCH_UNMARKALLEXT1, IDM_SEARCH_UNMARKALLEXT2, IDM_SEARCH_UNMARKALLEXT3, IDM_SEARCH_UNMARKALLEXT4, IDM_SEARCH_UNMARKALLEXT5. Порт создаёт editorContextMenu (window.cpp) из 7 команд: IDM_EDIT_UNDO, IDM_EDIT_REDO, IDM_EDIT_CUT, IDM_EDIT_COPY, IDM_EDIT_PASTE, IDM_EDIT_DELETE, IDM_EDIT_SELECTALL. Существенные пробелы против образца: Begin/End Select обычный и колоночный, UPPERCASE/lowercase, Open File, Search on Internet; пункты стилей токенов не вынесены (семейство Mark доступно из главного меню и проверено mark-dialog.cpp/mark-styles.cpp). Undo/Redo в образце отсутствуют — расширение порта.
 
-## Открытые пробелы без обработчика (103 команд, семейства учтены выше)
+## Согласованное отложенное поведение первого выпуска (2)
+
+Не пробелы и не реализация: решение пользователя — обновление установкой нового пакета в тот же префикс, встроенная проверка обновлений не переносится в первом выпуске.
+
+| Команда | Меню | Строка ресурса | Основание |
+| --- | --- | --- | --- |
+| IDM_CONFUPDATERPROXY | &? | Set Updater Proxy... | настройка proxy встроенного обновлятора — отложена вместе с WinGUp |
+| IDM_UPDATE_NPP | &? | Update Notepad++ | встроенная проверка обновлений WinGUp отложена решением пользователя; согласованный путь — установка нового пакета в тот же префикс (tests/upgrade.py) |
+
+## Открытые пробелы без обработчика (101 команд, семейства учтены выше)
 
 | Команда | Меню | Строка ресурса | Сочетание по умолчанию |
 | --- | --- | --- | --- |
@@ -34,8 +44,6 @@
 | IDM_HOMESWEETHOME | &? | Notepad++ Home |  |
 | IDM_ONLINEDOCUMENT | &? | Notepad++ Online User Manual |  |
 | IDM_PROJECTPAGE | &? | Notepad++ Project Page |  |
-| IDM_CONFUPDATERPROXY | &? | Set Updater Proxy... |  |
-| IDM_UPDATE_NPP | &? | Update Notepad++ |  |
 | IDM_EDIT_MULTISELECTSSKIP | &Edit | Skip Current && Go to Next Multi-select |  |
 | IDM_EDIT_MULTISELECTUNDO | &Edit | Undo the Latest Added Multi-Select |  |
 | IDM_EDIT_AUTOCOMPLETE | &Edit › &Auto-Completion | Function Completion | Ctrl+Spacebar |

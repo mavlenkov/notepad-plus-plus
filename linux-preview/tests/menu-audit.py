@@ -24,9 +24,11 @@ Evidence rules (deliberately conservative):
     itself never counts as evidence;
   * arithmetic loops `for (int id = IDM_X; id <= IDM_Y; ++id)` are expanded over
     the numeric ordering of the original header, restricted to the shared prefix;
-  * nothing is "windows-only" by default: the only user-agreed boundary so far
-    is the XML Tools Pretty print plugin scope. Platform-specific upstream
-    mechanics (WinGUP updater, debug info) stay in the open gap list.
+  * nothing is "windows-only" by default: the user-agreed boundaries so far
+    are the XML Tools Pretty print plugin scope and the deferred built-in
+    updater (WinGUP: UPDATE_NPP/CONFUPDATERPROXY — the first-release upgrade
+    path is reinstalling the newer package into the same prefix, verified by
+    tests/upgrade.py). The debug info dialog stays in the open gap list.
 """
 
 import argparse
@@ -212,6 +214,17 @@ DYNAMIC = {
     "IDM_DROPLIST_LIST": "строки выпадающего списка — открытые документы",
 }
 
+# User-agreed deferred behavior of the first release, distinct from open gaps:
+# the built-in WinGUp updater is upstream Windows loader mechanics; the agreed
+# upgrade path is installing the newer package into the same prefix, verified
+# by tests/upgrade.py. These commands keep their menu rows and legends but are
+# neither implemented nor open questions.
+DEFERRED = {
+    "IDM_UPDATE_NPP": "встроенная проверка обновлений WinGUp отложена решением пользователя; "
+                      "согласованный путь — установка нового пакета в тот же префикс (tests/upgrade.py)",
+    "IDM_CONFUPDATERPROXY": "настройка proxy встроенного обновлятора — отложена вместе с WinGUp",
+}
+
 # Behavioral evidence per significant group: real user-level scenarios that exercise
 # the group end to end. Groups absent here have NO such proof and the report says so.
 GROUP_EVIDENCE = [
@@ -229,11 +242,12 @@ GROUP_EVIDENCE = [
     ("Плагин XML Tools", "xmltools.py + приёмка packaging.py — Pretty print по эталону QuickXml"),
 ]
 
-STATUS_ORDER = ("test-reference", "logic-only", "dynamic", "no-handler")
+STATUS_ORDER = ("test-reference", "logic-only", "dynamic", "deferred", "no-handler")
 STATUS_RU = {
     "test-reference": "есть ссылка в тесте (не доказательство поведения)",
     "logic-only": "ссылка в логике порта, тест не именует",
     "dynamic": "динамическое семейство",
+    "deferred": "согласованное отложенное поведение первого выпуска",
     "no-handler": "пробел: нет обработчика",
 }
 
@@ -295,6 +309,9 @@ def build_report():
         if command in DYNAMIC:
             row["status"] = "dynamic"
             row["evidence"] = DYNAMIC[command]
+        elif command in DEFERRED:
+            row["status"] = "deferred"
+            row["evidence"] = DEFERRED[command]
         elif row["family"] and row["covered"]:
             # Family membership in the generated registration is implementation evidence;
             # behavioral proof of the family is reported in the group table, not per row.
@@ -392,6 +409,14 @@ def build_report():
 
     gaps = [row for row in rows if row["status"] == "no-handler"]
     untested = [row for row in rows if row["status"] == "logic-only" and not row["family"]]
+    deferred = [row for row in rows if row["status"] == "deferred"]
+    out.append(f"\n## Согласованное отложенное поведение первого выпуска ({len(deferred)})\n")
+    out.append("Не пробелы и не реализация: решение пользователя — обновление установкой нового "
+               "пакета в тот же префикс, встроенная проверка обновлений не переносится в первом выпуске.\n")
+    out.append("| Команда | Меню | Строка ресурса | Основание |")
+    out.append("| --- | --- | --- | --- |")
+    for row in sorted(deferred, key=lambda r: r["id"]):
+        out.append(f"| {row['id']} | {row['path']} | {row['label']} | {row['evidence']} |")
     out.append(f"\n## Открытые пробелы без обработчика ({len(gaps)} команд, семейства учтены выше)\n")
     out.append("| Команда | Меню | Строка ресурса | Сочетание по умолчанию |")
     out.append("| --- | --- | --- | --- |")

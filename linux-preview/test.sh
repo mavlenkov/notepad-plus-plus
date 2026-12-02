@@ -75,3 +75,4 @@ for suite in edit-commands bookmarks recent-files toolbar test-languages view-op
 done
 python3 -B "$preview/tests/packaging.py"
 python3 -B "$preview/tests/large-files.py"
+python3 -B "$preview/tests/upgrade.py"
