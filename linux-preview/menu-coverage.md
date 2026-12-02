@@ -4,11 +4,11 @@
 
 | Счётчик | Единиц |
 | --- | ---: |
-| есть ссылка в тесте (не доказательство поведения) | 196 |
+| есть ссылка в тесте (не доказательство поведения) | 208 |
 | ссылка в логике порта, тест не именует | 86 |
 | динамическое семейство | 0 |
 | согласованное отложенное поведение первого выпуска | 2 |
-| пробел: нет обработчика | 85 |
+| пробел: нет обработчика | 73 |
 | **всего** | **369** |
 
 «Есть ссылка в тесте» — текстовое совпадение id в сценарном тесте: связь, а не доказательство поведения. Структурные проверки присутствия/порядка (toolbar.cpp) и сама эта сверка из доказательств исключены. Настоящие пользовательские проверки по группам — в разделе «Поведенческие доказательства по группам» ниже.
@@ -33,7 +33,7 @@
 | IDM_CONFUPDATERPROXY | &? | Set Updater Proxy... | настройка proxy встроенного обновлятора — отложена вместе с WinGUp |
 | IDM_UPDATE_NPP | &? | Update Notepad++ | встроенная проверка обновлений WinGUp отложена решением пользователя; согласованный путь — установка нового пакета в тот же префикс (tests/upgrade.py) |
 
-## Открытые пробелы без обработчика (88 команд, семейства учтены выше)
+## Открытые пробелы без обработчика (76 команд, семейства учтены выше)
 
 | Команда | Меню | Строка ресурса | Сочетание по умолчанию |
 | --- | --- | --- | --- |
@@ -113,18 +113,6 @@
 | IDM_LANGSTYLE_CONFIG_DLG | Se&ttings | Style Configurator... |  |
 | IDM_SETTING_IMPORTPLUGIN | Se&ttings › Import | Import plugin(s)... |  |
 | IDM_SETTING_IMPORTSTYLETHEMES | Se&ttings › Import | Import style theme(s)... |  |
-| IDM_TOOL_MD5_GENERATEFROMFILE | T&ools › MD5 | Generate from files... |  |
-| IDM_TOOL_MD5_GENERATEINTOCLIPBOARD | T&ools › MD5 | Generate from selection into clipboard |  |
-| IDM_TOOL_MD5_GENERATE | T&ools › MD5 | Generate... |  |
-| IDM_TOOL_SHA1_GENERATEFROMFILE | T&ools › SHA-1 | Generate from files... |  |
-| IDM_TOOL_SHA1_GENERATEINTOCLIPBOARD | T&ools › SHA-1 | Generate from selection into clipboard |  |
-| IDM_TOOL_SHA1_GENERATE | T&ools › SHA-1 | Generate... |  |
-| IDM_TOOL_SHA256_GENERATEFROMFILE | T&ools › SHA-256 | Generate from files... |  |
-| IDM_TOOL_SHA256_GENERATEINTOCLIPBOARD | T&ools › SHA-256 | Generate from selection into clipboard |  |
-| IDM_TOOL_SHA256_GENERATE | T&ools › SHA-256 | Generate... |  |
-| IDM_TOOL_SHA512_GENERATEFROMFILE | T&ools › SHA-512 | Generate from files... |  |
-| IDM_TOOL_SHA512_GENERATEINTOCLIPBOARD | T&ools › SHA-512 | Generate from selection into clipboard |  |
-| IDM_TOOL_SHA512_GENERATE | T&ools › SHA-512 | Generate... |  |
 
 ## Ссылка в логике без именующего теста (85)
 

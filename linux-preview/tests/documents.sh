@@ -16,7 +16,7 @@ if [[ $probe == document-list || $probe == windows-dialog || $probe == window-or
 fi
 c++ -std=c++17 -fPIC -shared -Wall -Wextra -DSCINTILLA_QT=1 \
     -I"$repo/scintilla/qt/ScintillaEditBase" -I"$repo/scintilla/include" -I"$repo/scintilla/src" \
-    -I"$repo/PowerEditor/src" "$preview/tests/$probe.cpp" "@$preview/work/qt-widgets.flags" "${probe_flags[@]}" -o "$case_dir/test.so"
+    -I"$repo/PowerEditor/src" -I"$preview" "$preview/tests/$probe.cpp" "@$preview/work/qt-widgets.flags" "${probe_flags[@]}" -o "$case_dir/test.so"
 cd -- "$case_dir"
 printf '\xFF\xFE\x2F\x04\x3C\xD8\x0D\xDF\x0D\x00\x0A\x00' > unicode.txt
 touch second.txt
@@ -110,6 +110,16 @@ if [[ $probe == comments ]]; then
         printf '\x09\xa2\xa4\x09\xf9\xf9\x0d\x0a' > cp950c.txt
         printf '  #cS word #Ce\r\n' > a.au3
         timeout 30s "${probe_env[@]}" NPP_UI_LANGUAGE="$run" "$preview/work/npp-linux-preview" -nosession second.txt unicode.txt cp932c.txt cp950c.txt a.au3
+    done
+    exit 0
+fi
+if [[ $probe == hash-tools ]]; then
+    for run in "$NPP_UI_LANGUAGE" english; do
+        python3 -c "
+import sys
+sys.stdout.buffer.write(bytes(range(256)) + b'\x00TAIL-AFTER-NUL\xff\xfe' + bytes(range(256)) * 3)" > 'hash binary.bin'
+        printf 'spaces in name content\x00\x01\x02tail' > 'name with spaces.txt'
+        timeout 30s "${probe_env[@]}" NPP_UI_LANGUAGE="$run" "$preview/work/npp-linux-preview" -nosession second.txt
     done
     exit 0
 fi

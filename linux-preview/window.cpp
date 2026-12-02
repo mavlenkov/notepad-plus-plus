@@ -97,6 +97,7 @@
 #include "line-sort.h"
 #include "blank-operations.h"
 #include "comments.h"
+#include "hash-tools.h"
 #include "locale-sort.h"
 #include "log-monitor.h"
 #include "mark-styles.h"
@@ -721,6 +722,8 @@ private:
 	int _preferencePage = -1;
 	NppNavigation *_navigation = nullptr;
 	ColumnDialog *_columnDialog = nullptr;
+	QHash<int, NppHash::HashFromTextDialog *> _hashTextDialogs;
+	QHash<int, NppHash::HashFromFilesDialog *> _hashFilesDialogs;
 	ClipboardHistory *_clipboardHistory;
 	EditorStatus *_editorStatus;
 	QAction *_saveAction;
@@ -3323,6 +3326,42 @@ void PreviewWindow::addEditMenu()
 			const auto symbols = language ? NppComments::symbols(language->commentLine, language->commentStart, language->commentEnd, language->name)
 				: NppComments::Symbols{};
 			NppComments::execute(*page, id, symbols);
+		});
+	for (int id : {IDM_TOOL_MD5_GENERATE, IDM_TOOL_SHA1_GENERATE, IDM_TOOL_SHA256_GENERATE, IDM_TOOL_SHA512_GENERATE})
+		onCommand(id, [this, id] {
+			auto algorithm = NppHash::Algorithm::Md5;
+			if (id == IDM_TOOL_SHA1_GENERATE) algorithm = NppHash::Algorithm::Sha1;
+			else if (id == IDM_TOOL_SHA256_GENERATE) algorithm = NppHash::Algorithm::Sha256;
+			else if (id == IDM_TOOL_SHA512_GENERATE) algorithm = NppHash::Algorithm::Sha512;
+			auto &dialog = _hashTextDialogs[id];
+			if (!dialog)
+				dialog = new NppHash::HashFromTextDialog(this, algorithm);
+			dialog->show();
+			dialog->raise();
+			dialog->activateWindow();
+		});
+	for (int id : {IDM_TOOL_MD5_GENERATEFROMFILE, IDM_TOOL_SHA1_GENERATEFROMFILE,
+			IDM_TOOL_SHA256_GENERATEFROMFILE, IDM_TOOL_SHA512_GENERATEFROMFILE})
+		onCommand(id, [this, id] {
+			auto algorithm = NppHash::Algorithm::Md5;
+			if (id == IDM_TOOL_SHA1_GENERATEFROMFILE) algorithm = NppHash::Algorithm::Sha1;
+			else if (id == IDM_TOOL_SHA256_GENERATEFROMFILE) algorithm = NppHash::Algorithm::Sha256;
+			else if (id == IDM_TOOL_SHA512_GENERATEFROMFILE) algorithm = NppHash::Algorithm::Sha512;
+			auto &dialog = _hashFilesDialogs[id];
+			if (!dialog)
+				dialog = new NppHash::HashFromFilesDialog(this, algorithm);
+			dialog->show();
+			dialog->raise();
+			dialog->activateWindow();
+		});
+	for (int id : {IDM_TOOL_MD5_GENERATEINTOCLIPBOARD, IDM_TOOL_SHA1_GENERATEINTOCLIPBOARD,
+			IDM_TOOL_SHA256_GENERATEINTOCLIPBOARD, IDM_TOOL_SHA512_GENERATEINTOCLIPBOARD})
+		onCommand(id, [this, id] {
+			auto algorithm = NppHash::Algorithm::Md5;
+			if (id == IDM_TOOL_SHA1_GENERATEINTOCLIPBOARD) algorithm = NppHash::Algorithm::Sha1;
+			else if (id == IDM_TOOL_SHA256_GENERATEINTOCLIPBOARD) algorithm = NppHash::Algorithm::Sha256;
+			else if (id == IDM_TOOL_SHA512_GENERATEINTOCLIPBOARD) algorithm = NppHash::Algorithm::Sha512;
+			NppHash::selectionIntoClipboard(*currentDocument(), algorithm);
 		});
 	for (int id : {IDM_EDIT_FULLPATHTOCLIP, IDM_EDIT_FILENAMETOCLIP, IDM_EDIT_CURRENTDIRTOCLIP})
 		onCommand(id, [this, id] {
