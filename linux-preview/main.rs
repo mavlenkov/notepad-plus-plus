@@ -286,12 +286,82 @@ struct SpellingEntry {
     page: u32,
     tags: Option<Vec<u16>>,
     reference: Vec<u8>,
-    /// Tag segments of recent deletions by position and byte length. Undoing a
-    /// deletion is an insertion of the same bytes at the same position, so the
-    /// remembered segment restores the original spellings instead of zeros.
-    /// Sized to cover the deepest undo a user can perform, not a few steps.
-    deleted: Vec<(usize, usize, Vec<u16>)>,
+    /// Mirror of the Scintilla undo/redo history restricted to spelling
+    /// metadata: every user edit pushes its inverse action, undo pops into the
+    /// redo stack and redo pops back, so a replayed insertion restores exactly
+    /// the tags of the operation it reverts - never a look-alike older one.
+    undo: Vec<HistAction>,
+    redo: Vec<HistAction>,
 }
+
+/// Inverse edit metadata of one history step. A deletion carries the tags it
+/// removed; an insertion starts empty and captures the tags it had when it was
+/// undone, so redoing it reproduces the same spellings again.
+enum HistAction {
+    Delete { pos: usize, len: usize, segment: Vec<u16> },
+    Insert { pos: usize, len: usize, segment: Option<Vec<u16>> },
+}
+
+
+impl HistAction {
+    fn at(&self) -> (usize, usize) {
+        match self {
+            HistAction::Delete { pos, len, .. } | HistAction::Insert { pos, len, .. } => (*pos, *len),
+        }
+    }
+}
+
+// Scintilla coalesces runs of typed characters and repeated deletions into one
+// history step, so a single undo/redo event can cover several mirrored elementary
+// actions. Pop as many top actions of the wanted kind as tile the event span
+// exactly, in text order. Returns None when the top of the stack cannot explain
+// the event, which the caller treats as a desynchronization.
+fn pop_covering(stack: &mut Vec<HistAction>, pos: usize, len: usize, want_delete: bool) -> Option<Vec<HistAction>> {
+    let kind = |a: &HistAction| matches!(a, HistAction::Delete { .. }) == want_delete;
+    if len == 0 {
+        return None;
+    }
+    let end = pos + len;
+    let mut picked: Vec<HistAction> = Vec::new();
+    let mut covered = vec![false; len];
+    let mut depth = 0;
+    loop {
+        let Some(top) = stack.iter().rev().nth(depth) else { break };
+        if !kind(top) {
+            break;
+        }
+        let (at, n) = top.at();
+        if n == 0 || at < pos || at + n > end {
+            break;
+        }
+        let start = at - pos;
+        if covered[start..start + n].iter().any(|&c| c) {
+            break;
+        }
+        for c in covered[start..start + n].iter_mut() {
+            *c = true;
+        }
+        depth += 1;
+        if covered.iter().all(|&c| c) {
+            break;
+        }
+    }
+    if !covered.iter().all(|&c| c) {
+        return None;
+    }
+    // The topmost `depth` actions are exactly the covering ones (contiguous
+    // kinds), but some of them may sit beneath an unused action of the same
+    // kind; depth counting above only entered same-kind tops, so this is exact.
+    for _ in 0..depth {
+        if let Some(action) = stack.pop() {
+            picked.push(action);
+        }
+    }
+    // Order by text position so segments concatenate in document order.
+    picked.sort_by_key(|a| a.at().0);
+    Some(picked)
+}
+
 
 static SPELLINGS: OnceLock<Mutex<HashMap<isize, SpellingEntry>>> = OnceLock::new();
 
@@ -352,37 +422,99 @@ extern "C" fn preview_track_edit(
         return;
     };
     let (pos, len) = (position as usize, length as usize);
-    if inserted {
-        if pos <= tags.len() {
-            // Only a replayed undo/redo may restore remembered spellings; plain
-            // typing at the same position is new canonical text.
-            let replayed = flags & (SC_PERFORMED_UNDO | SC_PERFORMED_REDO) != 0;
-            let restored = replayed
-                .then(|| {
-                    entry
-                        .deleted
-                        .iter()
-                        .rposition(|&(at, n, _)| at == pos && n == len)
-                        .map(|index| entry.deleted.remove(index).2)
-                })
-                .flatten();
-            let segment = match restored {
-                Some(segment) if segment.len() == len => segment,
-                _ => vec![0u16; len],
-            };
-            tags.splice(pos..pos, segment);
-        }
-    } else if pos + len <= tags.len() {
+    // A mismatch between the mirrored history and the event stream means the
+    // tags can no longer prove their correspondence to the text. Drop them:
+    // saving falls back to provable content alignment or a protective refusal
+    // instead of risking silently wrong bytes.
+    let mut desync = false;
+    let undoing = flags & SC_PERFORMED_UNDO != 0;
+    let redoing = flags & SC_PERFORMED_REDO != 0;
+    if inserted && pos <= tags.len() {
+        let segment = if undoing {
+            // Undo of a deletion: the mirrored inverse actions restore their tags.
+            match pop_covering(&mut entry.undo, pos, len, true) {
+                Some(actions) => {
+                    let mut segment = Vec::with_capacity(len);
+                    for action in actions {
+                        if let HistAction::Delete { pos: at, len: n, segment: piece } = &action {
+                            segment.extend_from_slice(piece);
+                            let _ = (at, n);
+                        }
+                        entry.redo.push(action);
+                    }
+                    segment
+                }
+                None => {
+                    desync = true;
+                    vec![0u16; len]
+                }
+            }
+        } else if redoing {
+            // Redo of an insertion: restore the tags it carried when undone.
+            match pop_covering(&mut entry.redo, pos, len, false) {
+                Some(actions) => {
+                    let mut segment = Vec::with_capacity(len);
+                    let mut count = 0usize;
+                    for action in actions {
+                        if let HistAction::Insert { pos: at, len: n, segment: piece } = action {
+                            segment.extend_from_slice(&piece.unwrap_or_else(|| vec![0u16; n]));
+                            count += 1;
+                            entry.undo.push(HistAction::Insert { pos: at, len: n, segment: None });
+                        }
+                    }
+                    let _ = count;
+                    segment
+                }
+                None => {
+                    desync = true;
+                    vec![0u16; len]
+                }
+            }
+        } else {
+            // Plain typing at any position is new canonical text.
+            entry.redo.clear();
+            entry.undo.push(HistAction::Insert { pos, len, segment: None });
+            vec![0u16; len]
+        };
+        let segment = if segment.len() == len { segment } else { vec![0u16; len] };
+        tags.splice(pos..pos, segment);
+    } else if !inserted && pos + len <= tags.len() {
         let segment: Vec<u16> = tags.drain(pos..pos + len).collect();
-        // Canonical (all-zero) deletions are remembered too: undoing the
-        // deletion of retyped text must consume its own history entry instead
-        // of resurrecting the tag of some older look-alike deletion.
-        entry.deleted.push((pos, len, segment));
-        // Scintilla keeps effectively unlimited undo depth; cap memory, not
-        // user-visible depth: far more steps than any undo session reaches.
-        if entry.deleted.len() > 8192 {
-            entry.deleted.remove(0);
+        if undoing {
+            // Undo of an insertion: capture the tags it had for a later redo.
+            match pop_covering(&mut entry.undo, pos, len, false) {
+                Some(actions) if actions.iter().all(|a| matches!(a, HistAction::Insert { segment: None, .. })) => {
+                    entry.redo.push(HistAction::Insert { pos, len, segment: Some(segment) });
+                }
+                Some(mut actions) => {
+                    actions.reverse();
+                    entry.undo.append(&mut actions);
+                    desync = true;
+                }
+                None => desync = true,
+            }
+        } else if redoing {
+            // Redo of a deletion: the drained text is the same the action removed.
+            match pop_covering(&mut entry.redo, pos, len, true) {
+                Some(actions) => {
+                    for action in actions {
+                        entry.undo.push(action);
+                    }
+                }
+                None => desync = true,
+            }
+        } else {
+            entry.redo.clear();
+            entry.undo.push(HistAction::Delete { pos, len, segment });
         }
+    }
+    // Scintilla keeps effectively unlimited undo depth; cap memory, not
+    // user-visible depth: far more steps than any undo session reaches.
+    while entry.undo.len() > 8192 {
+        entry.undo.remove(0);
+    }
+    if desync {
+        entry.tags = None;
     }
 }
 
@@ -531,7 +663,8 @@ impl PreparedDocument {
                 page: encoding.0,
                 tags: Some(tags),
                 reference: data.clone(),
-                deleted: Vec::new(),
+                undo: Vec::new(),
+            redo: Vec::new(),
             })
         } else {
             None
@@ -635,7 +768,8 @@ impl PreparedDocument {
                 page: entry.page,
                 tags: entry.tags.clone(),
                 reference: entry.reference.clone(),
-                deleted: Vec::new(),
+                undo: Vec::new(),
+            redo: Vec::new(),
             }),
         )
     }
@@ -836,7 +970,8 @@ extern "C" fn restore_document(
             page: encoding.0,
             tags: positional,
             reference: reference.unwrap_or_default(),
-            deleted: Vec::new(),
+            undo: Vec::new(),
+            redo: Vec::new(),
         })
     } else {
         None

@@ -439,6 +439,18 @@ void spellingSession(QMainWindow &window, QTabWidget &tabs)
 	page.send(SCI_UNDO);
 	save();
 
+	select(0, 3, "");
+	select(0, 0, "ⅰ");
+	select(0, 3, "");
+	page.send(SCI_UNDO);
+	save();
+	require(bytes("mixed.txt") == QByteArray::fromHex("fa40fa4061"),
+		"undoing the deletion of retyped text keeps its canonical spelling, not the older look-alike tag");
+	page.send(SCI_UNDO);
+	page.send(SCI_UNDO);
+	save();
+	require(bytes("mixed.txt") == original, "undoing the genuine original deletion still restores its spelling");
+
 	select(7, 7, "🌍");
 	answerCommand(window, IDM_FILE_SAVE, {QMessageBox::AcceptRole});
 	require(bytes("mixed.txt") == original && window.isWindowModified(),
@@ -455,6 +467,15 @@ void spellingSession(QMainWindow &window, QTabWidget &tabs)
 	clone.sends(SCI_REPLACESEL, 0, "z");
 	save();
 	require(bytes("mixed.txt") == original + "z", "editing through the shared second view preserves the spellings");
+
+	select(0, 3, "");
+	select(0, 3, "");
+	save();
+	require(bytes("mixed.txt") == "az", "two deletions at one position of the shared document are both tracked");
+	page.send(SCI_UNDO);
+	page.send(SCI_UNDO);
+	save();
+	require(bytes("mixed.txt") == original + "z", "undoing both shared deletions restores both exact spellings");
 
 	choose(window, IDM_FILE_SAVEAS, QStringLiteral("copied.txt"));
 	require(bytes("copied.txt") == original + "z" && bytes("mixed.txt") == original + "z",
