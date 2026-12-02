@@ -1,31 +1,35 @@
 # Сверка меню с ресурсами Notepad++
 
-Знаменатель: **341 единиц** — строки-команды главного меню ресурса IDR_M30_MENU (menu-data.py читает Notepad_plus.rc), контекстного меню вкладки по умолчанию (NppNotification.cpp) и семейства панелей «Папка как Проект»/«Проект» из menuCmdID.h. Команда, повторённая в нескольких меню, считается один раз. Однотипные семейства сгруппированы: языки IDM_LANG_* (98 строк ресурса) — одна единица, региональные кодировки IDM_FORMAT_* (46 строк) — одна единица; внутри семейства учтён каждый член.
+Знаменатель: **369 единиц** — строки-команды главного меню ресурса IDR_M30_MENU (menu-data.py читает Notepad_plus.rc), контекстного меню вкладки по умолчанию (NppNotification.cpp) и наборы команд панелей из fileBrowser_rc.h/ProjectPanel_rc.h (28 определений; определение не означает показанный пункт). Команда, повторённая в нескольких меню, считается один раз. Однотипные семейства сгруппированы: языки IDM_LANG_* (98 строк ресурса) — одна единица, региональные кодировки IDM_FORMAT_* (46 строк) — одна единица; внутри семейства учтён каждый член.
 
-| Статус | Единиц |
+| Счётчик | Единиц |
 | --- | ---: |
-| проверено тестом | 182 |
-| есть реализация без именующего теста | 60 |
+| есть ссылка в тесте (не доказательство поведения) | 183 |
+| ссылка в логике порта, тест не именует | 86 |
 | динамическое семейство | 0 |
-| только Win32 | 1 |
-| пробел: нет обработчика | 98 |
-| **всего** | **341** |
+| пробел: нет обработчика | 100 |
+| **всего** | **369** |
 
-Статусы: **проверено тестом** — id или семейство названо в tests/; **есть реализация без именующего теста** — ссылка в логике порта есть, теста нет; **пробел** — строка генерируется в меню, но ничем не обслуживается и вечно недоступна. Совпадение подписи не считается доказательством: учитываются только ссылки на id команды.
+«Есть ссылка в тесте» — текстовое совпадение id в сценарном тесте: связь, а не доказательство поведения. Структурные проверки присутствия/порядка (toolbar.cpp) и сама эта сверка из доказательств исключены. Настоящие пользовательские проверки по группам — в разделе «Поведенческие доказательства по группам» ниже.
 
 ## Семейства
 
-| Семейство | Покрыто | Пробелы внутри | Доказательство |
-| --- | --- | --- | --- |
-| Языки (IDM_LANG_*) | 94/98 | IDM_LANG_OPENUDLDIR, IDM_LANG_UDLCOLLECTION_PROJECT_SITE, IDM_LANG_USER, IDM_LANG_USER_DLG | languages.h + language-data.py, tests/languages.cpp |
-| Региональные кодировки (IDM_FORMAT_*) | 46/46 | — | encodings.h, tests/encodings.cpp |
+| Семейство | Покрыто регистрацией | Не покрыто внутри |
+| --- | --- | --- |
+| Языки (IDM_LANG_*) | 94/98 | IDM_LANG_OPENUDLDIR, IDM_LANG_UDLCOLLECTION_PROJECT_SITE, IDM_LANG_USER, IDM_LANG_USER_DLG |
+| Региональные кодировки (IDM_FORMAT_*) | 46/46 | — |
 
-## Открытые пробелы без обработчика (101 команд, семейства учтены выше)
+## Контекстное меню редактора
+
+Образец оригинала — CONTEXTMENU_XML_CONTENT (NppConstants.h): команды Edit по именам (Cut, Copy, Paste, Delete, Select all, Begin/End Select, Begin/End Select in Column Mode, UPPERCASE, lowercase, Open File, Search on Internet, Toggle Single Line Comment, Block Comment, Block Uncomment, Hide lines) и числовые id семейства стилей токенов Mark: IDM_SEARCH_CLEARALLMARKS, IDM_SEARCH_MARKALLEXT1, IDM_SEARCH_MARKALLEXT2, IDM_SEARCH_MARKALLEXT3, IDM_SEARCH_MARKALLEXT4, IDM_SEARCH_MARKALLEXT5, IDM_SEARCH_MARKONEEXT1, IDM_SEARCH_MARKONEEXT2, IDM_SEARCH_MARKONEEXT3, IDM_SEARCH_MARKONEEXT4, IDM_SEARCH_MARKONEEXT5, IDM_SEARCH_UNMARKALLEXT1, IDM_SEARCH_UNMARKALLEXT2, IDM_SEARCH_UNMARKALLEXT3, IDM_SEARCH_UNMARKALLEXT4, IDM_SEARCH_UNMARKALLEXT5. Порт создаёт editorContextMenu (window.cpp) из 7 команд: IDM_EDIT_UNDO, IDM_EDIT_REDO, IDM_EDIT_CUT, IDM_EDIT_COPY, IDM_EDIT_PASTE, IDM_EDIT_DELETE, IDM_EDIT_SELECTALL. Существенные пробелы против образца: Begin/End Select обычный и колоночный, UPPERCASE/lowercase, Open File, Search on Internet; пункты стилей токенов не вынесены (семейство Mark доступно из главного меню и проверено mark-dialog.cpp/mark-styles.cpp). Undo/Redo в образце отсутствуют — расширение порта.
+
+## Открытые пробелы без обработчика (103 команд, семейства учтены выше)
 
 | Команда | Меню | Строка ресурса | Сочетание по умолчанию |
 | --- | --- | --- | --- |
 | IDM_ABOUT | &? | About Notepad++ | F1 |
 | IDM_CMDLINEARGUMENTS | &? | Command Line Arguments... |  |
+| IDM_DEBUGINFO | &? | Debug Info... |  |
 | IDM_FORUM | &? | Notepad++ Community (Forum) |  |
 | IDM_HOMESWEETHOME | &? | Notepad++ Home |  |
 | IDM_ONLINEDOCUMENT | &? | Notepad++ Online User Manual |  |
@@ -111,6 +115,7 @@
 | IDM_VIEW_IN_IE | &View › &View Current File in | &IE |  |
 | IDM_SETTING_EDITCONTEXTMENU | Se&ttings | Edit Popup ContextMenu |  |
 | IDM_SETTING_SHORTCUT_MAPPER | Se&ttings | Shortcut Mapper... |  |
+| IDM_LANGSTYLE_CONFIG_DLG | Se&ttings | Style Configurator... |  |
 | IDM_SETTING_IMPORTPLUGIN | Se&ttings › Import | Import plugin(s)... |  |
 | IDM_SETTING_IMPORTSTYLETHEMES | Se&ttings › Import | Import style theme(s)... |  |
 | IDM_TOOL_MD5_GENERATEFROMFILE | T&ools › MD5 | Generate from files... |  |
@@ -126,11 +131,13 @@
 | IDM_TOOL_SHA512_GENERATEINTOCLIPBOARD | T&ools › SHA-512 | Generate from selection into clipboard |  |
 | IDM_TOOL_SHA512_GENERATE | T&ools › SHA-512 | Generate... |  |
 
-## Реализовано без именующего теста (60)
+## Ссылка в логике без именующего теста (85)
 
 | Команда | Меню | Строка ресурса | Связь |
 | --- | --- | --- | --- |
 | IDM_EDIT_TOGGLESYSTEMREADONLY | &Edit | Read-Only Attribute in Windows | window.cpp |
+| IDM_FORMAT_TOMAC | &Edit › &EOL Conversion | Macintosh (CR) | window.cpp |
+| IDM_FORMAT_TODOS | &Edit › &EOL Conversion | Windows (CR LF) | window.cpp |
 | IDM_EDIT_SPLIT_LINES | &Edit › &Line Operations | Split Lines | edit-commands.h |
 | IDM_EDIT_CURRENTDIRTOCLIP | &Edit › Cop&y to Clipboard | Copy Current Dir. Path | window.cpp |
 | IDM_EDIT_FILENAMETOCLIP | &Edit › Cop&y to Clipboard | Copy Current Filename | window.cpp |
@@ -190,18 +197,59 @@
 | IDM_WINDOW_SORT_FP_DSC | &Window › Sort By | Path Z to A | арифметический цикл по диапазону id |
 | IDM_WINDOW_SORT_FT_ASC | &Window › Sort By | Type A to Z | арифметический цикл по диапазону id |
 | IDM_WINDOW_SORT_FT_DSC | &Window › Sort By | Type Z to A | арифметический цикл по диапазону id |
-
-## Только Win32 по согласованию (1)
-
-| Команда | Обоснование |
-| --- | --- |
-| IDM_DEBUGINFO | reports Win32 module versions and Windows build flags |
+| IDM_FORMAT_CONV2_UTF_16LE | E&ncoding | Convert to UTF-16 LE BOM | window.cpp |
+| IDM_FORMAT_UTF_16BE | E&ncoding | UTF-16 BE BOM | window.cpp |
+| IDM_FILEBROWSER_ADDROOT | Папка как Проект | IDM_FILEBROWSER_ADDROOT | workspace-panel.h |
+| IDM_FILEBROWSER_CMDHERE | Папка как Проект | IDM_FILEBROWSER_CMDHERE | workspace-panel.h |
+| IDM_FILEBROWSER_COPYFILENAME | Папка как Проект | IDM_FILEBROWSER_COPYFILENAME | workspace-panel.h |
+| IDM_FILEBROWSER_COPYPATH | Папка как Проект | IDM_FILEBROWSER_COPYPATH | workspace-panel.h |
+| IDM_FILEBROWSER_EXPLORERHERE | Папка как Проект | IDM_FILEBROWSER_EXPLORERHERE | workspace-panel.h |
+| IDM_FILEBROWSER_OPENINNPP | Папка как Проект | IDM_FILEBROWSER_OPENINNPP | workspace-panel.h |
+| IDM_FILEBROWSER_REMOVEALLROOTS | Папка как Проект | IDM_FILEBROWSER_REMOVEALLROOTS | workspace-panel.h |
+| IDM_FILEBROWSER_REMOVEROOTFOLDER | Папка как Проект | IDM_FILEBROWSER_REMOVEROOTFOLDER | workspace-panel.h |
+| IDM_PROJECT_ADDFILES | Проект | IDM_PROJECT_ADDFILES | project-panel.h |
+| IDM_PROJECT_ADDFILESRECUSIVELY | Проект | IDM_PROJECT_ADDFILESRECUSIVELY | project-panel.h |
+| IDM_PROJECT_DELETEFILE | Проект | IDM_PROJECT_DELETEFILE | project-panel.h |
+| IDM_PROJECT_DELETEFOLDER | Проект | IDM_PROJECT_DELETEFOLDER | project-panel.h |
+| IDM_PROJECT_MODIFYFILEPATH | Проект | IDM_PROJECT_MODIFYFILEPATH | project-panel.h |
+| IDM_PROJECT_NEWFOLDER | Проект | IDM_PROJECT_NEWFOLDER | project-panel.h |
+| IDM_PROJECT_NEWPROJECT | Проект | IDM_PROJECT_NEWPROJECT | project-panel.h |
+| IDM_PROJECT_NEWWS | Проект | IDM_PROJECT_NEWWS | project-panel.h |
+| IDM_PROJECT_OPENWS | Проект | IDM_PROJECT_OPENWS | project-panel.h |
+| IDM_PROJECT_RELOADWS | Проект | IDM_PROJECT_RELOADWS | project-panel.h |
+| IDM_PROJECT_RENAME | Проект | IDM_PROJECT_RENAME | project-panel.h |
+| IDM_PROJECT_SAVEACOPYASWS | Проект | IDM_PROJECT_SAVEACOPYASWS | project-panel.h |
+| IDM_PROJECT_SAVEASWS | Проект | IDM_PROJECT_SAVEASWS | project-panel.h |
 
 ## Переводы команд (nativeLang)
 
-| Ресурс | Строк в <Commands> | Команд меню без перевода |
-| --- | ---: | --- |
-| english.xml | 339 | 20: IDM_VIEW_FOLD_1, IDM_VIEW_FOLD_2, IDM_VIEW_FOLD_3, IDM_VIEW_FOLD_4, IDM_VIEW_FOLD_5, IDM_VIEW_FOLD_6, IDM_VIEW_FOLD_7, IDM_VIEW_FOLD_8… |
-| russian.xml | 341 | 20: IDM_VIEW_FOLD_1, IDM_VIEW_FOLD_2, IDM_VIEW_FOLD_3, IDM_VIEW_FOLD_4, IDM_VIEW_FOLD_5, IDM_VIEW_FOLD_6, IDM_VIEW_FOLD_7, IDM_VIEW_FOLD_8… |
+Выборка: команды главного меню с числовым id (без панелей и вкладки — они в других разделах XML, без сгруппированных семейств и динамики). Для строки, которой нет в <Commands> самого оригинала, действует исходный fallback — английский текст ресурса меню; это НЕ недостающий перевод, а устройство оригинала.
 
-Подписи меню подставляются из каталога nativeLang по числовому id с откатом на английский текст ресурса (upstream-menu.h); поведение, зависящее от языка, проверяют tests/ui-language.cpp, tests/preferences-language.cpp и tests/file-language.cpp.
+| Ресурс | Строк в <Commands> | Из выборки имеют запись | Без записи в оригинале (fallback) |
+| --- | ---: | ---: | --- |
+| english.xml | 339 | 318/338 | 20: IDM_VIEW_FOLD_1, IDM_VIEW_FOLD_2, IDM_VIEW_FOLD_3, IDM_VIEW_FOLD_4, IDM_VIEW_FOLD_5, IDM_VIEW_FOLD_6… |
+| russian.xml | 341 | 318/338 | 20: IDM_VIEW_FOLD_1, IDM_VIEW_FOLD_2, IDM_VIEW_FOLD_3, IDM_VIEW_FOLD_4, IDM_VIEW_FOLD_5, IDM_VIEW_FOLD_6… |
+
+Выборки EN и RU по наличию записи совпадают полностью — языкового расхождения нет. Совпадение самих подписей проверяется живой сверкой tests/menu-parity.
+
+## Поведенческие доказательства по группам
+
+| Группа | Сценарии |
+| --- | --- |
+| Файл: открытие/сохранение/сессии | documents.cpp, sessions.py, absent-files.py — открытие, правка, сохранение по байтам, авария и восстановление черновиков |
+| Правка строк/сортировка | line-sort.cpp (16 команд на эталонах), column-editor.cpp, edit-commands.cpp |
+| Буфер обмена | clipboard-history.cpp — история и вставка из панели |
+| Поиск и замена | find-in-files.py, replace-in-files.py, mark-dialog.cpp, mark-styles.cpp — включая пакетную замену с отменой |
+| Кодировки и концы строк | encodings.cpp, file-language.cpp, sessions.py (CP932/CP950 по байтам), documents.cpp (EOL) |
+| Языки Lexilla | languages.cpp — выбор языка меняет подсветку и сохраняется |
+| Вкладки и две области | tab-context.cpp, split-views.py, pinned-tabs.cpp, windows-dialog.cpp |
+| Панель «Папка как Проект» | workspace.py — корни, контекстные команды, терминал/PowerShell |
+| Проект-панели | project-panel.py — XML-области, команды редактирования, сохранение копии |
+| Внешние программы | desktop-folders.py — терминал/PowerShell/стандартное приложение через реальные запуски-рекордеры |
+| Переводы интерфейса | ui-language.cpp, preferences-language.cpp, file-language.cpp — подписи против nativeLang |
+| Плагин XML Tools | xmltools.py + приёмка packaging.py — Pretty print по эталону QuickXml |
+| Группы пробелов из раздела выше | доказательств нет — команды не обслуживаются |
+
+## Воспроизводимая сверка живого меню
+
+tests/menu-parity.cpp (зонд LD_PRELOAD) выводит реальные числовые id, порядок, подписи и сочетания установленного меню в EN и RU; tests/menu-parity.py сравнивает вывод с ожиданиями из ресурсов. Протокол построчный: `id|глубина|путь|подпись|сочетание|enabled`.

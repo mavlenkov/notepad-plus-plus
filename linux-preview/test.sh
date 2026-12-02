@@ -52,7 +52,8 @@ python3 "$preview/tests/startup.py"
 "$preview/tests/documents.sh" dock-layout
 "$preview/tests/documents.sh" tab-context
 "$preview/tests/documents.sh" manual-session
-python3 "$preview/tests/menu-audit.py"
+python3 "$preview/tests/menu-audit.py" --check
+python3 -B "$preview/tests/menu-parity.py"
 python3 "$preview/tests/sessions.py"
 python3 "$preview/tests/absent-files.py"
 python3 "$preview/tests/rename.py"

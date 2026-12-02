@@ -1,23 +1,36 @@
 """Cross-check the ported menu against the Notepad++ resources in this tree.
 
-For every command in the original main menu resource (IDR_M30_MENU), the default
-tab context menu and the panel command families, classify the port state:
+Modes:
+  --check   (default, used by test.sh) verify that menu-coverage.md is exactly
+            what the current sources generate; exit 1 with the differing lines
+            count when the committed report is stale. Never rewrites the file.
+  --update  regenerate menu-coverage.md in place, then verify it round-trips.
 
-  tested          the command id (or its grouped family) is named in the test suite
-  implemented     a handler/data registration exists in the port but no test names it
-  no-handler      the command is generated into the menu yet nothing references it
-                  (it stays disabled forever: a genuine gap)
-  windows-only    curated: the command is meaningless outside Win32 by design
-  dynamic         curated runtime-populated family (window MRU list, ...)
+Populations and what is measured:
+  * main menu rows of the original IDR_M30_MENU resource (via menu-data.py),
+    the default tab context menu (NppNotification.cpp) and the panel command
+    sets — which live in WinControls/FileBrowser/fileBrowser_rc.h and
+    WinControls/ProjectPanel/ProjectPanel_rc.h, NOT in menuCmdID.h;
+  * the editor context menu is compared separately: the original model in
+    CONTEXTMENU_XML_CONTENT (NppConstants.h) against the actions the port
+    actually creates in window.cpp editorContextMenu;
+  * uniform families are grouped: lexer languages IDM_LANG_* count against the
+    language-data registration, regional encodings IDM_FORMAT_* charset rows
+    against encodings.h, while every member is still accounted inside.
 
-Uniform families are collapsed: languages (IDM_LANG_*) count against the generated
-language-data registration, regional encodings (IDM_FORMAT_* charset rows) against
-the encodings.h tables. Each family still reports its exact uncovered members.
-
-Evidence is textual and purposely conservative: a test or handler is *linked*,
-not proven. Run from any directory; writes menu-coverage.md next to PORTING.md.
+Evidence rules (deliberately conservative):
+  * a command id named in a behavioral test file means ONLY "the test mentions
+    it" — presence/order probes are excluded (STRUCTURAL_TESTS), this audit
+    itself never counts as evidence;
+  * arithmetic loops `for (int id = IDM_X; id <= IDM_Y; ++id)` are expanded over
+    the numeric ordering of the original header, restricted to the shared prefix;
+  * nothing is "windows-only" by default: the only user-agreed boundary so far
+    is the XML Tools Pretty print plugin scope. Platform-specific upstream
+    mechanics (WinGUP updater, debug info) stay in the open gap list.
 """
 
+import argparse
+import difflib
 import json
 import re
 import subprocess
@@ -34,6 +47,17 @@ spec = importlib.util.spec_from_file_location("menu_data", PREVIEW / "menu-data.
 menu_data = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(menu_data)
 
+REPORT = PREVIEW / "menu-coverage.md"
+
+
+class AuditError(Exception):
+    pass
+
+
+def require(condition, reason):
+    if not condition:
+        raise AuditError(reason)
+
 
 def main_menu_rows():
     rows = []
@@ -41,7 +65,7 @@ def main_menu_rows():
     for line in menu_data.generate().splitlines():
         match = re.fullmatch(
             r'\{(\d+), Kind::(\w+), (IDM_\w+|0), (".*?"), (".*?"), (".*?"), (".*?")\},', line.strip())
-        assert match, line
+        require(match, f"menu-data row does not parse: {line}")
         depth, kind, command, label, folder, hint, keys = match.groups()
         depth = int(depth)
         label = json.loads(label)
@@ -52,6 +76,7 @@ def main_menu_rows():
                 "id": command, "label": label, "path": " › ".join(stack[:depth]),
                 "hint": json.loads(hint), "keys": json.loads(keys),
             })
+    require(len(rows) > 400, f"main menu extraction suspiciously small: {len(rows)} rows")
     return rows
 
 
@@ -59,71 +84,70 @@ def tab_context_rows():
     rows = []
     for line in menu_data.tab_context().splitlines():
         match = re.fullmatch(r'\{(IDM_\w+|0), (".*?"), (-?\d+), (".*?")\},', line.strip())
-        assert match, line
+        require(match, f"tab context row does not parse: {line}")
         command, label, group, folder = match.groups()
         if command != "0":
             rows.append({"id": command, "label": json.loads(label),
                          "path": "Вкладка" + (" › " + json.loads(folder) if json.loads(folder) else ""),
                          "hint": "", "keys": ""})
+    require(len(rows) > 10, f"tab context extraction suspiciously small: {len(rows)} rows")
     return rows
 
 
 def panel_rows():
+    """The panel command sets are defined in the panels' own rc headers, not menuCmdID.h.
+    Definitions are not necessarily shown items: whether a panel actually offers the
+    command is decided by the port panels, so the report keeps the source family."""
     rows = []
-    header = (REPO / "PowerEditor/src/menuCmdID.h").read_text(encoding="utf-8")
-    for family, label in (("IDM_FILEBROWSER_", "Папка как Проект"), ("IDM_PROJECT_", "Проект")):
-        for match in re.finditer(r'#define\s+(' + family + r'\w+)\s', header):
-            rows.append({"id": match[1], "label": match[1], "path": label, "hint": "", "keys": ""})
+    specs = [
+        ("PowerEditor/src/WinControls/FileBrowser/fileBrowser_rc.h", "IDM_FILEBROWSER_", "Папка как Проект"),
+        ("PowerEditor/src/WinControls/ProjectPanel/ProjectPanel_rc.h", "IDM_PROJECT_", "Проект"),
+    ]
+    total = 0
+    for relative, prefix, label in specs:
+        header = (REPO / relative).read_text(encoding="utf-8")
+        found = sorted(set(re.findall(r'#define\s+(' + prefix + r'\w+)\s', header)))
+        require(found, f"panel command extraction empty for {relative}: audit would silently lose the section")
+        total += len(found)
+        for command in found:
+            rows.append({"id": command, "label": command, "path": label, "hint": "", "keys": ""})
+    require(total == 28, f"expected the 28 panel command definitions of this tree, got {total}")
     return rows
 
 
+def editor_context_reference():
+    """The original editor context menu model: CONTEXTMENU_XML_CONTENT in NppConstants.h.
+    Numeric ids are resolved to IDM names; MenuItemName rows resolve through the edit menu."""
+    text = (REPO / "PowerEditor/src/MISC/Common/NppConstants.h").read_text(encoding="utf-8")
+    block = text.split("CONTEXTMENU_XML_CONTENT[]", 1)[1].split('";', 1)[0]
+    ids = [int(n) for n in re.findall(r'<Item[^>]*\bid=\\"(\d+)\\"', block)]
+    named = re.findall(r'MenuItemName=\\"([^"]+?)\\"', block)
+    require(ids or named, "original editor context menu model extraction empty")
+    return {"ids": sorted(set(n for n in ids if n)), "named": named, "raw": block}
+
+
+def port_context_ids():
+    text = (PREVIEW / "window.cpp").read_text(encoding="utf-8")
+    section = text.split('setObjectName(QStringLiteral("editorContextMenu"))', 1)
+    require(len(section) == 2, "editorContextMenu construction not found in window.cpp")
+    body = section[1].split("menu->popup", 1)[0]
+    ids = re.findall(r'add\((IDM_\w+),', body)
+    require(len(ids) >= 5, f"port editor context menu extraction suspiciously small: {len(ids)}")
+    return ids
+
+
 def command_values():
-    """Numeric values of the IDM macros, evaluating the header arithmetic in order."""
     header = (REPO / "PowerEditor/src/menuCmdID.h").read_text(encoding="utf-8")
     values = {}
     for name, expr in re.findall(r'#define\s+(I\w+)\s+\(?([\w\s+|]+?)\)?\s*(?://.*)?$', header, re.M):
         expr = expr.strip()
-        if not re.fullmatch(r'[\w\s+|()]+', expr) or not expr:
-            continue
-        try:
-            values[name] = eval(expr, {"__builtins__": {}}, dict(values))
-        except Exception:
-            pass
+        if re.fullmatch(r'[\w\s+|()]+', expr) and expr:
+            try:
+                values[name] = eval(expr, {"__builtins__": {}}, dict(values))
+            except Exception:
+                pass
+    require(len(values) > 400, f"menuCmdID.h value evaluation suspiciously small: {len(values)}")
     return values
-
-
-def translation_ids(language):
-    xml = (REPO / "PowerEditor/installer/nativeLang" / language).with_suffix(".xml")
-    text = xml.read_text(encoding="utf-8")
-    block = text.split("<Commands>", 1)[1].split("</Commands>", 1)[0]
-    return set(re.findall(r'<Item id="(\d+)"', block))
-
-
-def arithmetic_ranges(values):
-    """Commands wired by contiguous-id loops: `for (int id = IDM_X; id <= IDM_Y; ++id)`
-    in the port sources. Expansion uses the numeric ordering of the original header.
-    Adjacent `+index` bases seen in the sources are listed in RANGE_BASES with the
-    verified span from the original header."""
-    covered = set()
-    texts = [p.read_text(encoding="utf-8", errors="replace")
-             for p in list(PREVIEW.glob("*.h")) + list(PREVIEW.glob("*.cpp"))]
-    by_value = sorted((v, k) for k, v in values.items())
-    for text in texts:
-        for start, end in re.findall(r'for \(int \w+ = (IDM_\w+); \w+ <= (IDM_\w+); \+\+\w+\)', "".join(texts)):
-            if start in values and end in values:
-                import os.path
-                prefix = os.path.commonprefix([start, end])
-                covered |= {k for v, k in by_value if values[start] <= v <= values[end] and k.startswith(prefix)}
-    for base, span in RANGE_BASES.items():
-        if base in values and any(base in t for t in texts):
-            covered |= {k for v, k in by_value if values[base] <= v < values[base] + span}
-    return covered
-
-
-# id bases used as `IDM_X + index` over a fixed span, verified against the header order.
-RANGE_BASES = {
-    "IDM_VIEW_TAB1": 9,  # direct tab activation Tab 1..Tab 9 (window.cpp)
-}
 
 
 def scan_tokens(paths):
@@ -135,49 +159,92 @@ def scan_tokens(paths):
     return found
 
 
+# id bases used as `IDM_X + index` over a fixed span, verified against the header order.
+RANGE_BASES = {
+    "IDM_VIEW_TAB1": 9,  # direct tab activation Tab 1..Tab 9 (window.cpp)
+}
+
+# Tests that verify presence/order/existence rather than behavior. A command id
+# mentioned only there is not evidence of a working command.
+STRUCTURAL_TESTS = {"toolbar.cpp"}
+# This audit must never be its own evidence.
+SELF_NAME = "menu-audit.py"
+
+
+def arithmetic_ranges(values, sources):
+    covered = set()
+    joined = "".join(sources)
+    by_value = sorted((v, k) for k, v in values.items())
+    import os.path
+    for start, end in set(re.findall(r'for \(int \w+ = (IDM_\w+); \w+ <= (IDM_\w+); \+\+\w+\)', joined)):
+        if start in values and end in values:
+            prefix = os.path.commonprefix([start, end])
+            covered |= {k for v, k in by_value if values[start] <= v <= values[end] and k.startswith(prefix)}
+    for base, span in RANGE_BASES.items():
+        if base in values and base in joined:
+            covered |= {k for v, k in by_value if values[base] <= v < values[base] + span}
+    return covered
+
+
 def generated_languages():
-    """IDM_LANG_* registered by the data-driven language table generator."""
     result = subprocess.run(["python3", str(PREVIEW / "language-data.py")],
                             check=True, capture_output=True, text=True)
-    return set(re.findall(r'IDM_LANG_\w+', result.stdout))
+    found = set(re.findall(r'IDM_LANG_\w+', result.stdout))
+    require(len(found) > 80, f"language-data extraction suspiciously small: {len(found)}")
+    return found
 
 
 def encoding_table():
     return set(re.findall(r'IDM_FORMAT_\w+', (PREVIEW / "encodings.h").read_text(encoding="utf-8")))
 
 
-def is_regional_encoding(command, menu_encodings):
-    """Charset rows are data-driven; conversion/UTF actions stay individual."""
-    conversions = {
-        "IDM_FORMAT_CONV2_ANSI", "IDM_FORMAT_CONV2_AS_UTF_8", "IDM_FORMAT_CONV2_UTF_16BE",
-        "IDM_FORMAT_CONV2_UTF_16LE", "IDM_FORMAT_CONV2_UTF_8",
-        "IDM_FORMAT_ANSI", "IDM_FORMAT_AS_UTF_8", "IDM_FORMAT_UTF_8",
-        "IDM_FORMAT_UTF_16BE", "IDM_FORMAT_UTF_16LE",
-        "IDM_FORMAT_ENCODEING", "IDM_FORMAT_ENCODEING_ANSI",
-        "IDM_FORMAT_TODOS", "IDM_FORMAT_TOMAC", "IDM_FORMAT_TOUNIX",  # EOL conversion actions, not charsets
-    }
-    return command.startswith("IDM_FORMAT_") and command not in conversions
-
-
-WINDOWS_ONLY = {
-    "IDM_DEBUGINFO": "reports Win32 module versions and Windows build flags",
+CONVERSION_IDS = {
+    "IDM_FORMAT_CONV2_ANSI", "IDM_FORMAT_CONV2_AS_UTF_8", "IDM_FORMAT_CONV2_UTF_16BE",
+    "IDM_FORMAT_CONV2_UTF_16LE", "IDM_FORMAT_CONV2_UTF_8",
+    "IDM_FORMAT_ANSI", "IDM_FORMAT_AS_UTF_8", "IDM_FORMAT_UTF_8",
+    "IDM_FORMAT_UTF_16BE", "IDM_FORMAT_UTF_16LE",
+    "IDM_FORMAT_ENCODEING", "IDM_FORMAT_ENCODEING_ANSI",
+    "IDM_FORMAT_TODOS", "IDM_FORMAT_TOMAC", "IDM_FORMAT_TOUNIX",  # EOL conversion actions, not charsets
 }
+
 DYNAMIC = {
     "IDM_WINDOW_MRU_FIRST": "строки списка окон — сами открытые вкладки",
     "IDM_DROPLIST_LIST": "строки выпадающего списка — открытые документы",
 }
 
-STATUS_ORDER = ("tested", "implemented", "dynamic", "windows-only", "no-handler")
+# Behavioral evidence per significant group: real user-level scenarios that exercise
+# the group end to end. Groups absent here have NO such proof and the report says so.
+GROUP_EVIDENCE = [
+    ("Файл: открытие/сохранение/сессии", "documents.cpp, sessions.py, absent-files.py — открытие, правка, сохранение по байтам, авария и восстановление черновиков"),
+    ("Правка строк/сортировка", "line-sort.cpp (16 команд на эталонах), column-editor.cpp, edit-commands.cpp"),
+    ("Буфер обмена", "clipboard-history.cpp — история и вставка из панели"),
+    ("Поиск и замена", "find-in-files.py, replace-in-files.py, mark-dialog.cpp, mark-styles.cpp — включая пакетную замену с отменой"),
+    ("Кодировки и концы строк", "encodings.cpp, file-language.cpp, sessions.py (CP932/CP950 по байтам), documents.cpp (EOL)"),
+    ("Языки Lexilla", "languages.cpp — выбор языка меняет подсветку и сохраняется"),
+    ("Вкладки и две области", "tab-context.cpp, split-views.py, pinned-tabs.cpp, windows-dialog.cpp"),
+    ("Панель «Папка как Проект»", "workspace.py — корни, контекстные команды, терминал/PowerShell"),
+    ("Проект-панели", "project-panel.py — XML-области, команды редактирования, сохранение копии"),
+    ("Внешние программы", "desktop-folders.py — терминал/PowerShell/стандартное приложение через реальные запуски-рекордеры"),
+    ("Переводы интерфейса", "ui-language.cpp, preferences-language.cpp, file-language.cpp — подписи против nativeLang"),
+    ("Плагин XML Tools", "xmltools.py + приёмка packaging.py — Pretty print по эталону QuickXml"),
+]
+
+STATUS_ORDER = ("test-reference", "logic-only", "dynamic", "no-handler")
 STATUS_RU = {
-    "tested": "проверено тестом",
-    "implemented": "есть реализация без именующего теста",
+    "test-reference": "есть ссылка в тесте (не доказательство поведения)",
+    "logic-only": "ссылка в логике порта, тест не именует",
     "dynamic": "динамическое семейство",
-    "windows-only": "только Win32",
     "no-handler": "пробел: нет обработчика",
 }
 
 
-def main():
+def translation_ids(language):
+    text = (REPO / "PowerEditor/installer/nativeLang" / language).with_suffix(".xml").read_text(encoding="utf-8")
+    block = text.split("<Commands>", 1)[1].split("</Commands>", 1)[0]
+    return set(re.findall(r'<Item id="(\d+)"', block))
+
+
+def build_report():
     rows = main_menu_rows() + tab_context_rows() + panel_rows()
     unique = {}
     order = []
@@ -185,32 +252,30 @@ def main():
         if row["id"] not in unique:
             unique[row["id"]] = row
             order.append(row["id"])
-        else:
-            unique[row["id"]].setdefault("also", []).append(row["path"])
     rows = [unique[key] for key in order]
 
-    logic = scan_tokens(list(PREVIEW.glob("*.h")) + list(PREVIEW.glob("*.cpp"))
-                        + list((PREVIEW / "plugins").rglob("*.cpp")) + list((PREVIEW / "plugins").rglob("*.h")))
+    source_files = list(PREVIEW.glob("*.h")) + list(PREVIEW.glob("*.cpp")) \
+        + list((PREVIEW / "plugins").rglob("*.cpp")) + list((PREVIEW / "plugins").rglob("*.h"))
+    logic = scan_tokens(source_files)
     for token, files in list(logic.items()):
         logic[token] = sorted(f for f in files if f != "upstream-menu.h")
         if not logic[token]:
             del logic[token]
-    # toolbar.cpp verifies the presence and order of toolbar buttons, never their
-    # behavior: a mention there is not evidence of a working command.
     test_files = [p for p in list((PREVIEW / "tests").glob("*.cpp")) + list((PREVIEW / "tests").glob("*.py"))
-                  + list((PREVIEW / "tests").glob("*.sh")) if p.name != "toolbar.cpp"]
+                  + list((PREVIEW / "tests").glob("*.sh"))
+                  if p.name not in STRUCTURAL_TESTS and p.name != SELF_NAME]
     tests = scan_tokens(test_files)
 
-    values0 = command_values()
-    arith = arithmetic_ranges(values0)
+    values = command_values()
+    logic_sources = [p.read_text(encoding="utf-8", errors="replace") for p in source_files]
+    arith = arithmetic_ranges(values, logic_sources)
     for token in arith:
         logic.setdefault(token, ["арифметический цикл по диапазону id"])
 
     languages = generated_languages()
     encodings = encoding_table()
-    lang_rows = [r for r in rows if r["id"].startswith("IDM_LANG_") and r["id"] not in
-                 {"IDM_LANGSTYLE_CONFIG_DLG"}]
-    regional = [r for r in rows if is_regional_encoding(r["id"], None)]
+    lang_rows = [r for r in rows if r["id"].startswith("IDM_LANG_") and r["id"] != "IDM_LANGSTYLE_CONFIG_DLG"]
+    regional = [r for r in rows if r["id"].startswith("IDM_FORMAT_") and r["id"] not in CONVERSION_IDS]
     grouped = {r["id"] for r in lang_rows} | {r["id"] for r in regional}
 
     lang_missing = sorted(r["id"] for r in lang_rows if r["id"] not in languages)
@@ -219,36 +284,33 @@ def main():
     for row in rows:
         command = row["id"]
         row["family"] = None
+        row["covered"] = False
         if command in grouped:
             if command.startswith("IDM_LANG_"):
                 row["family"] = "lang"
                 row["covered"] = command in languages
-                row["family_test"] = "languages.cpp"
             else:
                 row["family"] = "enc"
                 row["covered"] = command in encodings
-                row["family_test"] = "encodings.cpp/file-language.cpp"
         if command in DYNAMIC:
             row["status"] = "dynamic"
             row["evidence"] = DYNAMIC[command]
-        elif command in WINDOWS_ONLY:
-            row["status"] = "windows-only"
-            row["evidence"] = WINDOWS_ONLY[command]
         elif row["family"] and row["covered"]:
-            row["status"] = "tested" if command in tests or row["family_test"] else "implemented"
-            row["evidence"] = f"семейство: {row['family_test']}"
+            # Family membership in the generated registration is implementation evidence;
+            # behavioral proof of the family is reported in the group table, not per row.
+            row["status"] = "test-reference" if command in tests else "logic-only"
+            row["evidence"] = "семейная регистрация" + ("; " + ", ".join(sorted(tests[command])[:3]) if command in tests else "")
         elif command in tests:
-            row["status"] = "tested"
+            row["status"] = "test-reference"
             row["evidence"] = ", ".join(sorted(tests[command])[:4])
         elif command in logic:
-            row["status"] = "implemented"
+            row["status"] = "logic-only"
             row["evidence"] = ", ".join(sorted(logic[command])[:4])
         else:
             row["status"] = "no-handler"
             row["evidence"] = ""
 
     def units():
-        """Count family rows as one unit each plus individual commands."""
         seen_families = set()
         for row in rows:
             if row["family"]:
@@ -263,87 +325,149 @@ def main():
         counts[row["status"]] += 1
     total = len(units_list)
 
+    # Translations: population = menu commands resolvable to a numeric id.
+    # A row absent from nativeLang Commands is NOT a missing translation — the
+    # original itself has no entry and the RC English text is the fallback.
+    translated = {lang: translation_ids(lang) for lang in ("english.xml", "russian.xml")}
+    i18n = {}
+    for language, ids in translated.items():
+        population = [row for row in rows if row["path"] not in ("Папка как Проект", "Проект")
+                      and not row["path"].startswith("Вкладка") and not row["family"]
+                      and row["status"] != "dynamic" and row["id"] in values]
+        with_entry = [row["id"] for row in population if str(values[row["id"]]) in ids]
+        no_entry = sorted(row["id"] for row in population if str(values[row["id"]]) not in ids)
+        i18n[language] = {"with": len(with_entry), "population": len(population), "no_entry": no_entry}
+    diff = sorted(set(i18n["english.xml"]["no_entry"]) ^ set(i18n["russian.xml"]["no_entry"]))
+
+    # Editor context menu comparison.
+    ref = editor_context_reference()
+    inv = {v: k for k, v in values.items()}
+    ref_ids = sorted(inv.get(n, str(n)) for n in ref["ids"])
+    port_ids = port_context_ids()
+    ref_named = ref["named"]
+    require(len(port_ids) >= 5, "port editor context menu extraction failed")
+
     out = []
     out.append("# Сверка меню с ресурсами Notepad++\n")
     out.append("Знаменатель: **%d единиц** — строки-команды главного меню ресурса IDR_M30_MENU "
                "(menu-data.py читает Notepad_plus.rc), контекстного меню вкладки по умолчанию "
-               "(NppNotification.cpp) и семейства панелей «Папка как Проект»/«Проект» из menuCmdID.h. "
-               "Команда, повторённая в нескольких меню, считается один раз. Однотипные семейства "
-               "сгруппированы: языки IDM_LANG_* (%d строк ресурса) — одна единица, региональные "
-               "кодировки IDM_FORMAT_* (%d строк) — одна единица; внутри семейства учтён каждый член."
+               "(NppNotification.cpp) и наборы команд панелей из fileBrowser_rc.h/ProjectPanel_rc.h "
+               "(28 определений; определение не означает показанный пункт). Команда, повторённая "
+               "в нескольких меню, считается один раз. Однотипные семейства сгруппированы: языки "
+               "IDM_LANG_* (%d строк ресурса) — одна единица, региональные кодировки IDM_FORMAT_* "
+               "(%d строк) — одна единица; внутри семейства учтён каждый член."
                % (total, len(lang_rows), len(regional)))
     out.append("")
-    out.append("| Статус | Единиц |")
+    out.append("| Счётчик | Единиц |")
     out.append("| --- | ---: |")
     for status in STATUS_ORDER:
         out.append(f"| {STATUS_RU[status]} | {counts[status]} |")
     out.append(f"| **всего** | **{total}** |")
     out.append("")
-    out.append("Статусы: **проверено тестом** — id или семейство названо в tests/; "
-               "**есть реализация без именующего теста** — ссылка в логике порта есть, теста нет; "
-               "**пробел** — строка генерируется в меню, но ничем не обслуживается и вечно недоступна. "
-               "Совпадение подписи не считается доказательством: учитываются только ссылки на id команды.\n")
+    out.append("«Есть ссылка в тесте» — текстовое совпадение id в сценарном тесте: связь, а не "
+               "доказательство поведения. Структурные проверки присутствия/порядка (toolbar.cpp) и сама "
+               "эта сверка из доказательств исключены. Настоящие пользовательские проверки по группам — "
+               "в разделе «Поведенческие доказательства по группам» ниже.\n")
 
     out.append("## Семейства\n")
-    out.append("| Семейство | Покрыто | Пробелы внутри | Доказательство |")
-    out.append("| --- | --- | --- | --- |")
-    out.append("| Языки (IDM_LANG_*) | %d/%d | %s | languages.h + language-data.py, tests/languages.cpp |"
+    out.append("| Семейство | Покрыто регистрацией | Не покрыто внутри |")
+    out.append("| --- | --- | --- |")
+    out.append("| Языки (IDM_LANG_*) | %d/%d | %s |"
                % (len(lang_rows) - len(lang_missing), len(lang_rows),
                   ", ".join(lang_missing) if lang_missing else "—"))
-    out.append("| Региональные кодировки (IDM_FORMAT_*) | %d/%d | %s | encodings.h, tests/encodings.cpp |"
+    out.append("| Региональные кодировки (IDM_FORMAT_*) | %d/%d | %s |"
                % (len(regional) - len(enc_missing), len(regional),
                   ", ".join(enc_missing) if enc_missing else "—"))
 
+    out.append("\n## Контекстное меню редактора\n")
+    out.append("Образец оригинала — CONTEXTMENU_XML_CONTENT (NppConstants.h): команды Edit по именам "
+               "(%s) и числовые id семейства стилей токенов Mark: %s. Порт создаёт editorContextMenu "
+               "(window.cpp) из %d команд: %s. Существенные пробелы против образца: Begin/End Select "
+               "обычный и колоночный, UPPERCASE/lowercase, Open File, Search on Internet; пункты стилей "
+               "токенов не вынесены (семейство Mark доступно из главного меню и проверено "
+               "mark-dialog.cpp/mark-styles.cpp). Undo/Redo в образце отсутствуют — расширение порта."
+               % (", ".join(ref_named) if ref_named else "—",
+                  ", ".join(ref_ids) if ref_ids else "—",
+                  len(port_ids), ", ".join(port_ids)))
+
     gaps = [row for row in rows if row["status"] == "no-handler"]
-    untested = [row for row in rows if row["status"] == "implemented" and not row["family"]]
+    untested = [row for row in rows if row["status"] == "logic-only" and not row["family"]]
     out.append(f"\n## Открытые пробелы без обработчика ({len(gaps)} команд, семейства учтены выше)\n")
     out.append("| Команда | Меню | Строка ресурса | Сочетание по умолчанию |")
     out.append("| --- | --- | --- | --- |")
     for row in sorted(gaps, key=lambda r: (r["path"], r["label"])):
         out.append(f"| {row['id']} | {row['path']} | {row['label']} | {row['hint']} |")
-    out.append(f"\n## Реализовано без именующего теста ({len(untested)})\n")
+    out.append(f"\n## Ссылка в логике без именующего теста ({len(untested)})\n")
     out.append("| Команда | Меню | Строка ресурса | Связь |")
     out.append("| --- | --- | --- | --- |")
     for row in sorted(untested, key=lambda r: (r["path"], r["label"])):
         out.append(f"| {row['id']} | {row['path']} | {row['label']} | {row['evidence']} |")
-    out.append(f"\n## Только Win32 по согласованию ({counts['windows-only']})\n")
-    out.append("| Команда | Обоснование |")
-    out.append("| --- | --- |")
-    for row in rows:
-        if row["status"] == "windows-only":
-            out.append(f"| {row['id']} | {row['evidence']} |")
-
-    values = command_values()
-    translated = {}
-    for language in ("english.xml", "russian.xml"):
-        translated[language] = translation_ids(language)
-    i18n_missing = {}
-    for language, ids in translated.items():
-        missing = sorted(row["id"] for row in rows
-                         if str(values.get(row["id"], -1)) not in ids and not row["family"]
-                         and row["status"] != "dynamic"
-                         # Tab context and panel entries live in the TabBar/other nativeLang sections.
-                         and row["path"] not in ("Папка как Проект", "Проект") and not row["path"].startswith("Вкладка"))
-        i18n_missing[language] = missing
 
     out.append("\n## Переводы команд (nativeLang)\n")
-    out.append("| Ресурс | Строк в <Commands> | Команд меню без перевода |")
-    out.append("| --- | ---: | --- |")
+    out.append("Выборка: команды главного меню с числовым id (без панелей и вкладки — они в других "
+               "разделах XML, без сгруппированных семейств и динамики). Для строки, которой нет "
+               "в <Commands> самого оригинала, действует исходный fallback — английский текст ресурса "
+               "меню; это НЕ недостающий перевод, а устройство оригинала.\n")
+    out.append("| Ресурс | Строк в <Commands> | Из выборки имеют запись | Без записи в оригинале (fallback) |")
+    out.append("| --- | ---: | ---: | --- |")
     for language in ("english.xml", "russian.xml"):
-        missing = i18n_missing[language]
-        sample = ", ".join(missing[:8]) + ("…" if len(missing) > 8 else "")
-        out.append(f"| {language} | {len(translated[language])} | {len(missing)}: {sample} |")
+        data = i18n[language]
+        sample = ", ".join(data["no_entry"][:6]) + ("…" if len(data["no_entry"]) > 6 else "")
+        out.append(f"| {language} | {len(translated[language])} | {data['with']}/{data['population']} | {len(data['no_entry'])}: {sample} |")
     out.append("")
-    out.append("Подписи меню подставляются из каталога nativeLang по числовому id с откатом "
-               "на английский текст ресурса (upstream-menu.h); поведение, зависящее от языка, "
-               "проверяют tests/ui-language.cpp, tests/preferences-language.cpp и tests/file-language.cpp.")
+    if diff:
+        out.append(f"Расхождение выборок EN/RU по наличию записи: {', '.join(diff)}")
+    else:
+        out.append("Выборки EN и RU по наличию записи совпадают полностью — языкового расхождения нет. "
+                   "Совпадение самих подписей проверяется живой сверкой tests/menu-parity.")
 
-    report = PREVIEW / "menu-coverage.md"
-    report.write_text("\n".join(out) + "\n", encoding="utf-8")
-    print(f"total {total}: " + ", ".join(f"{s}={counts[s]}" for s in STATUS_ORDER))
-    print(f"languages missing: {lang_missing}")
-    print(f"encodings missing: {enc_missing}")
-    print(f"wrote {report}")
+    out.append("\n## Поведенческие доказательства по группам\n")
+    out.append("| Группа | Сценарии |")
+    out.append("| --- | --- |")
+    for name, evidence in GROUP_EVIDENCE:
+        out.append(f"| {name} | {evidence} |")
+    out.append("| Группы пробелов из раздела выше | доказательств нет — команды не обслуживаются |")
+
+    out.append("\n## Воспроизводимая сверка живого меню\n")
+    out.append("tests/menu-parity.cpp (зонд LD_PRELOAD) выводит реальные числовые id, порядок, подписи "
+               "и сочетания установленного меню в EN и RU; tests/menu-parity.py сравнивает вывод с "
+               "ожиданиями из ресурсов. Протокол построчный: `id|глубина|путь|подпись|сочетание|enabled`.")
+
+    return "\n".join(out) + "\n", counts, total
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--check", action="store_true", help="verify the committed report matches the sources (default)")
+    mode.add_argument("--update", action="store_true", help="rewrite menu-coverage.md from the sources")
+    args = parser.parse_args()
+
+    try:
+        report, counts, total = build_report()
+    except AuditError as error:
+        print(f"menu-audit: invariant failed: {error}", file=sys.stderr)
+        return 2
+
+    if args.update:
+        REPORT.write_text(report, encoding="utf-8")
+        print(f"updated {REPORT}")
+        return 0
+
+    if not REPORT.exists():
+        print(f"menu-audit: {REPORT} missing — run with --update", file=sys.stderr)
+        return 1
+    current = REPORT.read_text(encoding="utf-8")
+    if current != report:
+        theirs = current.splitlines()
+        ours = report.splitlines()
+        delta = list(difflib.unified_diff(theirs, ours, lineterm=""))
+        print(f"menu-audit: menu-coverage.md is stale ({len(delta)} diff lines) — regenerate with --update. First differences:", file=sys.stderr)
+        for line in delta[:24]:
+            print(line, file=sys.stderr)
+        return 1
+    print(f"PASS menu-audit: menu-coverage.md matches the sources "
+          f"({total} units: " + ", ".join(f"{s}={counts[s]}" for s in STATUS_ORDER) + ")")
     return 0
 
 
