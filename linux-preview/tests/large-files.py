@@ -1,0 +1,275 @@
+"""Large documents and write-failure scenarios on the installed binary.
+
+X11 (private Xvfb through the sessions harness) and headless KWin Wayland:
+  * large-edit/large-reopen — reproducible ~48 MiB UTF-8 with BOM, Cyrillic and
+    CRLF: open, edit at the start and the end, Ctrl+S, reopen; the driver
+    verifies the exact bytes and sha256 independently of the editor;
+  * save-fail — controlled ENOSPC injected mid-write of the temporary output
+    file (LD_PRELOAD interposition in the probe, no real disk pressure):
+    error dialog, original bytes intact, edit retained in the window,
+    successful retry;
+  * saveas-fail — the same for Save As: no partial output file, the tab keeps
+    its original binding, successful retry rebinds to the copy;
+  * large-crash/large-recovered — unsaved edit of the large file backed up by
+    the periodic snapshot is recovered after SIGKILL.
+"""
+
+import hashlib
+import os
+from pathlib import Path
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from xml.etree import ElementTree
+
+preview = Path(__file__).resolve().parents[1]
+work = preview / "work"
+sys.path.insert(0, str(preview / "tests"))
+import sessions
+import packaging
+
+BIG = "большой.txt"
+MEDIUM = "сбой.txt"
+SOURCE = "источник.txt"
+COPY = "копия.txt"
+
+
+def big_content(target_size):
+    """Reproducible UTF-8 content with BOM, Cyrillic and CRLF."""
+    line = "строка {:07d}: Проверка кириллицы ABCDEFGHIJKLMNOPQRSTUVWXYZ повторение содержимого строки\r\n"
+    out = bytearray()
+    index = 0
+    while len(out) < target_size:
+        out += line.format(index).encode("utf-8")
+        index += 1
+    return b"\xef\xbb\xbf" + bytes(out)
+
+
+def sha256(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def editor_length(data):
+    """Scintilla length in bytes: decoded UTF-8 document without the BOM."""
+    assert data.startswith(b"\xef\xbb\xbf")
+    return len(data) - 3
+
+
+def run(binary, profile_dir, stage, *args, extra_env=None, timeout=180):
+    env = dict(os.environ)
+    env.update(profile_dir.env)
+    env["NPP_SESSION_TEST_STAGE"] = stage
+    if extra_env:
+        env.update(extra_env)
+    log = profile_dir.directory / f"{stage}.log"
+    with log.open("wb") as out:
+        proc = subprocess.run([binary, *args], cwd=profile_dir.directory, env=env,
+                              stdout=out, stderr=subprocess.STDOUT, timeout=timeout)
+    if proc.returncode:
+        tail = log.read_bytes().decode(errors="replace")[-2000:]
+        raise RuntimeError(f"{stage}: editor exited rc={proc.returncode}\n{tail}")
+    return log.read_bytes().decode(errors="replace")
+
+
+class Profile:
+    def __init__(self, directory, base_env):
+        self.directory = directory
+        self.env = dict(base_env, NPP_UI_LANGUAGE="russian")
+        directory.mkdir(parents=True)
+        for var in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME",
+                    "XDG_RUNTIME_DIR", "TMPDIR", "HOME"):
+            if var == "XDG_RUNTIME_DIR" and var in base_env:
+                continue  # Wayland: the compositor socket lives in the shared runtime dir
+            path = directory / var.lower()
+            path.mkdir(mode=0o700, exist_ok=True)
+            self.env[var] = str(path)
+        self.session = Path(self.env["XDG_CONFIG_HOME"]) / "notepad-plus-plus" / "session"
+
+
+def fault_env(profile_dir, basename, after):
+    return {"NPP_FAULT_DIR": str(profile_dir.directory) + "/", "NPP_FAULT_BASE": basename,
+            "NPP_FAULT_AFTER": str(after)}
+
+
+def scenarios(root, env, binary, big, label):
+    big_len = editor_length(big)
+    start_mark = b"START-MARK\r\n"
+    end_mark = b"\r\nEND-MARK"
+    edited_big = big[:3] + start_mark + big[3:] + end_mark
+    edited_len = big_len + len(start_mark) + len(end_mark)
+
+    # 1. open large, edit start+end, save; verified externally by exact bytes and hash
+    p = Profile(root / f"{label}-large-edit", env)
+    shutil_bytes = (p.directory / BIG)
+    shutil_bytes.write_bytes(big)
+    run(binary, p, "large-edit", "-nosession", BIG,
+        extra_env={"NPP_LARGE_LEN": str(big_len)})
+    on_disk = (p.directory / BIG).read_bytes()
+    assert on_disk == edited_big, f"large-edit: disk bytes diverge, size {len(on_disk)} vs {len(edited_big)}"
+    print(f"PASS {label} large-edit: {len(big)} bytes opened/edited/saved, sha256={sha256(on_disk)}", flush=True)
+
+    # 2. reopen the saved large file
+    p = Profile(root / f"{label}-large-reopen", env)
+    (p.directory / BIG).write_bytes(edited_big)
+    run(binary, p, "large-reopen", "-nosession", BIG,
+        extra_env={"NPP_LARGE_LEN2": str(edited_len)})
+    assert sha256((p.directory / BIG).read_bytes()) == sha256(edited_big)
+    print(f"PASS {label} large-reopen: reload verified in-editor and by hash", flush=True)
+
+    def cut_lines(data, limit):
+        # valid UTF-8 fixture slice: end at the last CRLF at or before the limit
+        end = data.rfind(b"\r\n", 0, limit)
+        assert end > 0, "fixture has no CRLF before the limit"
+        return data[:end + 2]
+
+    # 3. controlled write failure on save of an existing document
+    medium = cut_lines(big, 8 * 1024 * 1024)
+    p = Profile(root / f"{label}-save-fail", env)
+    (p.directory / MEDIUM).write_bytes(medium)
+    run(binary, p, "save-fail", "-nosession", MEDIUM,
+        extra_env={"NPP_MEDIUM_LEN": str(editor_length(medium)),
+                   **fault_env(p, MEDIUM, 256 * 1024)})
+    final = (p.directory / MEDIUM).read_bytes()
+    assert final.endswith(b"\r\nRETRY-MARK") and len(final) == len(medium) + len(b"\r\nRETRY-MARK")
+    print(f"PASS {label} save-fail: mid-write ENOSPC, error dialog, disk intact, edit retained, retry saved", flush=True)
+
+    # 4. controlled write failure on Save As
+    source = cut_lines(big, 2 * 1024 * 1024)
+    p = Profile(root / f"{label}-saveas-fail", env)
+    (p.directory / SOURCE).write_bytes(source)
+    run(binary, p, "saveas-fail", "-nosession", SOURCE,
+        extra_env=fault_env(p, COPY, 256 * 1024))
+    copy_bytes = (p.directory / COPY).read_bytes()
+    assert copy_bytes.endswith(b"\r\nCOPY-MARK")
+    assert (p.directory / SOURCE).read_bytes() == source
+    print(f"PASS {label} saveas-fail: no partial output, binding kept, retry exact", flush=True)
+
+    # 5. crash recovery of an unsaved large-file edit after the periodic snapshot
+    p = Profile(root / f"{label}-large-crash", env)
+    (p.directory / BIG).write_bytes(big)
+    env_run = dict(os.environ)
+    env_run.update(p.env)
+    env_run["NPP_SESSION_TEST_STAGE"] = "large-crash"
+    env_run["NPP_LARGE_LEN"] = str(big_len)
+    log = (p.directory / "large-crash.log").open("wb")
+    app = subprocess.Popen([binary, BIG], cwd=p.directory, env=env_run, stdout=log, stderr=subprocess.STDOUT)
+    try:
+        deadline = time.monotonic() + 120
+        backed_up = False
+        while time.monotonic() < deadline:
+            if app.poll() is not None:
+                raise RuntimeError(f"large-crash: editor exited before the kill, rc={app.returncode}")
+            try:
+                manifest = ElementTree.parse(p.session / "session.xml")
+                for entry in manifest.findall("./Session/mainView/File"):
+                    name = entry.get("backupFilePath")
+                    if entry.get("filename") == str(p.directory / BIG) and name and Path(name).name == name:
+                        backup = (p.session / name).read_bytes()
+                        if backup.endswith("\r\nCRASH-MARK".encode()):
+                            backed_up = True
+            except (FileNotFoundError, ElementTree.ParseError):
+                pass
+            if backed_up:
+                break
+            time.sleep(0.2)
+        assert backed_up, "large-crash: snapshot backup with the edit never appeared"
+        app.kill()
+        assert app.wait(timeout=10) == -signal.SIGKILL
+    finally:
+        log.close()
+        if app.poll() is None:
+            app.kill()
+            app.wait()
+    run(binary, p, "large-recovered", BIG,
+        extra_env={"NPP_LARGE_LEN3": str(big_len + len(b"\r\nCRASH-MARK"))})
+    print(f"PASS {label} large-crash/recovered: snapshot backup, SIGKILL, exact recovery", flush=True)
+
+
+def compile_injector(out_path):
+    subprocess.run(["c++", "-std=c++17", "-fPIC", "-shared", "-Wall",
+                    str(preview / "tests/write-fault.cpp"), "-o", str(out_path)], check=True)
+
+
+def x11_exercise(binary, big):
+    def exercise(root, env):
+        compile_injector(root / "libwritefault.so")
+        env = dict(env, LD_PRELOAD="libsession-probe.so libwritefault.so")
+        scenarios(root, env, str(binary), big, "x11")
+    return exercise
+
+
+def wayland(root, env, binary, big):
+    base = dict(env)
+    for n in ("DISPLAY", "XAUTHORITY", "QT_QPA_PLATFORM", "WAYLAND_DISPLAY",
+              "XDG_SESSION_ID", "XDG_SEAT", "SESSION_MANAGER"):
+        base.pop(n, None)
+    runtime = Path(tempfile.mkdtemp(prefix="nppwl-", dir="/tmp"))
+    runtime.chmod(0o700)
+    base.update(XDG_SESSION_TYPE="wayland", LIBGL_ALWAYS_SOFTWARE="1", QT_QUICK_BACKEND="software",
+                KWIN_COMPOSE="Q", GALLIUM_DRIVER="llvmpipe", NO_AT_BRIDGE="1",
+                XDG_RUNTIME_DIR=str(runtime))
+    base.pop("LD_PRELOAD", None)
+    base.pop("LD_LIBRARY_PATH", None)
+    socket = "npp-large-wl"
+    probe_path = env["LD_LIBRARY_PATH"]
+    probe_name = env["LD_PRELOAD"]
+    with open(root / "kwin.log", "wb") as log:
+        wm = subprocess.Popen(["kwin_wayland", "--virtual", "--width", "1280", "--height", "800",
+                               "--no-lockscreen", "--no-global-shortcuts", "--no-kactivities",
+                               "--socket", socket], env=base, stdout=log, stderr=subprocess.STDOUT)
+        try:
+            deadline = time.monotonic() + 10
+            while not (runtime / socket).is_socket():
+                if time.monotonic() > deadline or wm.poll() is not None:
+                    raise RuntimeError("private KWin Wayland compositor startup failed")
+                time.sleep(.05)
+            wl = dict(base, WAYLAND_DISPLAY=socket, QT_QPA_PLATFORM="wayland",
+                      LD_PRELOAD=probe_name, LD_LIBRARY_PATH=probe_path)
+            scenarios(root, wl, str(binary), big, "wayland")
+        finally:
+            wm.terminate()
+            try:
+                wm.wait(4)
+            except subprocess.TimeoutExpired:
+                wm.kill()
+                wm.wait()
+    print("PASS wayland: same large-file scenarios through the installed binary", flush=True)
+
+
+def main():
+    big = big_content(48 * 1024 * 1024)
+    print(f"large fixture: {len(big)} bytes, sha256={sha256(big)}", flush=True)
+    scratch = work / "large-files-check"
+    scratch.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="large-", dir=scratch) as temp:
+        root = Path(temp)
+        tarball = packaging.build_package()
+        _, binary, _ = packaging.install_isolated(tarball, root / "install-root")
+        sessions.main(x11_exercise(binary, big), preview / "tests/large-files.cpp",
+                      scratch, binary=binary)
+        # Wayland round inside the same scratch but outside the X11 harness.
+        with tempfile.TemporaryDirectory(prefix="large-wl-", dir=scratch) as temp_wl:
+            wl_root = Path(temp_wl)
+            env = dict(os.environ)
+            env["LD_PRELOAD"] = "libsession-probe.so"
+            # The probe lives in the sessions scratch temp dir, which is already gone;
+            # compile our own copy here for the compositor round.
+            probe = wl_root / "libsession-probe.so"
+            scintilla = preview.parent / "scintilla"
+            subprocess.run(["c++", "-std=c++17", "-fPIC", "-shared", "-Wall", "-Wextra", "-DSCINTILLA_QT=1",
+                            "-I" + str(scintilla / "qt/ScintillaEditBase"), "-I" + str(scintilla / "include"),
+                            "-I" + str(scintilla / "src"), "-I" + str(preview.parent / "PowerEditor/src"),
+                            str(preview / "tests/large-files.cpp"), "@" + str(work / "qt-widgets.flags"),
+                            "-o", str(probe)], check=True)
+            compile_injector(wl_root / "libwritefault.so")
+            env["LD_PRELOAD"] = probe.name + " libwritefault.so"
+            env["LD_LIBRARY_PATH"] = str(wl_root)
+            wayland(wl_root, env, binary, big)
+    print("PASS large-files: all scenarios on the installed binary under X11 and KWin Wayland", flush=True)
+
+
+if __name__ == "__main__":
+    main()
