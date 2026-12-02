@@ -521,7 +521,10 @@ void spellingLifecycle(QMainWindow &window, QTabWidget &tabs)
 	require(text(survivor) == u8"ⅰⅰax", "the surviving view keeps the shared edits");
 
 	click(survivor);
-	append(survivor, "y");
+	// A separate insertion away from the earlier append: contiguous appends would
+	// legitimately coalesce into one undo step inside Scintilla.
+	survivor.send(SCI_SETSEL, 0, 0);
+	survivor.sends(SCI_REPLACESEL, 0, "y");
 	survivor.send(SCI_UNDO);
 	require(text(survivor) == u8"ⅰⅰax", "undo in the surviving view reverts only the last edit");
 	command(window, IDM_FILE_SAVE);
