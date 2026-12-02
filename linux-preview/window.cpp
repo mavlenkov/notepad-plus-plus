@@ -8,6 +8,7 @@
 #include <tuple>
 #include <utility>
 #include <ctime>
+#include <dlfcn.h>
 
 #include <QAction>
 #include <QActionGroup>
@@ -23,6 +24,7 @@
 #include <QTranslator>
 
 #include "ui-language.h"
+#include "plugin-api.h"
 #include <QDateTime>
 #include <QDialog>
 #include <QDialogButtonBox>
@@ -30,6 +32,7 @@
 #include <QDropEvent>
 #include <QEventLoop>
 #include <QFile>
+#include <QCoreApplication>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QFileSystemWatcher>
@@ -652,6 +655,11 @@ public:
 	void finishStartup();
 	bool startSession(bool bypass, bool demo, bool monitorOnOpen);
 	void loadSessionFile(const QString &path);
+	void loadPlugins();
+	QMenu *pluginsMenuFor(const QString &path);
+	intptr_t pluginScintilla(unsigned int message, uintptr_t wParam, intptr_t lParam);
+	intptr_t pluginDocumentText(char *buffer, intptr_t capacity);
+	void pluginReplaceDocument(const char *text, intptr_t length);
 
 protected:
 	void closeEvent(QCloseEvent *event) override;
@@ -765,6 +773,7 @@ private:
 	void addWorkspacePanel();
 	void addProjectPanels();
 	void loadWorkspaceState();
+	QVector<QPair<QString, void *>> _pluginModules;
 	void saveDockLayout();
 	void saveProjectPanelSettings();
 	bool checkProjectPanels();
@@ -1623,8 +1632,143 @@ void PreviewWindow::loadSessionFile(const QString &path)
 		showFileError(NppUiLanguage::message("FileInaccessibleUserSession", "title"), NppUiLanguage::port("session.files-missing"), unsupported.join('\n'));
 }
 
+QMenu *PreviewWindow::pluginsMenuFor(const QString &path)
+{
+	QMenu *root = _menus.pluginsMenu();
+	if (!root || path.isEmpty())
+		return nullptr;
+	for (QAction *action : root->actions())
+		if (action->menu() && action->text() == path)
+			return action->menu();
+	return root->addMenu(path);
+}
+
+namespace {
+
+// The preview runs one window per process, so the host callbacks may use this single
+// instance pointer. A multi-window design would pass the window through the user pointer.
+PreviewWindow *pluginWindow = nullptr;
+
+intptr_t hostScintilla(unsigned int message, uintptr_t wParam, intptr_t lParam)
+{
+	return pluginWindow ? pluginWindow->pluginScintilla(message, wParam, lParam) : 0;
+}
+
+void hostAddCommand(void *user, const char *menuPath, const char *title, const char *shortcut,
+	void (*callback)(void *), void *callbackData)
+{
+	auto *window = static_cast<PreviewWindow *>(user);
+	QMenu *menu = window->pluginsMenuFor(QString::fromUtf8(menuPath ? menuPath : ""));
+	if (!menu || !callback)
+		return;
+	auto *action = menu->addAction(QString::fromUtf8(title ? title : ""));
+	if (shortcut && *shortcut)
+		action->setShortcut(QKeySequence(QString::fromUtf8(shortcut)));
+	QObject::connect(action, &QAction::triggered, action, [callback, callbackData]() { callback(callbackData); });
+}
+
+void hostMessageBox(void *user, int warning, const char *title, const char *text)
+{
+	auto *window = static_cast<PreviewWindow *>(user);
+	// Non-modal on purpose: plugin commands must return to the event loop.
+	auto *box = new QMessageBox(warning ? QMessageBox::Warning : QMessageBox::Information,
+		QString::fromUtf8(title ? title : ""), QString::fromUtf8(text ? text : ""), QMessageBox::Ok, window);
+	box->setAttribute(Qt::WA_DeleteOnClose);
+	box->setObjectName(QStringLiteral("pluginMessage"));
+	box->show();
+}
+
+void hostStatusMessage(void *user, const char *text)
+{
+	auto *window = static_cast<PreviewWindow *>(user);
+	window->statusBar()->showMessage(QString::fromUtf8(text ? text : ""), 10000);
+}
+
+intptr_t hostDocumentText(void *user, char *buffer, intptr_t capacity)
+{
+	return static_cast<PreviewWindow *>(user)->pluginDocumentText(buffer, capacity);
+}
+
+void hostReplaceDocument(void *user, const char *text, intptr_t length)
+{
+	static_cast<PreviewWindow *>(user)->pluginReplaceDocument(text, length);
+}
+
+} // namespace
+
+intptr_t PreviewWindow::pluginScintilla(unsigned int message, uintptr_t wParam, intptr_t lParam)
+{
+	if (auto *page = currentDocument())
+		return page->send(message, wParam, lParam);
+	return 0;
+}
+
+intptr_t PreviewWindow::pluginDocumentText(char *buffer, intptr_t capacity)
+{
+	auto *page = currentDocument();
+	if (!page)
+		return 0;
+	const intptr_t length = page->send(SCI_GETLENGTH, 0, 0);
+	if (!buffer || capacity < length + 1)
+		return length + 1;
+	page->send(SCI_GETTEXT, length + 1, reinterpret_cast<intptr_t>(buffer));
+	return length + 1;
+}
+
+void PreviewWindow::pluginReplaceDocument(const char *text, intptr_t length)
+{
+	auto *page = currentDocument();
+	if (!page || !text || length < 0)
+		return;
+	const intptr_t size = page->send(SCI_GETLENGTH, 0, 0);
+	// Unlike upstream SCI_SETTEXT this stays one undoable action, so every plugin edit
+	// can be reverted with a single Undo - matching the Notepad++ experience.
+	page->send(SCI_SETTARGETRANGE, 0, size);
+	page->send(SCI_REPLACETARGET, length, reinterpret_cast<intptr_t>(text));
+	page->send(SCI_SETCURRENTPOS, 0, 0);
+	page->send(SCI_SETANCHOR, 0, 0);
+}
+
+void PreviewWindow::loadPlugins()
+{
+	pluginWindow = this;
+	QMenu *root = _menus.pluginsMenu();
+	if (!root)
+		return;
+	root->addSeparator();
+	// The interface table must outlive this function: plugins keep the pointer.
+	static NppPluginHostV1 host{hostScintilla, hostAddCommand, hostMessageBox, hostStatusMessage, hostDocumentText, hostReplaceDocument};
+	// Plugins are loaded from two roots, like Notepad++ ships some plugins next to the
+	// executable and installs others per user: the user config plugins directory plus
+	// the plugins directory beside the binary (the preview build drops modules there).
+	QStringList roots{QStandardPaths::writableLocation(QStandardPaths::AppConfigLocation) + QStringLiteral("/plugins"),
+		QCoreApplication::applicationDirPath() + QStringLiteral("/plugins")};
+	QSet<QString> loaded;
+	for (const QString &base : roots)
+	for (const QFileInfo &entry : QDir(base).entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot, QDir::Name)) {
+		if (loaded.contains(entry.fileName()))
+			continue;
+		const QString module = entry.absoluteFilePath() + QLatin1Char('/') + entry.fileName() + QStringLiteral(".so");
+		if (!QFile::exists(module))
+			continue;
+		void *handle = dlopen(module.toUtf8().constData(), RTLD_NOW | RTLD_LOCAL);
+		if (!handle) {
+			statusBar()->showMessage(QStringLiteral("Plugin %1: %2").arg(entry.fileName(), QString::fromUtf8(dlerror())), 10000);
+			continue;
+		}
+		auto entryPoint = reinterpret_cast<NppPluginEntry>(dlsym(handle, "nppPluginEntry"));
+		if (!entryPoint || entryPoint(&host, this) != 0) {
+			dlclose(handle);
+			continue;
+		}
+		_pluginModules.append({module, handle});
+		loaded.insert(entry.fileName());
+	}
+}
+
 void PreviewWindow::finishStartup()
 {
+	loadPlugins();
 	if (_preferences.value(rememberSession, true).toBool() && NppNewDocument::settings(_preferences).addOnStartup)
 		addDocument(Source::Untitled);
 }

@@ -106,6 +106,15 @@ mkdir -p -- "$work/tmp"
         mv -- "$bridge.new" "$bridge"
     fi
 
+    plugin="$work/plugins/xmltools/xmltools.so"
+    plugin_source="$preview/plugins/xmltools/xmltools-plugin.cpp"
+    plugin_engine="$preview/plugins/xmltools/quickxml"
+    if [[ -f "$plugin_source" ]] && { [[ ! -f "$plugin" ]] || [[ "$plugin_source" -nt "$plugin" ]] || [[ -n $(find "$plugin_engine" -newer "$plugin" -print -quit 2>/dev/null) ]]; }; then
+        mkdir -p "$work/plugins/xmltools"
+        c++ -std=c++17 -O2 -w -fPIC -shared -include cstring -include cctype             "$plugin_source" "$plugin_engine/XmlParser.cpp" "$plugin_engine/XmlFormater.cpp" -o "$plugin.new"
+        mv -- "$plugin.new" "$plugin"
+    fi
+
     binary="$work/npp-linux-preview"
     if [[ ! -x "$binary" || "$preview/main.rs" -nt "$binary" || "$preview/sort_lines.rs" -nt "$binary" || "$preview/summary.rs" -nt "$binary" || "$preview/search_results.rs" -nt "$binary" || "$preview/encoding.rs" -nt "$binary" || "$preview/search.rs" -nt "$binary" || "$preview/пример.rs" -nt "$binary" ||
         "$preview/legacy.rs" -nt "$binary" || "$work/legacy-tables.rs" -nt "$binary" ||

@@ -16,12 +16,14 @@ public:
 	QAction *command(int id) const { return _commands.value(id); }
 	QAction *activate(int id);
 	QMenu *windowMenu() const { return _windowMenu; }
+	QMenu *pluginsMenu() const { return _pluginsMenu; }
 	QMenu *documentListMenu() const { return _documentListMenu; }
 
 private:
 	QHash<int, QAction *> _commands;
 	QHash<int, QList<QKeySequence>> _bindings;
 	QMenu *_windowMenu = nullptr;
+	QMenu *_pluginsMenu = nullptr;
 	QMenu *_documentListMenu = nullptr;
 };
 
@@ -68,6 +70,8 @@ inline UpstreamMenu::UpstreamMenu(QMenuBar *bar) : QObject(bar)
 				parents.append(menu);
 				if (entry.kind == Kind::Window)
 					_windowMenu = menu;
+				if (entry.depth == 0 && std::string_view(entry.folderKey) == "Plugins")
+					_pluginsMenu = menu;
 				if (entry.kind == Kind::DropList)
 					_documentListMenu = menu;
 				break;
