@@ -385,6 +385,34 @@ void cloneAndReadOnly(QMainWindow &window, ScintillaEditBase &page)
 	command(window, IDM_LANG_TEXT);
 }
 
+void autoitMixedCase(QMainWindow &window, QTabWidget &tabs)
+{
+	// AutoIt's #CS/#CE pair is the only letter-based stream pair; the search and the
+	// validation both ignore ASCII case, so any mixed-case spelling is uncommented.
+	// The a.au3 fixture is auto-detected as AutoIt and recreated by documents.sh each run.
+	tabs.setCurrentIndex(4);
+	auto *page = qobject_cast<ScintillaEditBase *>(tabs.currentWidget());
+	check(page, "a.au3 tab");
+	const QByteArray input("  #cS word #Ce\r\n");
+	check(contents(*page) == input, "a.au3 fixture bytes auto-detected");
+	check(page->send(SCI_GETEOLMODE) == SC_EOL_CRLF, "a.au3 CRLF mode");
+	select(*page, 8, 8);
+	converted(window, *page, IDM_EDIT_STREAM_UNCOMMENT, QByteArray("  word\r\n"));
+	// After Undo/Redo the stripped text is exactly what reaches the disk on Save.
+	select(*page, 8, 8);
+	command(window, IDM_EDIT_STREAM_UNCOMMENT);
+	check(contents(*page) == QByteArray("  word\r\n"), "mixed-case pair stripped before save");
+	command(window, IDM_FILE_SAVE);
+	QFile disk("a.au3");
+	check(disk.open(QIODevice::ReadOnly), "a.au3 readable after save");
+	const auto written = disk.readAll();
+	disk.close();
+	if (written != QByteArray("  word\r\n"))
+		qFatal("Saved mixed-case uncomment is %s, expected %s",
+			written.toHex().constData(), QByteArray("  word\r\n").toHex().constData());
+	tabs.setCurrentIndex(0);
+}
+
 void diskIntact(QMainWindow &window, ScintillaEditBase &page)
 {
 	command(window, IDM_LANG_CPP);
@@ -413,7 +441,7 @@ void verify()
 			window = main;
 	check(window, "real preview window");
 	auto *tabs = window->findChild<QTabWidget *>("mainDocumentTabs");
-	check(tabs && tabs->count() == 4, "documents.sh opened the isolated test documents");
+	check(tabs && tabs->count() == 5, "documents.sh opened the isolated test documents");
 	tabs->setCurrentIndex(0);
 	auto *page = qobject_cast<ScintillaEditBase *>(tabs->currentWidget());
 	check(page, "real document page");
@@ -422,6 +450,7 @@ void verify()
 	cppStreamComments(*window, *page);
 	otherLanguages(*window, *page);
 	bytePreservation(*window, *page);
+	autoitMixedCase(*window, *tabs);
 	diskIntact(*window, *page);
 	legacyEncoding(*window, *tabs);
 	cloneAndReadOnly(*window, *page);

@@ -441,10 +441,12 @@ inline bool undoStreamComment(ScintillaEditBase &editor, const Symbols &symbols,
 
 		// Only a real pair in forward order, non-overlapping, within the document, whose bytes
 		// still are the two chosen markers, may be removed; anything else is left untouched.
+		// The comparison ignores ASCII case exactly like the SCFIND_WORDSTART search above
+		// (no SCFIND_MATCHCASE), e.g. AutoIt #CS/#CE matches any mixed-case spelling.
 		if (posEndComment < posStartComment + startLength
 			|| posEndComment + endLength > docLength
-			|| rangeBytes(editor, posStartComment, posStartComment + startLength) != startComment
-			|| rangeBytes(editor, posEndComment, posEndComment + endLength) != endComment)
+			|| !nocasePrefix(rangeBytes(editor, posStartComment, posStartComment + startLength), 0, startComment)
+			|| !nocasePrefix(rangeBytes(editor, posEndComment, posEndComment + endLength), 0, endComment))
 		{
 			editor.send(SCI_ENDUNDOACTION);
 			return result;
