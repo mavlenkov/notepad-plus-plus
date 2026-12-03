@@ -100,6 +100,7 @@
 #include "hash-tools.h"
 #include "about-tools.h"
 #include "print-support.h"
+#include "print-preferences.h"
 #include "locale-sort.h"
 #include "log-monitor.h"
 #include "mark-styles.h"
@@ -2565,7 +2566,7 @@ void PreviewWindow::addPreferencesMenu()
 		auto *layout = new QGridLayout(&dialog);
 		auto *categories = new QListWidget(&dialog);
 		for (const char *section : {"Preference/Global", "Preference/Tabbar", "Preference/Scintillas2", "Preference/NewDoc", "Preference/DefaultDir", "Preference/Highlighting",
-			"Preference/Searching", "Preference/Backup", "Preference/MultiInstance", "Preference/MISC"})
+			"Preference/Searching", "Preference/Backup", "Preference/MultiInstance", "Preference/Print", "Preference/MISC"})
 			categories->addItem(NppUiLanguage::attribute(section, "title"));
 		categories->setMaximumWidth(190);
 		layout->addWidget(categories, 0, 0);
@@ -2687,6 +2688,7 @@ void PreviewWindow::addPreferencesMenu()
 		instanceLayout->addWidget(panels);
 		instanceLayout->addStretch();
 		pages->addWidget(instances);
+		pages->addWidget(NppPrintPreferences::page(pages, _preferences));
 		auto *misc = new QWidget(pages);
 		auto *miscLayout = new QVBoxLayout(misc);
 		miscLayout->addWidget(NppFileDetection::group(misc, _preferences), 0, Qt::AlignLeading);

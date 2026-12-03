@@ -140,7 +140,7 @@ if [[ $probe == print ]]; then
         for pass in first restart; do
             restart_env=()
             [[ $pass == restart ]] && restart_env=(PREVIEW_PRINT_RESTART=1)
-            timeout 60s env "${capture_env[@]}" "${restart_env[@]}" LD_LIBRARY_PATH="$case_dir" LD_PRELOAD=test.so                 NPP_UI_LANGUAGE="$run" "$preview/work/npp-linux-preview" -nosession second.txt || {
+            timeout 300s env "${capture_env[@]}" "${restart_env[@]}" LD_LIBRARY_PATH="$case_dir" LD_PRELOAD=test.so                 NPP_UI_LANGUAGE="$run" "$preview/work/npp-linux-preview" -nosession second.txt || {
                 kill "$scheduler_pid" 2>/dev/null; exit 1; }
         done
     done

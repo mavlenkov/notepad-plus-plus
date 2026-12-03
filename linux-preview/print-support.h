@@ -24,6 +24,7 @@
 #include <QPageLayout>
 #include <QDialog>
 #include <QSettings>
+#include <QSet>
 #include <QStringList>
 
 #include <ScintillaEditBase.h>
@@ -40,6 +41,8 @@ struct Settings
 	QString footerLeft, footerMiddle, footerRight;
 	// Millimetres, like the upstream RECT _marge of preference.rc; zero means absent.
 	int marginLeft = 0, marginTop = 0, marginRight = 0, marginBottom = 0;
+	// SC_PRINT_* mode of the original Color Options; default COLOURONWHITE=3.
+	int printOption = 3;
 	// Header/footer fonts: upstream defaults Arial 9pt regular when unset.
 	QString headerFontName, footerFontName;
 	int headerFontSize = 0, footerFontSize = 0;
@@ -66,6 +69,7 @@ struct Settings
 		settings.marginTop = preferences.value(QStringLiteral("marginTop"), 0).toInt();
 		settings.marginRight = preferences.value(QStringLiteral("marginRight"), 0).toInt();
 		settings.marginBottom = preferences.value(QStringLiteral("marginBottom"), 0).toInt();
+		settings.printOption = std::clamp(preferences.value(QStringLiteral("printOption"), 3).toInt(), 0, 3);
 		settings.headerFontName = preferences.value(QStringLiteral("headerFontName")).toString();
 		settings.footerFontName = preferences.value(QStringLiteral("footerFontName")).toString();
 		settings.headerFontSize = preferences.value(QStringLiteral("headerFontSize"), 0).toInt();
@@ -114,13 +118,39 @@ inline QFont partFont(const QString &name, int size, bool bold, bool italic, con
 struct VisualLine
 {
 	QString text;
+	QVector<quint8> styles; // one style byte per QChar of text
 	int number = 0; // 1-based document line number, 0 for wrapped continuations
 };
 
-// Lays the document text out into pages the way upstream does with Scintilla's
-// FORMATRANGE: long lines wrap at the printable width, a form feed optionally
-// breaks the page, and headers/footers plus the inner margin shrink the text area.
-// All measurement is in device-independent points.
+// Per-style print attributes, transformed once by the Color Options mode like
+// EditView.cxx does for vsPrint: InvertLight inverts both colours light-weighted,
+// BlackOnWhite forces black on white, ColourOnWhite keeps the token foreground
+// on white, WYSIWYG (NORMAL) keeps the screen colours.
+inline QColor sciColour(int colourref)
+{
+	return QColor(colourref & 0xff, (colourref >> 8) & 0xff, (colourref >> 16) & 0xff);
+}
+
+struct StylePrint
+{
+	QFont font;
+	QFontMetricsF metrics;
+	QColor fore, back;
+	bool underline = false;
+	StylePrint(const QFont &f) : font(f), metrics(f) {}
+};
+
+inline QColor invertedLight(const QColor &orig)
+{
+	// InvertedLight of scintilla/src/EditView.cxx.
+	unsigned int r = orig.red(), g = orig.green(), b = orig.blue();
+	const unsigned int l = (r + g + b) / 3;
+	if (l == 0)
+		return Qt::white;
+	const unsigned int il = 0xff - l;
+	return QColor(int(std::min(r * il / l, 0xffu)), int(std::min(g * il / l, 0xffu)), int(std::min(b * il / l, 0xffu)));
+}
+
 struct Layout
 {
 	QList<QList<VisualLine>> pages;
@@ -129,24 +159,65 @@ struct Layout
 	int firstDocumentLine = 0;
 };
 
-inline Layout layoutDocument(const QString &text, int firstLineNumber, const QFont &font, const QFont &marginFont,
+// Decoded document text with one style byte per character.
+struct StyledText
+{
+	QString text;
+	QVector<quint8> styles; // same length as text
+};
+
+inline StyledText decodeStyled(const QByteArray &bytes, const QByteArray &styleBytes)
+{
+	StyledText out;
+	out.text.reserve(bytes.size());
+	out.styles.reserve(bytes.size());
+	int index = 0;
+	while (index < bytes.size())
+	{
+		const auto lead = static_cast<unsigned char>(bytes[index]);
+		int length = 1;
+		char32_t code = lead;
+		if (lead >= 0xF0) { length = 4; code = lead & 0x07; }
+		else if (lead >= 0xE0) { length = 3; code = lead & 0x0F; }
+		else if (lead >= 0xC0) { length = 2; code = lead & 0x1F; }
+		if (index + length > bytes.size())
+			length = 1, code = lead;
+		for (int k = 1; k < length; ++k)
+			code = (code << 6) | (static_cast<unsigned char>(bytes[index + k]) & 0x3F);
+		const quint8 style = quint8(static_cast<unsigned char>(styleBytes.at(index)));
+		if (code > 0xFFFF)
+		{
+			out.text.append(QChar::highSurrogate(code));
+			out.styles.append(style);
+			out.text.append(QChar::lowSurrogate(code));
+			out.styles.append(style);
+		}
+		else
+		{
+			out.text.append(QChar(code));
+			out.styles.append(style);
+		}
+		index += length;
+	}
+	return out;
+}
+
+inline Layout layoutDocument(const StyledText &styled, int firstLineNumber,
+	const QList<StylePrint> &stylePrints, const QFont &marginFont,
 	const QFont &headerFont, const QFont &footerFont,
-	const Settings &settings, qreal pageWidth, qreal pageHeight, qreal mmToDevice)
+	const Settings &settings, qreal pageWidth, qreal pageHeight, qreal mmToDevice, qreal printMargin, qreal lineHeight)
 {
 	Layout layout;
-	const QFontMetricsF metrics(font);
-	layout.lineHeight = metrics.lineSpacing();
+	layout.lineHeight = lineHeight;
 	qreal digitsWidth = 0;
 	if (settings.lineNumbers)
 	{
 		const QFontMetricsF marginMetrics(marginFont);
-		const int lines = int(text.count(u'\n')) + 2;
+		const int lines = int(styled.text.count(u'\n')) + 2;
 		digitsWidth = marginMetrics.horizontalAdvance(QString::number(lines)) + marginMetrics.horizontalAdvance(QStringLiteral("  "));
 	}
 	layout.numberWidth = digitsWidth;
 
-	// The upstream inner margin is one and a half text line heights on every side.
-	const qreal printMargin = layout.lineHeight + layout.lineHeight / 2;
 	const qreal headerHeight = settings.headerPresent() ? QFontMetricsF(headerFont).lineSpacing() * 1.5 : 0;
 	const qreal footerHeight = settings.footerPresent() ? QFontMetricsF(footerFont).lineSpacing() * 1.5 : 0;
 	const qreal userLeft = settings.marginLeft * mmToDevice;
@@ -161,62 +232,77 @@ inline Layout layoutDocument(const QString &text, int firstLineNumber, const QFo
 	const qreal wrapWidth = layout.textRight - layout.textLeft;
 
 	// Split into logical lines, breaking pages at form feeds when enabled.
-	QStringList logical;
-	QString current;
-	int lineIndex = firstLineNumber;
-	QList<QPair<QString, bool>> splitLines; // line text, form feed break after
-	for (int index = 0; index <= text.size(); ++index)
+	struct Logical { int start = 0, length = 0; bool breakAfter = false; };
+	QList<Logical> logical;
 	{
-		const QChar ch = index < text.size() ? text.at(index) : QChar(u'\n');
-		if (settings.formFeedPageBreak && ch == u'\f')
+		int start = 0;
+		for (int index = 0; index <= styled.text.size(); ++index)
 		{
-			splitLines.append(qMakePair(current, true));
-			current.clear();
-			continue;
+			const QChar ch = index < styled.text.size() ? styled.text.at(index) : QChar(u'\n');
+			if (settings.formFeedPageBreak && ch == u'\f')
+			{
+				logical.append(Logical{start, index - start, true});
+				start = index + 1;
+				continue;
+			}
+			const bool end = index == styled.text.size();
+			if (ch == u'\n' || ch == u'\r' || end)
+			{
+				int extra = 0;
+				if (ch == u'\r' && index + 1 < styled.text.size() && styled.text.at(index + 1) == u'\n')
+					extra = 1;
+				const bool emptyTail = end && index == start;
+				if (!emptyTail)
+					logical.append(Logical{start, index - start, false});
+				start = index + 1 + extra;
+				index += extra;
+				continue;
+			}
 		}
-		if (ch == u'\n' || ch == u'\r' || index == text.size())
-		{
-			if (ch == u'\r' && index + 1 < text.size() && text.at(index + 1) == u'\n')
-				++index;
-			splitLines.append(qMakePair(current, false));
-			current.clear();
-			// A trailing newline does not add a phantom empty line, but a final
-			// unterminated line is real content and must be printed.
-			if (index == text.size() && splitLines.last().first.isEmpty())
-				splitLines.removeLast();
-			continue;
-		}
-		current += ch;
 	}
 
 	layout.pages.append(QList<VisualLine>());
 	qreal y = layout.textTop;
-	const qreal charWidth = metrics.horizontalAdvance(u'M');
-	for (const auto &[line, breakAfter] : splitLines)
+	int lineIndex = firstLineNumber;
+	for (const Logical &line : logical)
 	{
-		// Wrap at the printable width, like Scintilla's FORMATRANGE does.
-		QString rest = line;
+		// Wrap at the printable width measuring every character with the font of
+		// its own style, like Scintilla's FORMATRANGE layout.
+		int pos = line.start;
+		const int end = line.start + line.length;
 		bool firstPiece = true;
 		do
 		{
-			QString piece = rest;
-			if (metrics.horizontalAdvance(piece) > wrapWidth)
+			int pieceEnd = pos;
+			qreal width = 0;
+			while (pieceEnd < end)
 			{
-				const int chars = qMax(1, int(wrapWidth / charWidth));
-				piece = rest.left(chars);
+				const quint8 style = styled.styles.value(pieceEnd);
+				const auto &sp = stylePrints.value(style, stylePrints.first());
+				const qreal advance = sp.metrics.horizontalAdvance(styled.text.at(pieceEnd));
+				if (pieceEnd > pos && width + advance > wrapWidth)
+					break;
+				width += advance;
+				++pieceEnd;
 			}
-			rest = rest.mid(piece.size());
+			if (pieceEnd == pos && end > pos)
+				++pieceEnd;
 			if (y + layout.lineHeight > layout.textBottom + 0.5)
 			{
 				layout.pages.append(QList<VisualLine>());
 				y = layout.textTop;
 			}
-			layout.pages.last().append(VisualLine{piece, firstPiece ? lineIndex + 1 : 0});
+			VisualLine piece;
+			piece.text = styled.text.mid(pos, pieceEnd - pos);
+			piece.styles = styled.styles.mid(pos, pieceEnd - pos);
+			piece.number = firstPiece ? lineIndex + 1 : 0;
+			layout.pages.last().append(piece);
 			firstPiece = false;
 			y += layout.lineHeight;
-		} while (!rest.isEmpty());
+			pos = pieceEnd;
+		} while (pos < end);
 		++lineIndex;
-		if (breakAfter)
+		if (line.breakAfter)
 		{
 			layout.pages.append(QList<VisualLine>());
 			y = layout.textTop;
@@ -237,19 +323,33 @@ inline int printBytes(ScintillaEditBase &editor, QPrinter &printer, qint64 start
 	const qint64 length = editor.send(SCI_GETLENGTH);
 	startPos = std::clamp<qint64>(startPos, 0, length);
 	endPos = std::clamp<qint64>(endPos, 0, length);
-	QByteArray bytes;
+
+	// Text plus one style byte per byte, like the upstream printing pipeline
+	// reading styled text — without touching any screen style or the undo history.
+	QByteArray bytes, styleBytes;
 	if (endPos > startPos)
 	{
-		const auto *document = reinterpret_cast<const char *>(editor.send(SCI_GETCHARACTERPOINTER));
-		bytes = QByteArray(document + startPos, endPos - startPos);
+		const auto span = endPos - startPos;
+		bytes.resize(int(span));
+		styleBytes.resize(int(span));
+		QByteArray both(int(span) * 2 + 2, '\0');
+		Sci_TextRangeFull range{};
+		range.chrg.cpMin = startPos;
+		range.chrg.cpMax = endPos;
+		range.lpstrText = both.data();
+		editor.send(SCI_GETSTYLEDTEXTFULL, 0, reinterpret_cast<sptr_t>(&range));
+		for (int index = 0; index < span; ++index)
+		{
+			bytes[index] = both[index * 2];
+			styleBytes[index] = both[index * 2 + 1];
+		}
 	}
-	const QString text = QString::fromUtf8(bytes);
+	const StyledText styled = decodeStyled(bytes, styleBytes);
 
 	// The document font, like upstream printing with the Scintilla fonts. All
 	// measurement happens in device pixels of the actual printer so that fonts,
 	// wrapping and page geometry share one coordinate system at any resolution.
 	const double resolution = printer.resolution();
-	// Ask the API how much room the face name needs instead of guessing a fixed buffer.
 	const auto fontNameLen = editor.send(SCI_STYLEGETFONT, STYLE_DEFAULT, 0);
 	QByteArray fontName(int(fontNameLen) + 1, '\0');
 	editor.send(SCI_STYLEGETFONT, STYLE_DEFAULT, reinterpret_cast<sptr_t>(fontName.data()));
@@ -261,14 +361,70 @@ inline int printBytes(ScintillaEditBase &editor, QPrinter &printer, qint64 start
 	QFont marginFont = font;
 	marginFont.setPixelSize(qMax(1, int(std::lround(qMax(6, fontSize - 2) * resolution / 72.0))));
 
+	// Build the per-style print table for every style byte the range uses.
+	QList<StylePrint> stylePrints;
+	{
+		QFont base = font;
+		stylePrints.append(StylePrint(base));
+		QColor fore = sciColour(int(editor.send(SCI_STYLEGETFORE, STYLE_DEFAULT)));
+		QColor back = sciColour(int(editor.send(SCI_STYLEGETBACK, STYLE_DEFAULT)));
+		stylePrints.first().fore = fore;
+		stylePrints.first().back = back;
+	}
+	QSet<quint8> used;
+	for (const quint8 style : styled.styles)
+		used.insert(style);
+	for (const quint8 style : used)
+	{
+		QByteArray faceName(int(editor.send(SCI_STYLEGETFONT, style, 0)) + 1, '\0');
+		editor.send(SCI_STYLEGETFONT, style, reinterpret_cast<sptr_t>(faceName.data()));
+		QFont styleFont(QString::fromUtf8(faceName.constData()));
+		if (styleFont.family().isEmpty())
+			styleFont = font;
+		const int size = int(editor.send(SCI_STYLEGETSIZE, style));
+		styleFont.setPixelSize(qMax(1, int(std::lround((size > 0 ? size : fontSize) * resolution / 72.0))));
+		styleFont.setBold(editor.send(SCI_STYLEGETBOLD, style) != 0);
+		styleFont.setItalic(editor.send(SCI_STYLEGETITALIC, style) != 0);
+		while (stylePrints.size() <= style)
+			stylePrints.append(StylePrint(font));
+		stylePrints[style] = StylePrint(styleFont);
+		auto &sp = stylePrints[style];
+		sp.underline = editor.send(SCI_STYLEGETUNDERLINE, style) != 0;
+		sp.fore = sciColour(int(editor.send(SCI_STYLEGETFORE, style)));
+		sp.back = sciColour(int(editor.send(SCI_STYLEGETBACK, style)));
+	}
+	// Scintilla colour numbers are BGR-less RGB in 0xRRGGBB order already; apply
+	// the Color Options mode to every used style and to the default entry.
+	for (auto &sp : stylePrints)
+	{
+		if (settings.printOption == 1) // SC_PRINT_INVERTLIGHT
+		{
+			sp.fore = invertedLight(sp.fore);
+			sp.back = invertedLight(sp.back);
+		}
+		else if (settings.printOption == 2) // SC_PRINT_BLACKONWHITE
+		{
+			sp.fore = Qt::black;
+			sp.back = Qt::white;
+		}
+		else if (settings.printOption == 3) // SC_PRINT_COLOURONWHITE
+			sp.back = Qt::white;
+	}
+
+	// Line height from the tallest font in play, like the printer measuring text metrics.
+	qreal lineHeight = QFontMetricsF(font).lineSpacing();
+	for (const auto &sp : stylePrints)
+		lineHeight = qMax(lineHeight, sp.metrics.lineSpacing());
+	const qreal printMargin = lineHeight + lineHeight / 2;
+
 	const QFont headerFont = partFont(settings.headerFontName, settings.headerFontSize,
 		settings.headerFontBold, settings.headerFontItalic, font, resolution);
 	const QFont footerFont = partFont(settings.footerFontName, settings.footerFontSize,
 		settings.footerFontBold, settings.footerFontItalic, font, resolution);
 	const QRectF pageRect = printer.pageRect(QPrinter::DevicePixel);
 	const int firstLine = settings.lineNumbers ? int(editor.send(SCI_LINEFROMPOSITION, startPos)) : 0;
-	const Layout layout = layoutDocument(text, firstLine, font, marginFont, headerFont, footerFont,
-		settings, pageRect.width(), pageRect.height(), resolution / 25.4);
+	const Layout layout = layoutDocument(styled, firstLine, stylePrints, marginFont, headerFont, footerFont,
+		settings, pageRect.width(), pageRect.height(), resolution / 25.4, printMargin, lineHeight);
 
 	QPainter painter;
 	if (!painter.begin(&printer))
@@ -320,12 +476,34 @@ inline int printBytes(ScintillaEditBase &editor, QPrinter &printer, qint64 start
 		{
 			if (line.number && settings.lineNumbers)
 			{
+				painter.setPen(Qt::black);
 				painter.setFont(marginFont);
 				painter.drawText(QRectF(layout.textLeft - layout.numberWidth, y, layout.numberWidth - headerMetrics.horizontalAdvance(u' '), layout.lineHeight),
 					Qt::AlignRight, QString::number(line.number));
 			}
-			painter.setFont(font);
-			painter.drawText(QPointF(layout.textLeft, y + QFontMetricsF(font).ascent()), line.text);
+			// Draw the text in runs of equal style with their print colours.
+			qreal x = layout.textLeft;
+			int pos = 0;
+			while (pos < line.text.size())
+			{
+				int runEnd = pos + 1;
+				while (runEnd < line.text.size() && line.styles.value(runEnd) == line.styles.value(pos))
+					++runEnd;
+				const QString run = line.text.mid(pos, runEnd - pos);
+				const auto &sp = stylePrints.value(line.styles.value(pos), stylePrints.first());
+				const qreal advance = sp.metrics.horizontalAdvance(run);
+				if (sp.back != QColor(Qt::white))
+				{
+					painter.fillRect(QRectF(x, y, advance, layout.lineHeight), sp.back);
+				}
+				QFont runFont = sp.font;
+				runFont.setUnderline(sp.underline);
+				painter.setFont(runFont);
+				painter.setPen(sp.fore);
+				painter.drawText(QPointF(x, y + sp.metrics.ascent()), run);
+				x += advance;
+				pos = runEnd;
+			}
 			y += layout.lineHeight;
 		}
 		painter.restore();
@@ -334,7 +512,6 @@ inline int printBytes(ScintillaEditBase &editor, QPrinter &printer, qint64 start
 	painter.end();
 	return printed;
 }
-
 
 // Persists the page setup chosen in the print dialog across restarts, like the
 // upstream printer DEVMODE remembering orientation and margins.

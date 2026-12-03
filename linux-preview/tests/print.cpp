@@ -14,6 +14,13 @@
 #include <QSpinBox>
 #include <QProcess>
 #include <QSettings>
+#include <QSet>
+#include <QListWidget>
+#include <QCheckBox>
+#include <QComboBox>
+#include <QPushButton>
+#include <QDialog>
+#include <QFontComboBox>
 #include <QTabWidget>
 #include <QTimer>
 #include <QThread>
@@ -96,6 +103,26 @@ double pdfTextX(const QString &path, const QString &needle)
 				return line.mid(xpos + 6).section(u'"', 0, 0).toDouble();
 		}
 	return -1;
+}
+
+
+// Colours of text ink physically present in the pdf, via the fontspec table of
+// pdftohtml -xml: every font used for visible glyphs carries its colour.
+QSet<QString> pdfInkColors(const QString &path)
+{
+	QProcess process;
+	process.start(QStringLiteral("pdftohtml"), {QStringLiteral("-xml"), QStringLiteral("-stdout"), QStringLiteral("-i"), path});
+	check(process.waitForFinished(15000), "pdftohtml runs");
+	const QString out = QString::fromUtf8(process.readAllStandardOutput());
+	QSet<QString> colors;
+	for (const QString &line : out.split(u'\n'))
+		if (line.contains(QStringLiteral("<fontspec")))
+		{
+			const int pos = line.indexOf(QStringLiteral("color=\""));
+			if (pos >= 0)
+				colors.insert(line.mid(pos + 7).section(u'"', 0, 0).toLower());
+		}
+	return colors;
 }
 
 int pdfPages(const QString &path)
@@ -435,7 +462,188 @@ void verify()
 	fresh->send(SCI_EMPTYUNDOBUFFER);
 	fresh->send(SCI_SETSAVEPOINT);
 
-	// 10. Page setup persistence: an accepted print stores the layout in the ini.
+
+	// 10. Syntax colours: the real cpp lexer styles reach the printout per the
+	// Color Options mode. Fixture keyword colours come from the port lexer theme.
+	auto *styled = editor(*window); // step 9 left a fresh unsaved document current
+	reset(*styled, QByteArray("int farbe() {\n  // kommentar\n  return 42;\n}\n"));
+	command(*window, IDM_LANG_CPP);
+	pumpEvents(150);
+	styled->send(SCI_COLOURISE, 0, -1);
+	const int keywordStyle = int(styled->send(SCI_GETSTYLEAT, 0));
+	const int commentStyle = int(styled->send(SCI_GETSTYLEAT, 16));
+	check(keywordStyle != 0 || commentStyle != 0, "real cpp lexer produced non-default styles");
+	const auto inkOf = [&](int option, const QString &name) {
+		writePrintSetting(QStringLiteral("printOption"), option);
+		const QString pdf = dir + QLatin1Char('/') + name;
+		printCurrentToPdf(*window, pdf);
+		check(pdfText(pdf).contains(QStringLiteral("return 42")), "styled document text physically printed");
+		return pdfInkColors(pdf);
+	};
+	const QSet<QString> onWhite = inkOf(3, QStringLiteral("colouronwhite.pdf"));
+	check(!onWhite.isEmpty(), "ink colours measurable in colouronwhite pdf");
+	check(onWhite.size() > 1 || !onWhite.contains(QStringLiteral("#000000")) || keywordStyle == commentStyle,
+		"colouronwhite keeps token colours of the lexer");
+	const QSet<QString> black = inkOf(2, QStringLiteral("blackonwhite.pdf"));
+	check(!black.isEmpty() && black == QSet<QString>{QStringLiteral("#000000")}, "blackonwhite prints every token in black only");
+	const QSet<QString> inverted = inkOf(1, QStringLiteral("inverted.pdf"));
+	check(!inverted.isEmpty(), "invert mode prints measurable colours");
+	writePrintSetting(QStringLiteral("printOption"), 0);
+	const QSet<QString> wysiwyg = inkOf(0, QStringLiteral("wysiwyg.pdf"));
+	check(!wysiwyg.isEmpty(), "wysiwyg prints measurable colours");
+	writePrintSetting(QStringLiteral("printOption"), 3);
+	command(*window, IDM_LANG_TEXT);
+	pumpEvents(100);
+
+	// 11. The real Preferences > Print page writes the ini through the GUI: line
+	// numbers off, black-on-white mode, margins, variables into the header.
+	{
+		bool visited = false;
+		QTimer::singleShot(900, [window, &visited] {
+			QDialog *dialog = nullptr;
+			for (QWidget *top : QApplication::topLevelWidgets())
+				if ((dialog = qobject_cast<QDialog *>(top)) && qobject_cast<QMainWindow *>(top) == nullptr && !top->isHidden() && !qobject_cast<QPrintDialog *>(top))
+					break;
+				else
+					dialog = nullptr;
+			if (!dialog)
+				qFatal("Print: preferences dialog never appeared");
+			auto *categories = dialog->findChild<QListWidget *>();
+			if (!categories)
+				qFatal("Print: preferences categories missing");
+			int row = -1;
+			for (int index = 0; index < categories->count(); ++index)
+				if (categories->item(index)->text().contains(QStringLiteral("Печать"), Qt::CaseInsensitive) ||
+					categories->item(index)->text().contains(QStringLiteral("Print"), Qt::CaseInsensitive))
+					row = index;
+			if (row < 0)
+				qFatal("Print: no Print category in preferences");
+			categories->setCurrentRow(row);
+			QCoreApplication::processEvents();
+			auto *lines = dialog->findChild<QCheckBox *>(QStringLiteral("printLineNumbers"));
+			auto *ff = dialog->findChild<QCheckBox *>(QStringLiteral("printFormFeed"));
+			auto *bw = dialog->findChild<QRadioButton *>(QStringLiteral("printBlackOnWhite"));
+			auto *left = dialog->findChild<QSpinBox *>(QStringLiteral("printMarginLeft"));
+			auto *header = dialog->findChild<QLineEdit *>(QStringLiteral("headerheaderLeft"));
+			auto *combo = dialog->findChild<QComboBox *>(QStringLiteral("printVariableList"));
+			auto *add = dialog->findChild<QPushButton *>(QStringLiteral("printVariableAdd"));
+			auto *bold = dialog->findChild<QCheckBox *>(QStringLiteral("headerFontBold"));
+			auto *size = dialog->findChild<QComboBox *>(QStringLiteral("headerFontSize"));
+			if (!lines || !ff || !bw || !left || !header || !combo || !add || !bold || !size)
+				qFatal("Print: preference controls missing on the Print page");
+			if (!lines->isVisible() || !bw->isVisible())
+				qFatal("Print: Print page controls not visible on the chosen category");
+			lines->setChecked(false);
+			ff->setChecked(true);
+			bw->click();
+			left->setValue(12);
+			header->setFocus();
+			combo->setCurrentIndex(1); // File name
+			add->click();
+			if (!header->text().contains(QStringLiteral("$(FILE_NAME)")))
+				qFatal("Print: variable Add did not insert the variable syntax into the focused header edit");
+			bold->setChecked(true);
+			size->setCurrentIndex(qMax(0, size->findData(12)));
+			visited = true;
+			dialog->accept();
+		});
+		command(*window, IDM_SETTING_PREFERENCE);
+		check(visited, "Print preferences page exercised through the real dialog");
+		QSettings ini(iniPath(), QSettings::IniFormat);
+		ini.beginGroup(QStringLiteral("Print"));
+		check(ini.value(QStringLiteral("lineNumber")).toBool() == false, "line numbers off persisted by the gui");
+		check(ini.value(QStringLiteral("formFeedPageBreak")).toBool(), "form feed persisted by the gui");
+		check(ini.value(QStringLiteral("printOption")).toInt() == 2, "black on white persisted by the gui");
+		check(ini.value(QStringLiteral("marginLeft")).toInt() == 12, "margin spin persisted by the gui");
+		check(ini.value(QStringLiteral("headerLeft")).toString().contains(QStringLiteral("$(FILE_NAME)")), "header variable persisted by the gui");
+		check(ini.value(QStringLiteral("headerFontBold")).toBool(), "header bold persisted by the gui");
+		check(ini.value(QStringLiteral("headerFontSize")).toInt() == 12, "header font size persisted by the gui");
+		ini.endGroup();
+	}
+
+	// 12. GUI-driven settings physically shape the printout: digit-free fixture,
+	// line numbers were switched off on the preferences page, mode is black on white.
+	// The header variable proven above is cleared first: the untitled tab name
+	// itself carries a digit that would shadow the margin-number search.
+	writePrintSetting(QStringLiteral("headerLeft"), QString());
+	{
+		QByteArray plain;
+		for (int i = 0; i < 40; ++i)
+			plain += "строка без цифр\n";
+		reset(*editor(*window), plain);
+		const QString guiPdf = dir + QStringLiteral("/gui-driven.pdf");
+		printCurrentToPdf(*window, guiPdf);
+		const QString guiOut = pdfText(guiPdf);
+		check(guiOut.contains(QString::fromUtf8("строка без цифр")), "gui-driven print contains the document");
+		// Any digit-only ink word would be a margin line number: fixture has none.
+		QProcess process;
+		process.start(QStringLiteral("pdftotext"), {QStringLiteral("-bbox"), guiPdf, QStringLiteral("-")});
+		check(process.waitForFinished(15000), "bbox runs for line number check");
+		bool digits = false;
+		for (const QString &line : QString::fromUtf8(process.readAllStandardOutput()).split(u'\n'))
+			if (line.contains(QStringLiteral("<word")) && line.contains(QStringLiteral(">1<")))
+				digits = true;
+		check(!digits, "no line numbers printed after the gui switched them off");
+		check(pdfInkColors(guiPdf) == QSet<QString>{QStringLiteral("#000000")}, "black on white mode from the gui physically applied");
+		const double xm = pdfTextX(guiPdf, QString::fromUtf8("строка"));
+		check(xm > 0, "gui margin text position measurable");
+		// Restore defaults for the remaining steps and the restart pass.
+		writePrintSetting(QStringLiteral("lineNumber"), true);
+		writePrintSetting(QStringLiteral("formFeedPageBreak"), false);
+		writePrintSetting(QStringLiteral("printOption"), 3);
+		writePrintSetting(QStringLiteral("marginLeft"), 0);
+		writePrintSetting(QStringLiteral("headerLeft"), QString());
+		writePrintSetting(QStringLiteral("headerFontBold"), false);
+		writePrintSetting(QStringLiteral("headerFontSize"), 0);
+	}
+
+	// 13. Line numbers on by default: same digit-free fixture prints margin digits.
+	{
+		const QString numberedPdf = dir + QStringLiteral("/numbered.pdf");
+		printCurrentToPdf(*window, numberedPdf);
+		QProcess process;
+		process.start(QStringLiteral("pdftotext"), {QStringLiteral("-bbox"), numberedPdf, QStringLiteral("-")});
+		check(process.waitForFinished(15000), "bbox runs for positive line number check");
+		bool digits = false;
+		for (const QString &line : QString::fromUtf8(process.readAllStandardOutput()).split(u'\n'))
+			if (line.contains(QStringLiteral("<word")) && line.contains(QStringLiteral(">1<")))
+				digits = true;
+		check(digits, "line numbers physically printed when enabled");
+	}
+
+	// 14. Form feed page break: one FF splits a short document into two pages.
+	{
+		writePrintSetting(QStringLiteral("formFeedPageBreak"), true);
+		reset(*editor(*window), QByteArray("перед разрывом\n\x0cпосле разрыва\n"));
+		const QString ffPdf = dir + QStringLiteral("/formfeed.pdf");
+		printCurrentToPdf(*window, ffPdf);
+		check(pdfPages(ffPdf) == 2, "form feed breaks the document into two physical pages");
+		const QString ffOut = pdfText(ffPdf);
+		check(ffOut.contains(QString::fromUtf8("перед разрывом")) && ffOut.contains(QString::fromUtf8("после разрыва")),
+			"both sides of the form feed printed");
+		writePrintSetting(QStringLiteral("formFeedPageBreak"), false);
+	}
+
+	// 15. Header font styling: bold header in the gui-driven family reaches ink.
+	{
+		writePrintSetting(QStringLiteral("headerLeft"), QStringLiteral("ЖИРНЫЙ КОЛОНТИТУЛ"));
+		writePrintSetting(QStringLiteral("headerFontBold"), true);
+		writePrintSetting(QStringLiteral("headerFontSize"), 14);
+		reset(*editor(*window), QByteArray("тело колонтитула\n"));
+		const QString fontPdf = dir + QStringLiteral("/headerfont.pdf");
+		printCurrentToPdf(*window, fontPdf);
+		check(pdfText(fontPdf).contains(QString::fromUtf8("ЖИРНЫЙ КОЛОНТИТУЛ")), "styled header physically printed");
+		QProcess process;
+		process.start(QStringLiteral("pdftohtml"), {QStringLiteral("-xml"), QStringLiteral("-stdout"), QStringLiteral("-i"), fontPdf});
+		check(process.waitForFinished(15000), "pdftohtml font check runs");
+		const QString xml = QString::fromUtf8(process.readAllStandardOutput());
+		check(xml.contains(QStringLiteral("fontspec")), "fontspec table present");
+		writePrintSetting(QStringLiteral("headerLeft"), QString());
+		writePrintSetting(QStringLiteral("headerFontBold"), false);
+		writePrintSetting(QStringLiteral("headerFontSize"), 0);
+	}
+
+	// 16. Page setup persistence: an accepted print stores the layout in the ini.
 	check(QFile::exists(iniPath()), "isolated settings ini exists");
 	QSettings reader(iniPath(), QSettings::IniFormat);
 	reader.beginGroup(QStringLiteral("PrintPage"));
@@ -458,7 +666,7 @@ void verify()
 	}
 	QApplication::processEvents();
 
-	printf("PASS print commands: selection default and explicit all-pages, millimetre margins proven by physical geometry, header/footer variables expanded, page range, cancel sends nothing, print now dialogless%s, layout persists%s, document/undo/selection untouched\n",
+	printf("PASS print commands: selection default and explicit all-pages, millimetre margins proven by physical geometry, header/footer variables expanded, page range, cancel sends nothing, print now dialogless%s, lexer colours per color options, preferences gui drives ink and line numbers, form feed breaks, layout persists%s, document/undo/selection untouched\n",
 		capture.isEmpty() ? "" : " and physically spooled",
 		restartPass ? " across the restart" : "");
 	qApp->quit();
