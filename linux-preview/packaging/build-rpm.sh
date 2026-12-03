@@ -8,6 +8,18 @@
 # Usage: build-rpm.sh <portable.tar.xz> <toolchain-root> [outdir]
 # The artifact is published under <outdir>/rpm/ (default: work/packages/rpm)
 # through the same atomic no-clobber link discipline as the portable pair.
+#
+# Integrity contract, same spirit as publish-package.sh:
+#  - the INPUT tarball is trusted only when its sha256 sidecar names exactly
+#    these bytes and the digest matches them; inconsistent input never yields
+#    a successful result or a new package;
+#  - an existing file at the final name is trusted only when rpm -K validates
+#    its digests, its NEVRA is the expected one and its changelog records the
+#    same full revision (the commit count alone does not identify a commit);
+#    undamaged foreign-revision packages are left untouched and refuse the
+#    build, debris is quarantined aside (never deleted) and replaced;
+#  - success is declared only after the FINAL file itself passes validation —
+#    a bare ln success is never enough.
 set -euo pipefail
 
 tarball=$(cd -- "$(dirname -- "$1")" && pwd -P)/$(basename -- "$1")
@@ -26,15 +38,76 @@ if [[ ! $base =~ ^notepad-plus-plus-linux-x86_64-v([0-9.]+)-([0-9]+)-g[0-9a-f]+$
 fi
 upstream=${BASH_REMATCH[1]}
 count=${BASH_REMATCH[2]}
+githash=${base##*-g}
+revision="v$upstream-$count-g$githash"
 rpmname="notepad-plus-plus-$upstream-alt1.$count.x86_64.rpm"
 final="$outdir/rpm/$rpmname"
 
-# Published already? The artifact is content-fixed per revision — never rebuild
-# over it, never overwrite (same discipline as the portable pair).
+# --- verify the input pair: sidecar present, naming exactly this tarball, ---
+# --- digest matching the exact bytes handed to rpmbuild.                  ---
+sidecar="$tarball.sha256"
+if [[ ! -f $sidecar ]]; then
+    echo "missing checksum sidecar next to the portable tarball: $sidecar" >&2
+    echo "refusing to package unverified bytes" >&2
+    exit 1
+fi
+expected=$(awk '{print $1}' < "$sidecar")
+named=$(awk '{print $2}' < "$sidecar")
+named=${named#\*}
+if [[ ${#expected} -ne 64 || $named != "$(basename -- "$tarball")" ]]; then
+    echo "checksum sidecar does not name this exact tarball or is malformed: $sidecar" >&2
+    exit 1
+fi
+actual=$(sha256sum -- "$tarball" | awk '{print $1}')
+if [[ $actual != "$expected" ]]; then
+    echo "checksum mismatch: sidecar $expected, actual bytes $actual" >&2
+    echo "refusing to package inconsistent input" >&2
+    exit 1
+fi
+if ! tar -tJf "$tarball" > /dev/null 2>&1; then
+    echo "portable tarball does not decompress to its end" >&2
+    exit 1
+fi
+echo "input verified: $base sha256=$actual"
+
+# validate_rpm <file>: rpm -K digests + expected NEVRA + same full revision.
+validate_rpm() {
+    local f=$1
+    [[ -f $f ]] || return 1
+    rpm -K -- "$f" > /dev/null 2>&1 || return 1
+    local nevra
+    nevra=$(rpm -qp --qf '%{NAME} %{VERSION} %{RELEASE} %{ARCH}' -- "$f" 2>/dev/null) || return 1
+    [[ $nevra == "notepad-plus-plus $upstream alt1.$count x86_64" ]] || return 1
+    rpm -qp --changelog -- "$f" 2>/dev/null | grep -qF -- "$revision" || return 1
+    return 0
+}
+
+# is_rpm <file>: passes rpm -K but may belong to another revision.
+is_rpm() {
+    rpm -K -- "$1" > /dev/null 2>&1
+}
+
+# --- existing file at the final name: reuse, refuse foreign, quarantine debris.
 if [[ -f $final ]]; then
-    echo "rpm $rpmname already published; reusing it"
-    echo "RPM: $final"
-    exit 0
+    if validate_rpm "$final"; then
+        echo "rpm $rpmname already published and validated; reusing it"
+        echo "RPM: $final"
+        exit 0
+    fi
+    if is_rpm "$final"; then
+        echo "existing $rpmname is a valid RPM but fails identity or revision checks" >&2
+        echo "NEVRA/revision embedded: $(rpm -qp --qf '%{NAME} %{VERSION} %{RELEASE} %{ARCH}' -- "$final" 2>/dev/null)" >&2
+        echo "expected revision $revision — not confirming a foreign version; left untouched" >&2
+        exit 1
+    fi
+    exec 9> "$outdir/rpm/.publish.lock"
+    flock 9
+    if [[ -f $final ]] && ! is_rpm "$final"; then
+        quarantine=$(mktemp -u -- "$outdir/rpm/.invalid.XXXXXX")
+        mv -- "$final" "$quarantine"
+        echo "quarantined undeployable file at the final name -> $(basename -- "$quarantine")"
+    fi
+    flock -u 9
 fi
 
 scratch=$(mktemp -d -- "$outdir/rpm/build.XXXXXX")
@@ -43,10 +116,11 @@ mkdir -p -- "$scratch"/{SPECS,SOURCES,BUILD,RPMS,BUILDROOT,home}
 cp -- "$tarball" "$scratch/SOURCES/"
 
 sed -e "s|@UPSTREAM@|$upstream|g" -e "s|@COUNT@|$count|g" \
+    -e "s|@REVISION@|$revision|g" \
     -e "s|@TARBALLNAME@|$base.tar.xz|g" \
     "$here/notepad-plus-plus.spec" > "$scratch/SPECS/notepad-plus-plus.spec"
 
-echo "== rpmbuild $upstream-alt1.$count inside the private toolchain namespace"
+echo "== rpmbuild $upstream-alt1.$count ($revision) inside the private toolchain namespace"
 # The toolchain never installs on the host: its /usr/lib/rpm additions are merged
 # into a private copy bound over the real one inside the namespace (overlay copy-up
 # of host directories is impossible here — the host root filesystem itself belongs
@@ -72,11 +146,26 @@ bwrap --unshare-user --ro-bind / / --dev /dev --proc /proc \
 
 built=$(find "$scratch/RPMS" -name "*.rpm" | head -1)
 [[ -f $built ]] || { echo "rpmbuild produced no rpm" >&2; exit 1; }
+# Our own output is validated before it is ever linked into the final name.
+if ! validate_rpm "$built"; then
+    echo "freshly built rpm failed validation — internal inconsistency, not publishing" >&2
+    exit 1
+fi
 # Same publication discipline as the portable pair: hard-link into the final
 # name, no clobber; a concurrent same-revision builder reuses the first one.
+exec 9> "$outdir/rpm/.publish.lock"
+flock 9
 if ln -- "$built" "$final" 2>/dev/null; then
     echo "published $rpmname"
 else
-    echo "rpm $rpmname already published by a concurrent builder; reusing it"
+    echo "rpm $rpmname already published by a concurrent builder; validating it"
 fi
+flock -u 9
+# Never confirm a bare ln success or a concurrent winner without validating the
+# final file itself.
+if ! validate_rpm "$final"; then
+    echo "final $rpmname failed validation after publication" >&2
+    exit 1
+fi
+echo "validated $rpmname"
 echo "RPM: $final"

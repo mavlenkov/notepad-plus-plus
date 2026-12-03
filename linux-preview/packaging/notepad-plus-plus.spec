@@ -73,4 +73,4 @@ rm -rf "$inner"
 
 %changelog
 * Thu Dec 03 2026 Notepad++ Linux preview <noreply@localhost> @UPSTREAM@-alt1.@COUNT@
-- Repackaged the verified portable build.
+- Repackaged the verified portable build @REVISION@.
