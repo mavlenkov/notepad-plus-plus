@@ -4,11 +4,11 @@
 
 | Счётчик | Единиц |
 | --- | ---: |
-| есть ссылка в тесте (не доказательство поведения) | 215 |
+| есть ссылка в тесте (не доказательство поведения) | 217 |
 | ссылка в логике порта, тест не именует | 86 |
 | динамическое семейство | 0 |
 | согласованное отложенное поведение первого выпуска | 2 |
-| пробел: нет обработчика | 66 |
+| пробел: нет обработчика | 64 |
 | **всего** | **369** |
 
 «Есть ссылка в тесте» — текстовое совпадение id в сценарном тесте: связь, а не доказательство поведения. Структурные проверки присутствия/порядка (toolbar.cpp) и сама эта сверка из доказательств исключены. Настоящие пользовательские проверки по группам — в разделе «Поведенческие доказательства по группам» ниже.
@@ -33,7 +33,7 @@
 | IDM_CONFUPDATERPROXY | &? | Set Updater Proxy... | настройка proxy встроенного обновлятора — отложена вместе с WinGUp |
 | IDM_UPDATE_NPP | &? | Update Notepad++ | встроенная проверка обновлений WinGUp отложена решением пользователя; согласованный путь — установка нового пакета в тот же префикс (tests/upgrade.py) |
 
-## Открытые пробелы без обработчика (69 команд, семейства учтены выше)
+## Открытые пробелы без обработчика (67 команд, семейства учтены выше)
 
 | Команда | Меню | Строка ресурса | Сочетание по умолчанию |
 | --- | --- | --- | --- |
@@ -68,8 +68,6 @@
 | IDM_EDIT_MULTISELECTNEXTMATCHCASEWHOLEWORD | &Edit › Multi-select Next | Match Case && Whole Word |  |
 | IDM_EDIT_MULTISELECTNEXTMATCHCASE | &Edit › Multi-select Next | Match Case Only |  |
 | IDM_EDIT_MULTISELECTNEXTWHOLEWORD | &Edit › Multi-select Next | Match Whole Word Only |  |
-| IDM_FILE_PRINT | &File | &Print... | Ctrl+P |
-| IDM_FILE_PRINTNOW | &File | Print No&w |  |
 | IDM_LANG_USER_DLG | &Language › User Defined Language | Define your language... |  |
 | IDM_LANG_UDLCOLLECTION_PROJECT_SITE | &Language › User Defined Language | Notepad++ User Defined Languages Collection |  |
 | IDM_LANG_OPENUDLDIR | &Language › User Defined Language | Open User Defined Language folder... |  |

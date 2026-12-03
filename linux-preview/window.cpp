@@ -99,6 +99,7 @@
 #include "comments.h"
 #include "hash-tools.h"
 #include "about-tools.h"
+#include "print-support.h"
 #include "locale-sort.h"
 #include "log-monitor.h"
 #include "mark-styles.h"
@@ -3367,6 +3368,22 @@ void PreviewWindow::addEditMenu()
 			else if (id == IDM_TOOL_SHA512_GENERATEINTOCLIPBOARD) algorithm = NppHash::Algorithm::Sha512;
 			NppHash::selectionIntoClipboard(*currentDocument(), algorithm);
 		});
+	onCommand(IDM_FILE_PRINT, [this] {
+		if (auto *page = currentDocument())
+			NppPrint::printWithDialog(this, *page, _preferences);
+	});
+	onCommand(IDM_FILE_PRINTNOW, [this] {
+		if (auto *page = currentDocument())
+		{
+			// Upstream PRINTNOW silently does nothing when the system has no
+			// default printer; guard against Qt falling back to a pdf file.
+			const QPrinterInfo info = QPrinterInfo::defaultPrinter();
+			if (info.isNull())
+				return;
+			QPrinter printer(info, QPrinter::HighResolution);
+			NppPrint::printNow(*page, printer, NppPrint::Settings::load(_preferences));
+		}
+	});
 	for (const auto &[id, url] : {std::pair<int, const char *>{IDM_HOMESWEETHOME, NppAbout::homeUrl},
 			{IDM_PROJECTPAGE, NppAbout::projectUrl}, {IDM_ONLINEDOCUMENT, NppAbout::docsUrl},
 			{IDM_FORUM, NppAbout::forumUrl}})

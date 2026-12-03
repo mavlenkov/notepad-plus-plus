@@ -14,6 +14,10 @@ if [[ $probe == document-list || $probe == windows-dialog || $probe == window-or
     pkg-config --cflags --libs Qt6Test > "$case_dir/qt-test.flags"
     probe_flags+=("@$case_dir/qt-test.flags")
 fi
+if [[ $probe == print ]]; then
+    pkg-config --cflags --libs Qt6PrintSupport > "$case_dir/qt-print.flags"
+    probe_flags+=("@$case_dir/qt-print.flags")
+fi
 c++ -std=c++17 -fPIC -shared -Wall -Wextra -DSCINTILLA_QT=1 \
     -I"$repo/scintilla/qt/ScintillaEditBase" -I"$repo/scintilla/include" -I"$repo/scintilla/src" \
     -I"$repo/PowerEditor/src" -I"$preview" -I"$preview/work" "$preview/tests/$probe.cpp" "@$preview/work/qt-widgets.flags" "${probe_flags[@]}" -o "$case_dir/test.so"
@@ -110,6 +114,14 @@ if [[ $probe == comments ]]; then
         printf '\x09\xa2\xa4\x09\xf9\xf9\x0d\x0a' > cp950c.txt
         printf '  #cS word #Ce\r\n' > a.au3
         timeout 30s "${probe_env[@]}" NPP_UI_LANGUAGE="$run" "$preview/work/npp-linux-preview" -nosession second.txt unicode.txt cp932c.txt cp950c.txt a.au3
+    done
+    exit 0
+fi
+if [[ $probe == print ]]; then
+    # The isolated profile has no cups server, so the print dialog offers only
+    # Qt devices; printing is redirected into private pdf files by the probe.
+    for run in "$NPP_UI_LANGUAGE" english; do
+        timeout 40s "${probe_env[@]}" NPP_UI_LANGUAGE="$run" "$preview/work/npp-linux-preview" -nosession second.txt
     done
     exit 0
 fi
