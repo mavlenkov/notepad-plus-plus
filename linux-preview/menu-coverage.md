@@ -4,11 +4,11 @@
 
 | Счётчик | Единиц |
 | --- | ---: |
-| есть ссылка в тесте (не доказательство поведения) | 238 |
+| есть ссылка в тесте (не доказательство поведения) | 248 |
 | ссылка в логике порта, тест не именует | 86 |
 | динамическое семейство | 0 |
 | согласованное отложенное поведение первого выпуска | 2 |
-| пробел: нет обработчика | 43 |
+| пробел: нет обработчика | 33 |
 | **всего** | **369** |
 
 «Есть ссылка в тесте» — текстовое совпадение id в сценарном тесте: связь, а не доказательство поведения. Структурные проверки присутствия/порядка (toolbar.cpp) и сама эта сверка из доказательств исключены. Настоящие пользовательские проверки по группам — в разделе «Поведенческие доказательства по группам» ниже.
@@ -33,20 +33,10 @@
 | IDM_CONFUPDATERPROXY | &? | Set Updater Proxy... | настройка proxy встроенного обновлятора — отложена вместе с WinGUp |
 | IDM_UPDATE_NPP | &? | Update Notepad++ | встроенная проверка обновлений WinGUp отложена решением пользователя; согласованный путь — установка нового пакета в тот же префикс (tests/upgrade.py) |
 
-## Открытые пробелы без обработчика (46 команд, семейства учтены выше)
+## Открытые пробелы без обработчика (36 команд, семейства учтены выше)
 
 | Команда | Меню | Строка ресурса | Сочетание по умолчанию |
 | --- | --- | --- | --- |
-| IDM_EDIT_REDACT_SELECTION | &Edit › &On Selection | &Redact Selection █ (Shift: ●) |  |
-| IDM_EDIT_CHANGESEARCHENGINE | &Edit › &On Selection | Change Search Engine... |  |
-| IDM_EDIT_OPENSELECTEDFILEFOLDERINEXPLORER | &Edit › &On Selection | Open Containing Folder in Explorer |  |
-| IDM_EDIT_OPENSELECTEDFILETOEDIT | &Edit › &On Selection | Open File |  |
-| IDM_EDIT_SEARCHONINTERNET | &Edit › &On Selection | Search on Internet |  |
-| IDM_EDIT_COPY_ALL_PATHS | &Edit › Cop&y to Clipboard | Copy All File Paths |  |
-| IDM_EDIT_COPY_ALL_NAMES | &Edit › Cop&y to Clipboard | Copy All Filenames |  |
-| IDM_EDIT_INSERT_DATETIME_CUSTOMIZED | &Edit › Insert | Date Time (customized) |  |
-| IDM_EDIT_INSERT_DATETIME_LONG | &Edit › Insert | Date Time (long) |  |
-| IDM_EDIT_INSERT_DATETIME_SHORT | &Edit › Insert | Date Time (short) |  |
 | IDM_LANG_USER_DLG | &Language › User Defined Language | Define your language... |  |
 | IDM_LANG_UDLCOLLECTION_PROJECT_SITE | &Language › User Defined Language | Notepad++ User Defined Languages Collection |  |
 | IDM_LANG_OPENUDLDIR | &Language › User Defined Language | Open User Defined Language folder... |  |

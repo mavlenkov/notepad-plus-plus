@@ -81,6 +81,7 @@
 #include "document-list.h"
 #include "editor-splitter.h"
 #include "edit-commands.h"
+#include "edit-extras.h"
 #include "editor-status.h"
 #include "encodings.h"
 #include "new-document-preferences.h"
@@ -2584,7 +2585,7 @@ void PreviewWindow::addPreferencesMenu()
 		auto *layout = new QGridLayout(&dialog);
 		auto *categories = new QListWidget(&dialog);
 		for (const char *section : {"Preference/Global", "Preference/Tabbar", "Preference/Scintillas2", "Preference/NewDoc", "Preference/DefaultDir", "Preference/Highlighting",
-			"Preference/Searching", "Preference/Backup", "Preference/MultiInstance", "Preference/Print", "Preference/AutoCompletion", "Preference/MISC"})
+			"Preference/Searching", "Preference/Backup", "Preference/MultiInstance", "Preference/Print", "Preference/AutoCompletion", "Preference/SearchEngine", "Preference/MISC"})
 			categories->addItem(NppUiLanguage::attribute(section, "title"));
 		categories->setMaximumWidth(190);
 		layout->addWidget(categories, 0, 0);
@@ -2704,10 +2705,81 @@ void PreviewWindow::addPreferencesMenu()
 			panelLayout->addWidget(box);
 		}
 		instanceLayout->addWidget(panels);
+		auto *dateBox = new QGroupBox(panelLabel(IDC_DATETIMEFORMAT_GB_STATIC), instances);
+		auto *dateLayout = new QVBoxLayout(dateBox);
+		auto *reverseOrder = new QCheckBox(panelLabel(IDD_DATETIMEFORMAT_REVERSEORDER_CHECK), dateBox);
+		reverseOrder->setObjectName(QStringLiteral("dateTimeReverse"));
+		reverseOrder->setChecked(_preferences.value(NppEditExtras::reverseOrderKey(), false).toBool());
+		connect(reverseOrder, &QCheckBox::toggled, &dialog, [this](bool on) { _preferences.setValue(NppEditExtras::reverseOrderKey(), on); });
+		dateLayout->addWidget(reverseOrder);
+		auto *formatRow = new QHBoxLayout;
+		formatRow->addWidget(new QLabel(panelLabel(IDD_DATETIMEFORMAT_STATIC), dateBox));
+		auto *formatEdit = new QLineEdit(_preferences.value(NppEditExtras::customFormatKey(), QStringLiteral("yyyy-MM-dd HH:mm:ss")).toString(), dateBox);
+		formatEdit->setObjectName(QStringLiteral("dateTimeFormat"));
+		auto *preview = new QLabel(dateBox);
+		preview->setObjectName(QStringLiteral("dateTimePreview"));
+		const auto refreshPreview = [preview, formatEdit] {
+			preview->setText(NppEditExtras::formatDateTime(formatEdit->text(), QDateTime::currentDateTime(), QLocale::system()));
+		};
+		refreshPreview();
+		connect(formatEdit, &QLineEdit::textChanged, &dialog, [this, refreshPreview](const QString &text) {
+			_preferences.setValue(NppEditExtras::customFormatKey(), text);
+			refreshPreview();
+		});
+		formatRow->addWidget(formatEdit);
+		formatRow->addWidget(preview);
+		formatRow->addStretch();
+		dateLayout->addLayout(formatRow);
+		instanceLayout->addWidget(dateBox);
 		instanceLayout->addStretch();
 		pages->addWidget(instances);
 		pages->addWidget(NppPrintPreferences::page(pages, _preferences));
 		pages->addWidget(NppAutoCompletionPreferences::page(pages, _preferences));
+		const auto engineLabel = [](int id) { return NppUiLanguage::dialog("Preference/SearchEngine", id); };
+		auto *engines = new QWidget(pages);
+		auto *engineLayout = new QVBoxLayout(engines);
+		auto *engineBox = new QGroupBox(engineLabel(IDC_SEARCHENGINES_GB_STATIC), engines);
+		auto *engineOptions = new QVBoxLayout(engineBox);
+		const int engineChoice = _preferences.value(NppEditExtras::searchChoiceKey(), 2).toInt();
+		const auto engineRadios = {std::pair{IDC_SEARCHENGINE_DUCKDUCKGO_RADIO, 1}, std::pair{IDC_SEARCHENGINE_GOOGLE_RADIO, 2},
+			std::pair{IDC_SEARCHENGINE_YAHOO_RADIO, 4}, std::pair{IDC_SEARCHENGINE_STACKOVERFLOW_RADIO, 5}};
+		QList<QRadioButton *> engineButtons;
+		for (const auto &[cid, value] : engineRadios)
+		{
+			auto *radio = new QRadioButton(engineLabel(cid), engineBox);
+			radio->setObjectName(QStringLiteral("searchEngine%1").arg(value));
+			radio->setChecked(engineChoice == value);
+			engineOptions->addWidget(radio);
+			engineButtons << radio;
+			connect(radio, &QRadioButton::toggled, &dialog, [this, value](bool on) {
+				if (on)
+					_preferences.setValue(NppEditExtras::searchChoiceKey(), value);
+			});
+		}
+		auto *customRow = new QHBoxLayout;
+		auto *customRadio = new QRadioButton(engineLabel(IDC_SEARCHENGINE_CUSTOM_RADIO), engineBox);
+		customRadio->setObjectName(QStringLiteral("searchEngineCustom"));
+		customRadio->setChecked(engineChoice == 0);
+		auto *customEdit = new QLineEdit(_preferences.value(NppEditExtras::searchCustomKey()).toString(), engineBox);
+		customEdit->setObjectName(QStringLiteral("searchEngineCustomEdit"));
+		customEdit->setEnabled(engineChoice == 0);
+		customRow->addWidget(customRadio);
+		customRow->addWidget(customEdit, 1);
+		engineOptions->addLayout(customRow);
+		auto *example = new QLabel(engineLabel(6278), engineBox);
+		example->setWordWrap(true);
+		engineOptions->addWidget(example);
+		connect(customRadio, &QRadioButton::toggled, &dialog, [this, customEdit](bool on) {
+			customEdit->setEnabled(on);
+			if (on)
+				_preferences.setValue(NppEditExtras::searchChoiceKey(), 0);
+		});
+		connect(customEdit, &QLineEdit::textChanged, &dialog, [this](const QString &text) {
+			_preferences.setValue(NppEditExtras::searchCustomKey(), text);
+		});
+		engineLayout->addWidget(engineBox);
+		engineLayout->addStretch();
+		pages->addWidget(engines);
 		auto *misc = new QWidget(pages);
 		auto *miscLayout = new QVBoxLayout(misc);
 		miscLayout->addWidget(NppFileDetection::group(misc, _preferences), 0, Qt::AlignLeading);
@@ -3533,6 +3605,123 @@ void PreviewWindow::addEditMenu()
 				}
 			}
 		});
+	// Insert Date/Time: one undoable edit through the upstream BEGINUNDOACTION/
+	// REPLACESEL/ADDTEXT/ENDUNDOACTION sequence. Short and long follow the regional
+	// data of the user locale (TIME_NOSECONDS, short/long date), the customized
+	// insertion interprets the Windows picture format of the settings. Scintilla
+	// itself refuses the edit in a read-only document, like the original.
+	for (int id : {IDM_EDIT_INSERT_DATETIME_SHORT, IDM_EDIT_INSERT_DATETIME_LONG, IDM_EDIT_INSERT_DATETIME_CUSTOMIZED})
+		onCommand(id, [this, id] {
+			auto *page = currentDocument();
+			if (!page)
+				return;
+			const bool reverse = _preferences.value(NppEditExtras::reverseOrderKey(), false).toBool();
+			const QString text = id == IDM_EDIT_INSERT_DATETIME_CUSTOMIZED
+				? NppEditExtras::customizedDateTime(_preferences)
+				: NppEditExtras::insertableDateTime(id == IDM_EDIT_INSERT_DATETIME_SHORT, reverse);
+			NppEditExtras::insertTextOnce(*page, text);
+		});
+	// Redact Selection: every character of every selection becomes the mask glyph,
+	// CR/LF pass through — █/● for Unicode documents, #/. for legacy-encoded ones,
+	// the Shift modifier switches to the alternative glyph like the upstream.
+	onCommand(IDM_EDIT_REDACT_SELECTION, [this] {
+		auto *page = currentDocument();
+		if (!page || page->send(SCI_GETREADONLY))
+			return;
+		const bool bullet = (QGuiApplication::keyboardModifiers() & Qt::ShiftModifier) != 0;
+		const bool unicodeDocument = page->send(SCI_GETCODEPAGE) == SC_CP_UTF8;
+		NppEditExtras::redactSelection(*page, bullet, unicodeDocument);
+	});
+	// Copy All File Names/Paths: main view first, sub view second, clones counted
+	// once in order of first appearance — the upstream dedupe by Buffer. Untitled
+	// documents contribute their tab name. Linux joins the lines with LF, the
+	// platform clipboard convention, where the original writes CRLF.
+	for (int id : {IDM_EDIT_COPY_ALL_NAMES, IDM_EDIT_COPY_ALL_PATHS})
+		onCommand(id, [this, id] {
+			QString text;
+			QSet<const void *> seen;
+			for (const auto *page : allPages())
+			{
+				if (seen.contains(page->doc.get()))
+					continue;
+				seen.insert(page->doc.get());
+				const bool file = page->doc->source == Source::File;
+				text += (id == IDM_EDIT_COPY_ALL_PATHS
+					? (file ? page->doc->path : page->name())
+					: (file ? QFileInfo(page->doc->path).fileName() : page->name()));
+				text += QLatin1Char('\n');
+			}
+			if (!text.isEmpty())
+				QGuiApplication::clipboard()->setText(text);
+		});
+	// Open Selected File / Containing Folder in Explorer: exactly one selection,
+	// environment variables expanded, relative paths resolved against the current
+	// document's directory. A missing path shows the upstream warning and changes
+	// nothing. Explorer reveals through the shared desktop-folders helper; editing
+	// spawns a new instance of the editor with the path as a plain argv element —
+	// the selected text is never evaluated by a shell.
+	for (int id : {IDM_EDIT_OPENSELECTEDFILETOEDIT, IDM_EDIT_OPENSELECTEDFILEFOLDERINEXPLORER})
+		onCommand(id, [this, id] {
+			auto *page = currentDocument();
+			if (!page || page->send(SCI_GETSELECTIONS) != 1)
+				return;
+			const sptr_t main = page->send(SCI_GETMAINSELECTION);
+			const sptr_t start = page->send(SCI_GETSELECTIONNSTART, main);
+			const sptr_t end = page->send(SCI_GETSELECTIONNEND, main);
+			if (end <= start)
+				return;
+			const QString selected = QString::fromUtf8(NppEdit::textRange(*page, start, end));
+			const QString docDir = page->doc->source == Source::File ? QFileInfo(page->doc->path).absolutePath() : QString();
+			const QString resolved = NppEditExtras::resolveSelectedPath(selected, docDir);
+			if (!QFileInfo::exists(resolved))
+			{
+				QMessageBox::warning(this, NppUiLanguage::message("FilePathNotFoundWarning", "title"),
+					NppUiLanguage::message("FilePathNotFoundWarning", "message"));
+				return;
+			}
+			if (id == IDM_EDIT_OPENSELECTEDFILEFOLDERINEXPLORER)
+			{
+				NppDesktopFolders::revealFile(resolved, this, [this] {
+					showFileError(NppUiLanguage::commandCaption(IDM_EDIT_OPENSELECTEDFILEFOLDERINEXPLORER),
+						NppUiLanguage::port("file.folder-open-failed"), {});
+				});
+				return;
+			}
+			// NPP_EDITOR_OPEN_WITH is the test hook of this launch path, the same
+			// role NPP_PRINT_TEST_CUPSD plays for printing; production uses the
+			// editor binary itself, matching the upstream new-instance behavior.
+			QString program = qEnvironmentVariable("NPP_EDITOR_OPEN_WITH");
+			if (program.isEmpty())
+				program = QCoreApplication::applicationFilePath();
+			if (!QProcess::startDetached(program, {resolved}))
+				showFileError(NppUiLanguage::commandCaption(IDM_EDIT_OPENSELECTEDFILETOEDIT),
+					NppUiLanguage::port("file.folder-open-failed"), resolved);
+		});
+	// Search on Internet: exactly one selection, engine URL from the settings with
+	// $(CURRENT_WORD) replaced by the selected text, opened through the platform
+	// association — never through a shell.
+	onCommand(IDM_EDIT_SEARCHONINTERNET, [this] {
+		auto *page = currentDocument();
+		if (!page || page->send(SCI_GETSELECTIONS) != 1)
+			return;
+		const sptr_t main = page->send(SCI_GETMAINSELECTION);
+		const sptr_t start = page->send(SCI_GETSELECTIONNSTART, main);
+		const sptr_t end = page->send(SCI_GETSELECTIONNEND, main);
+		if (end <= start)
+			return;
+		const QString word = QString::fromUtf8(NppEdit::textRange(*page, start, end)).trimmed();
+		if (word.isEmpty())
+			return;
+		const int choice = _preferences.value(NppEditExtras::searchChoiceKey(), 2).toInt();
+		const QString custom = _preferences.value(NppEditExtras::searchCustomKey()).toString();
+		NppAbout::openUrl(NppEditExtras::searchUrl(choice, custom, word));
+	});
+	// Change Search Engine opens the preferences dialog on the Search Engine page.
+	onCommand(IDM_EDIT_CHANGESEARCHENGINE, [this] {
+		_preferencePage = 11; // "Search Engine" in the category list below
+		if (auto *action = _menus.activate(IDM_SETTING_PREFERENCE))
+			action->trigger();
+	});
 	for (int id : {IDM_EDIT_MULTISELECTALL, IDM_EDIT_MULTISELECTALLMATCHCASE, IDM_EDIT_MULTISELECTALLWHOLEWORD,
 			IDM_EDIT_MULTISELECTALLMATCHCASEWHOLEWORD, IDM_EDIT_MULTISELECTNEXT, IDM_EDIT_MULTISELECTNEXTMATCHCASE,
 			IDM_EDIT_MULTISELECTNEXTWHOLEWORD, IDM_EDIT_MULTISELECTNEXTMATCHCASEWHOLEWORD,
