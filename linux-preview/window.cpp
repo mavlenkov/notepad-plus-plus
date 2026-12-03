@@ -3400,6 +3400,98 @@ void PreviewWindow::addEditMenu()
 	// submenus plus Skip/Undo, byte-for-byte the logic of NppCommands.cpp over the
 	// same Scintilla messages. The last used search flag is shared across documents
 	// exactly like the upstream _multiSelectFlag member.
+	// Edit > Copy/Cut/Paste Binary and Paste HTML/RTF Content: the formats and
+	// semantics of NppCommands.cpp mapped to system MIME. The private length
+	// format of the original CF_NPPTEXTLEN becomes application/x-npp-textlen
+	// (ASCII decimal), so exact binary bytes — NUL and 0xff included — survive
+	// between instances on X11 and Wayland, while text/plain carries the same
+	// raw bytes for external Linux applications.
+	for (int id : {IDM_EDIT_COPY_BINARY, IDM_EDIT_CUT_BINARY, IDM_EDIT_PASTE_BINARY,
+			IDM_EDIT_PASTE_AS_HTML, IDM_EDIT_PASTE_AS_RTF})
+		onCommand(id, [this, id] {
+			auto *page = currentDocument();
+			if (!page)
+				return;
+			auto *clipboard = QGuiApplication::clipboard();
+			switch (id)
+			{
+				case IDM_EDIT_COPY_BINARY:
+				case IDM_EDIT_CUT_BINARY:
+				{
+					// GETSELTEXT replaces NUL bytes with spaces (SelectionText::
+					// FixSelectionForClipboard), so the original reads the main
+					// selection range straight from the document — getSelectedTextToMultiChar
+					// over getWordFromRange, exact bytes with NUL and 0xff included.
+					const sptr_t selStart = page->send(SCI_GETSELECTIONSTART);
+					const sptr_t selEnd = page->send(SCI_GETSELECTIONEND);
+					if (selEnd <= selStart)
+						return;
+					const QByteArray raw = NppEdit::textRange(*page, selStart, selEnd);
+					auto *mime = new QMimeData;
+					mime->setData(QStringLiteral("text/plain"), raw);
+					mime->setData(QStringLiteral("application/x-npp-textlen"), QByteArray::number(raw.size()));
+					// text/plain is for external applications; Qt converts it through
+					// UTF-8 cross-process (measured: 0xff becomes U+FFFD), so the exact
+					// bytes ride in a second private format that X11/Wayland carry verbatim.
+					mime->setData(QStringLiteral("application/x-npp-binarytext"), raw);
+					clipboard->setMimeData(mime);
+					if (id == IDM_EDIT_CUT_BINARY)
+						page->sends(SCI_REPLACESEL, 0, "");
+					break;
+				}
+				case IDM_EDIT_PASTE_BINARY:
+				{
+					const QMimeData *mime = clipboard->mimeData();
+					if (!mime || !mime->hasFormat(QStringLiteral("text/plain")))
+						return;
+					QByteArray bytes = mime->data(QStringLiteral("text/plain"));
+					const QByteArray lenField = mime->data(QStringLiteral("application/x-npp-textlen"));
+					if (!lenField.isEmpty())
+					{
+						// The private length format: exact bytes, NUL and 0xff included,
+						// clamped to the buffer size like the upstream safeLen. The exact
+						// byte carrier wins over text/plain, which Qt re-encodes cross-process.
+						const QByteArray carrier = mime->data(QStringLiteral("application/x-npp-binarytext"));
+						if (!carrier.isEmpty())
+							bytes = carrier;
+						const qint64 declared = lenField.toLongLong();
+						const qint64 safeLen = declared <= bytes.size() ? declared : bytes.size();
+						page->sends(SCI_REPLACESEL, 0, "");
+						const QByteArray exact = bytes.left(safeLen);
+						page->sends(SCI_ADDTEXT, exact.size(), exact.constData());
+					}
+					else
+					{
+						// Foreign text without the length format: up to the first NUL,
+						// the upstream REPLACESEL cstring behavior.
+						QByteArray cstr = bytes.left(qstrlen(bytes.constData()));
+						page->sends(SCI_REPLACESEL, 0, cstr.constData());
+					}
+					break;
+				}
+				case IDM_EDIT_PASTE_AS_HTML:
+				case IDM_EDIT_PASTE_AS_RTF:
+				{
+					// Paste HTML/RTF Content inserts the markup source as text.
+					const QMimeData *mime = clipboard->mimeData();
+					if (!mime)
+						return;
+					QByteArray bytes;
+					if (id == IDM_EDIT_PASTE_AS_HTML)
+						bytes = mime->data(QStringLiteral("text/html"));
+					else
+					{
+						bytes = mime->data(QStringLiteral("application/rtf"));
+						if (bytes.isEmpty())
+							bytes = mime->data(QStringLiteral("text/rtf"));
+					}
+					if (bytes.isEmpty())
+						return;
+					page->sends(SCI_REPLACESEL, 0, bytes.constData());
+					break;
+				}
+			}
+		});
 	for (int id : {IDM_EDIT_MULTISELECTALL, IDM_EDIT_MULTISELECTALLMATCHCASE, IDM_EDIT_MULTISELECTALLWHOLEWORD,
 			IDM_EDIT_MULTISELECTALLMATCHCASEWHOLEWORD, IDM_EDIT_MULTISELECTNEXT, IDM_EDIT_MULTISELECTNEXTMATCHCASE,
 			IDM_EDIT_MULTISELECTNEXTWHOLEWORD, IDM_EDIT_MULTISELECTNEXTMATCHCASEWHOLEWORD,

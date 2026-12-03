@@ -134,6 +134,32 @@ if [[ $probe == multiselect ]]; then
     done
     exit 0
 fi
+if [[ $probe == binary-clipboard ]]; then
+    printf '\x09\xee\xef\x09\xfa\x40\x0d\x0a' > cp932bc.txt
+    if command -v Xvfb >/dev/null; then
+        Xvfb :97 -screen 0 800x600x24 > /dev/null 2>&1 &
+        xvfb_pid=$!
+        sleep 1
+        # First pass: offscreen in-process semantics in both languages.
+        for run in "${NPP_UI_LANGUAGE:-russian}" english; do
+            timeout 60s "${probe_env[@]}" NPP_UI_LANGUAGE="$run" "$preview/work/npp-linux-preview" -nosession second.txt unicode.txt cp932bc.txt
+        done
+        # Cross-process proof on the real X11 clipboard: writer then reader.
+        export DISPLAY=:97 QT_QPA_PLATFORM=xcb
+        # Writer stays alive in the background holding the X11 selection.
+        NPP_BINCLIP_WRITE=1 timeout 30s "${probe_env[@]}" NPP_UI_LANGUAGE=english "$preview/work/npp-linux-preview" -nosession second.txt unicode.txt cp932bc.txt &
+        writer_pid=$!
+        sleep 8
+        timeout 60s "${probe_env[@]}" NPP_BINCLIP_READ=1 NPP_UI_LANGUAGE=english "$preview/work/npp-linux-preview" -nosession second.txt unicode.txt cp932bc.txt
+        kill "$writer_pid" "$xvfb_pid" 2>/dev/null || true
+    else
+        for run in "${NPP_UI_LANGUAGE:-russian}" english; do
+            timeout 60s "${probe_env[@]}" NPP_UI_LANGUAGE="$run" "$preview/work/npp-linux-preview" -nosession second.txt unicode.txt cp932bc.txt
+        done
+        echo "SKIP cross-process clipboard (Xvfb unavailable)"
+    fi
+    exit 0
+fi
 if [[ $probe == comments ]]; then
     for run in "$NPP_UI_LANGUAGE" english; do
         printf '\x09\xee\xef\x09\xfa\x40\x0d\x0a' > cp932c.txt

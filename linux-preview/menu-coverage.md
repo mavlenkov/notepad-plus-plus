@@ -4,11 +4,11 @@
 
 | Счётчик | Единиц |
 | --- | ---: |
-| есть ссылка в тесте (не доказательство поведения) | 233 |
+| есть ссылка в тесте (не доказательство поведения) | 238 |
 | ссылка в логике порта, тест не именует | 86 |
 | динамическое семейство | 0 |
 | согласованное отложенное поведение первого выпуска | 2 |
-| пробел: нет обработчика | 48 |
+| пробел: нет обработчика | 43 |
 | **всего** | **369** |
 
 «Есть ссылка в тесте» — текстовое совпадение id в сценарном тесте: связь, а не доказательство поведения. Структурные проверки присутствия/порядка (toolbar.cpp) и сама эта сверка из доказательств исключены. Настоящие пользовательские проверки по группам — в разделе «Поведенческие доказательства по группам» ниже.
@@ -33,7 +33,7 @@
 | IDM_CONFUPDATERPROXY | &? | Set Updater Proxy... | настройка proxy встроенного обновлятора — отложена вместе с WinGUp |
 | IDM_UPDATE_NPP | &? | Update Notepad++ | встроенная проверка обновлений WinGUp отложена решением пользователя; согласованный путь — установка нового пакета в тот же префикс (tests/upgrade.py) |
 
-## Открытые пробелы без обработчика (51 команд, семейства учтены выше)
+## Открытые пробелы без обработчика (46 команд, семейства учтены выше)
 
 | Команда | Меню | Строка ресурса | Сочетание по умолчанию |
 | --- | --- | --- | --- |
@@ -42,11 +42,6 @@
 | IDM_EDIT_OPENSELECTEDFILEFOLDERINEXPLORER | &Edit › &On Selection | Open Containing Folder in Explorer |  |
 | IDM_EDIT_OPENSELECTEDFILETOEDIT | &Edit › &On Selection | Open File |  |
 | IDM_EDIT_SEARCHONINTERNET | &Edit › &On Selection | Search on Internet |  |
-| IDM_EDIT_COPY_BINARY | &Edit › &Paste Special | Copy Binary Content |  |
-| IDM_EDIT_CUT_BINARY | &Edit › &Paste Special | Cut Binary Content |  |
-| IDM_EDIT_PASTE_BINARY | &Edit › &Paste Special | Paste Binary Content |  |
-| IDM_EDIT_PASTE_AS_HTML | &Edit › &Paste Special | Paste HTML Content |  |
-| IDM_EDIT_PASTE_AS_RTF | &Edit › &Paste Special | Paste RTF Content |  |
 | IDM_EDIT_COPY_ALL_PATHS | &Edit › Cop&y to Clipboard | Copy All File Paths |  |
 | IDM_EDIT_COPY_ALL_NAMES | &Edit › Cop&y to Clipboard | Copy All Filenames |  |
 | IDM_EDIT_INSERT_DATETIME_CUSTOMIZED | &Edit › Insert | Date Time (customized) |  |
