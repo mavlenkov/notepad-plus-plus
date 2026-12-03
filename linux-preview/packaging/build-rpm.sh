@@ -10,9 +10,14 @@
 # through the same atomic no-clobber link discipline as the portable pair.
 #
 # Integrity contract, same spirit as publish-package.sh:
-#  - the INPUT tarball is trusted only when its sha256 sidecar names exactly
-#    these bytes and the digest matches them; inconsistent input never yields
-#    a successful result or a new package;
+#  - rpmbuild reads only an immutable PRIVATE COPY of the input tarball, staged
+#    once at the start; the copy is verified by the recorded name and digest of
+#    the sha256 sidecar plus a full decompression check — whatever the public
+#    path does afterwards cannot change what gets packaged, and inconsistent
+#    input never yields a successful result or a new package;
+#  - every decision about the final artifact name — reuse, quarantine, foreign
+#    refusal, publication — is taken under the same .publish.lock against one
+#    consistent state; only the expensive rpmbuild itself runs outside the lock;
 #  - an existing file at the final name is trusted only when rpm -K validates
 #    its digests, its NEVRA is the expected one and its changelog records the
 #    same full revision (the commit count alone does not identify a commit);
@@ -45,8 +50,17 @@ revision="v$upstream-$count-g$githash"
 rpmname="notepad-plus-plus-$upstream-alt1.$count.x86_64.rpm"
 final="$outdir/rpm/$rpmname"
 
-# --- verify the input pair: sidecar present, naming exactly this tarball, ---
-# --- digest matching the exact bytes handed to rpmbuild.                  ---
+# --- stage the private copy first: the public path may be rewritten by a ---
+# --- slow copy at any time; rpmbuild must read bytes that cannot change. ---
+scratch=$(mktemp -d -- "$outdir/rpm/build.XXXXXX")
+trap 'rm -rf -- "$scratch"' EXIT
+mkdir -p -- "$scratch"/{SPECS,SOURCES,BUILD,RPMS,BUILDROOT,home}
+cp -- "$tarball" "$scratch/SOURCES/"
+copy="$scratch/SOURCES/$base.tar.xz"
+
+# Verify exactly the bytes rpmbuild will read: the sidecar must name this
+# tarball, its digest must match the private copy, and the copy must
+# decompress to its end.
 sidecar="$tarball.sha256"
 if [[ ! -f $sidecar ]]; then
     echo "missing checksum sidecar next to the portable tarball: $sidecar" >&2
@@ -60,14 +74,14 @@ if [[ ${#expected} -ne 64 || $named != "$(basename -- "$tarball")" ]]; then
     echo "checksum sidecar does not name this exact tarball or is malformed: $sidecar" >&2
     exit 1
 fi
-actual=$(sha256sum -- "$tarball" | awk '{print $1}')
+actual=$(sha256sum -- "$copy" | awk '{print $1}')
 if [[ $actual != "$expected" ]]; then
-    echo "checksum mismatch: sidecar $expected, actual bytes $actual" >&2
+    echo "checksum mismatch: sidecar $expected, staged bytes $actual" >&2
     echo "refusing to package inconsistent input" >&2
     exit 1
 fi
-if ! tar -tJf "$tarball" > /dev/null 2>&1; then
-    echo "portable tarball does not decompress to its end" >&2
+if ! tar -tJf "$copy" > /dev/null 2>&1; then
+    echo "staged portable tarball does not decompress to its end" >&2
     exit 1
 fi
 echo "input verified: $base sha256=$actual"
@@ -89,7 +103,10 @@ is_rpm() {
     rpm -K -- "$1" > /dev/null 2>&1
 }
 
-# --- existing file at the final name: reuse, refuse foreign, quarantine debris.
+# --- all decisions about the final artifact name under one lock, against ---
+# --- one consistent state: reuse, refuse foreign, quarantine debris.      ---
+exec 9> "$outdir/rpm/.publish.lock"
+flock 9
 if [[ -f $final ]]; then
     if validate_rpm "$final"; then
         echo "rpm $rpmname already published and validated; reusing it"
@@ -102,20 +119,11 @@ if [[ -f $final ]]; then
         echo "expected revision $revision — not confirming a foreign version; left untouched" >&2
         exit 1
     fi
-    exec 9> "$outdir/rpm/.publish.lock"
-    flock 9
-    if [[ -f $final ]] && ! is_rpm "$final"; then
-        quarantine=$(mktemp -u -- "$outdir/rpm/.invalid.XXXXXX")
-        mv -- "$final" "$quarantine"
-        echo "quarantined undeployable file at the final name -> $(basename -- "$quarantine")"
-    fi
-    flock -u 9
+    quarantine=$(mktemp -u -- "$outdir/rpm/.invalid.XXXXXX")
+    mv -- "$final" "$quarantine"
+    echo "quarantined undeployable file at the final name -> $(basename -- "$quarantine")"
 fi
-
-scratch=$(mktemp -d -- "$outdir/rpm/build.XXXXXX")
-trap 'rm -rf -- "$scratch"' EXIT
-mkdir -p -- "$scratch"/{SPECS,SOURCES,BUILD,RPMS,BUILDROOT,home}
-cp -- "$tarball" "$scratch/SOURCES/"
+flock -u 9
 
 sed -e "s|@UPSTREAM@|$upstream|g" -e "s|@COUNT@|$count|g" \
     -e "s|@REVISION@|$revision|g" \
@@ -128,6 +136,7 @@ echo "== rpmbuild $upstream-alt1.$count ($revision) inside the private toolchain
 # of host directories is impossible here — the host root filesystem itself belongs
 # to an outer namespace — but a complete merged replacement needs no copy-up).
 # ALT policy refuses builds as root, so the namespace keeps the real user id.
+# The expensive build itself runs outside the lock; publication re-enters it.
 rpmhome="$toolchain/rpmhome-merged"
 if [[ ! -f $rpmhome/rpmbuildrc ]]; then
     mkdir -p -- "$rpmhome"
@@ -153,18 +162,18 @@ if ! validate_rpm "$built"; then
     echo "freshly built rpm failed validation — internal inconsistency, not publishing" >&2
     exit 1
 fi
-# Same publication discipline as the portable pair: hard-link into the final
-# name, no clobber; a concurrent same-revision builder reuses the first one.
-exec 9> "$outdir/rpm/.publish.lock"
+# Publication re-enters the same lock: hard-link into the final name, no
+# clobber; a concurrent same-revision builder reuses the first one — but the
+# winner is validated, never confirmed blind.
 flock 9
-if ln -- "$built" "$final" 2>/dev/null; then
+if [[ -f $final ]]; then
+    echo "rpm $rpmname appeared while building; validating it"
+elif ln -- "$built" "$final" 2>/dev/null; then
     echo "published $rpmname"
 else
     echo "rpm $rpmname already published by a concurrent builder; validating it"
 fi
 flock -u 9
-# Never confirm a bare ln success or a concurrent winner without validating the
-# final file itself.
 if ! validate_rpm "$final"; then
     echo "final $rpmname failed validation after publication" >&2
     exit 1

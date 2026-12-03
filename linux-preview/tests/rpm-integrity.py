@@ -169,6 +169,25 @@ def main():
         clog = subprocess.run(['rpm', '-qp', '--changelog', str(final6)], capture_output=True, text=True)
         check('revision embedded in changelog', 'v9.9.9-1-gdeadbeef' in clog.stdout)
 
+    # Case 7: two concurrent builders over pre-placed debris — decisions under
+    # one lock: exactly one quarantine entry, both succeed, final validates.
+    dest7 = tmp / 'out-concurrent'
+    (dest7 / 'rpm').mkdir(parents=True)
+    (dest7 / 'rpm' / name_a).write_bytes(b'interrupted native RPM publication')
+    proc1 = subprocess.Popen([str(BUILDER), str(tar_a), str(TOOLCHAIN), str(dest7)],
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    proc2 = subprocess.Popen([str(BUILDER), str(tar_a), str(TOOLCHAIN), str(dest7)],
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    out1, _ = proc1.communicate()
+    out2, _ = proc2.communicate()
+    final7 = dest7 / 'rpm' / name_a
+    quar7 = list((dest7 / 'rpm').glob('.invalid.*'))
+    check('concurrent builders over debris both succeed',
+          proc1.returncode == 0 and proc2.returncode == 0 and rpm_ok(final7),
+          f'rc={proc1.returncode}/{proc2.returncode}')
+    check('exactly one quarantine entry under the lock', len(quar7) == 1,
+          f'{len(quar7)} entries')
+
     print()
     if failures:
         print(f'FAIL rpm-integrity: {len(failures)} checks failed: {failures}')
