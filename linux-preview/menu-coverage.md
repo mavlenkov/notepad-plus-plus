@@ -4,8 +4,8 @@
 
 | Счётчик | Единиц |
 | --- | ---: |
-| есть ссылка в тесте (не доказательство поведения) | 221 |
-| ссылка в логике порта, тест не именует | 88 |
+| есть ссылка в тесте (не доказательство поведения) | 223 |
+| ссылка в логике порта, тест не именует | 86 |
 | динамическое семейство | 0 |
 | согласованное отложенное поведение первого выпуска | 2 |
 | пробел: нет обработчика | 58 |
@@ -99,13 +99,11 @@
 | IDM_SETTING_IMPORTPLUGIN | Se&ttings › Import | Import plugin(s)... |  |
 | IDM_SETTING_IMPORTSTYLETHEMES | Se&ttings › Import | Import style theme(s)... |  |
 
-## Ссылка в логике без именующего теста (87)
+## Ссылка в логике без именующего теста (85)
 
 | Команда | Меню | Строка ресурса | Связь |
 | --- | --- | --- | --- |
 | IDM_EDIT_TOGGLESYSTEMREADONLY | &Edit | Read-Only Attribute in Windows | window.cpp |
-| IDM_EDIT_AUTOCOMPLETE | &Edit › &Auto-Completion | Function Completion | window.cpp |
-| IDM_EDIT_AUTOCOMPLETE_CURRENTFILE | &Edit › &Auto-Completion | Word Completion | window.cpp |
 | IDM_FORMAT_TOMAC | &Edit › &EOL Conversion | Macintosh (CR) | window.cpp |
 | IDM_FORMAT_TODOS | &Edit › &EOL Conversion | Windows (CR LF) | window.cpp |
 | IDM_EDIT_SPLIT_LINES | &Edit › &Line Operations | Split Lines | edit-commands.h |

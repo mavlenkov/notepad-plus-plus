@@ -112,9 +112,18 @@ if [[ $probe == autocompletion ]]; then
     mkdir -p "пути автодополнения/подкаталог"
     printf 'x' > "пути автодополнения/файл с пробелом.txt"
     printf 'x' > "пути автодополнения/подкаталог/внутри.txt"
+    mkdir -p "Зона набора" "abs зона"
+    printf 'x' > "Зона набора/фигура.dat"
+    printf 'x' > "Зона набора/фигура2.dat"
+    printf 'x' > "abs зона/фигура.dat"
+    printf 'x' > "abs зона/фигура2.dat"
     printf '\x09\xee\xef\x09\xfa\x40\x0d\x0a' > cp932ac.txt
+    first=1
     for run in "${NPP_UI_LANGUAGE:-russian}" english; do
-        timeout 120s "${probe_env[@]}" NPP_UI_LANGUAGE="$run" "$preview/work/npp-linux-preview" -nosession second.txt unicode.txt cp932ac.txt
+        restart_env=()
+        [[ $first == 1 ]] || restart_env=(PREVIEW_AC_RESTART=1)
+        timeout 120s "${probe_env[@]}" "${restart_env[@]}" NPP_UI_LANGUAGE="$run" "$preview/work/npp-linux-preview" -nosession second.txt unicode.txt cp932ac.txt
+        first=0
     done
     exit 0
 fi

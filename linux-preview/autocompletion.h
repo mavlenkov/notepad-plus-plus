@@ -212,6 +212,36 @@ inline bool isWordDelimiter(char ch)
 	return false;
 }
 
+// Settings of Preferences > Auto-Completion, read from the same ini group the
+// port uses everywhere, with the upstream defaults of Parameters.cpp
+// (_autocStatus = autoc_both, from length 1, ignore numbers, function parameters).
+struct Settings
+{
+	int action = 3; // autoc_none = 0, autoc_func = 1, autoc_word = 2, autoc_both = 3; default both
+	int fromLen = 1;
+	bool ignoreNumbers = true;
+	bool funcParams = true;
+	bool brief = false;
+	bool useEnter = true;
+	bool useTab = true;
+
+	static Settings load()
+	{
+		Settings settings;
+		const QSettings prefs(QSettings::IniFormat, QSettings::UserScope, "notepad-plus-plus", "linux-preview");
+		const bool enabled = prefs.value(QStringLiteral("AutoCompletion/enabled"), true).toBool();
+		settings.action = enabled ? prefs.value(QStringLiteral("AutoCompletion/autoCAction"), 3).toInt() : 0;
+		settings.fromLen = std::clamp(prefs.value(QStringLiteral("AutoCompletion/triggerFromNbChar"), 1).toInt(), 1, 9);
+		settings.ignoreNumbers = prefs.value(QStringLiteral("AutoCompletion/autoCIgnoreNumbers"), true).toBool();
+		settings.funcParams = prefs.value(QStringLiteral("AutoCompletion/funcParams"), true).toBool();
+		settings.brief = prefs.value(QStringLiteral("AutoCompletion/autoCBrief"), false).toBool();
+		settings.useEnter = prefs.value(QStringLiteral("AutoCompletion/insertSelectedItemUseENTER"), true).toBool();
+		settings.useTab = prefs.value(QStringLiteral("AutoCompletion/insertSelectedItemUseTAB"), true).toBool();
+		return settings;
+	}
+};
+
+
 // Words of the current document beginning with the typed prefix, excluding the
 // word under completion itself — the upstream regex search of getWordArray.
 inline QStringList collectWords(ScintillaEditBase &editor, const QByteArray &prefix, const QByteArray &exclude, bool ignoreCase, bool ignoreNumbers)
@@ -253,7 +283,8 @@ inline QStringList collectWords(ScintillaEditBase &editor, const QByteArray &pre
 			else
 				starts = word.startsWith(prefix);
 		}
-		if (starts && word != exclude && !seen.contains(word))
+		if (starts && word != exclude && !seen.contains(word)
+			&& !(ignoreNumbers && std::all_of(word.begin(), word.end(), [](char c) { return c >= '0' && c <= '9'; })))
 		{
 			seen.insert(word);
 			result.append(QString::fromUtf8(word));
@@ -313,7 +344,8 @@ inline bool showCompletion(ScintillaEditBase &editor, const Dictionary &dict, bo
 	{
 		const qint64 endPos = editor.send(SCI_WORDENDPOSITION, curPos, 1);
 		const QByteArray exclude = editorBytes(editor, startPos, endPos);
-		QStringList found = collectWords(editor, begin, exclude, dict.env.ignoreCase, true);
+		QStringList found = collectWords(editor, begin, exclude, dict.env.ignoreCase,
+			Settings::load().ignoreNumbers);
 		for (const QString &word : found)
 			if (!list.contains(word))
 				list.append(word);
@@ -371,45 +403,87 @@ inline bool showCompletion(ScintillaEditBase &editor, const Dictionary &dict, bo
 	return editor.send(SCI_AUTOCACTIVE) != 0;
 }
 
-// Linux adaptation of the upstream path completion: paths have no drive letters,
-// so the raw path is the longest whitespace/quote-delimited token at the caret
-// containing a slash; relative paths resolve against the document directory like
-// the shell working next to the file. ~ expands for listing but keeps the typed form.
+// Linux adaptation of the upstream path completion. Windows anchors the raw path
+// at the drive letter and keeps everything after it, spaces included; the port
+// anchors at the start of an absolute path, ./, ../, ~/, or a quote that opens a
+// string containing a slash. Anchors are valid only at line start or after
+// whitespace/quote — the upstream isAllowedBeforeDriveLetter rule. Everything
+// from the anchor to the caret is the raw path, so components with spaces complete
+// exactly like the drive-letter form upstream.
 inline bool showPathCompletion(ScintillaEditBase &editor, const QString &documentDir)
 {
 	const qint64 curPos = editor.send(SCI_GETCURRENTPOS);
-	const qint64 lineStart = editor.send(SCI_POSITIONFROMLINE, editor.send(SCI_LINEFROMPOSITION, curPos));
+	const qint64 line = editor.send(SCI_LINEFROMPOSITION, curPos);
+	const qint64 lineStart = editor.send(SCI_POSITIONFROMLINE, line);
 	QString before = QString::fromUtf8(editorBytes(editor, qMax<qint64>(lineStart, curPos - 4096), curPos));
 	if (before.isEmpty())
 		return false;
-	// Find the token end at caret backwards: stop at whitespace or quote.
-	int start = before.size();
-	const auto isBoundary = [](QChar ch) { return ch.isSpace() || ch == u'"' || ch == u'\''; };
-	while (start > 0 && !isBoundary(before.at(start - 1)))
-		--start;
-	QString raw = before.mid(start);
-	if (raw.size() < 2 || !raw.contains(u'/'))
+
+	// 1. Quoted form: the innermost unclosed quote whose content contains a slash.
+	//    The quote itself is not part of the raw path, so the completion never
+	//    touches the typed quotes, the preceding text or the suffix after the caret.
+	QString raw;
+	for (int q = before.size() - 1; q >= 0 && raw.isEmpty(); --q)
+	{
+		const QChar ch = before.at(q);
+		if (ch != u'"' && ch != u'\'')
+			continue;
+		const QString inner = before.mid(q + 1);
+		if (inner.contains(u'/') && !inner.contains(u'"') && !inner.contains(u'\''))
+			raw = inner;
+	}
+	// 2. Unquoted form: rightmost valid anchor wins, like shell word splitting;
+	//    once anchored, spaces are ordinary component characters.
+	if (raw.isEmpty())
+	{
+		const auto validBoundary = [&](int i) {
+			if (i == 0)
+				return true;
+			const QChar prev = before.at(i - 1);
+			return prev.isSpace() || prev == u'"' || prev == u'\'';
+		};
+		for (int i = before.size() - 1; i >= 0; --i)
+		{
+			if (!validBoundary(i))
+				continue;
+			const QString rest = before.mid(i);
+			if (rest.startsWith(u'/') || rest.startsWith(QStringLiteral("./"))
+				|| rest.startsWith(QStringLiteral("../")) || rest.startsWith(QStringLiteral("~/")))
+			{
+				raw = rest;
+				break;
+			}
+		}
+	}
+	if (raw.isEmpty() || !raw.contains(u'/'))
 		return false;
-	// Expand ~/ for the listing only, keep the typed text as the completion basis.
+
+	// Expand only for the listing; the typed form is the completion basis.
 	QString expanded = raw;
 	if (expanded.startsWith(QLatin1String("~/")))
 		expanded = QDir::homePath() + expanded.mid(1);
 	else if (!expanded.startsWith(u'/'))
 		expanded = documentDir + u'/' + expanded;
-	QString dirPart, typedPrefix;
-	if (expanded.endsWith(u'/'))
+	QString dirPart, typedDirPart;
+	if (QFileInfo(expanded).isDir() && !expanded.endsWith(u'/'))
 	{
+		// The raw path is already an existing directory: list its content, the
+		// entries carry the added trailing slash like upstream addTrailingSlash.
 		dirPart = expanded;
-		typedPrefix = raw;
+		typedDirPart = raw + u'/';
 	}
+	else if (QFileInfo(expanded).isFile())
+		return false; // an existing complete file offers nothing, like upstream
 	else
 	{
 		const int slash = expanded.lastIndexOf(u'/');
 		if (slash < 0)
 			return false;
 		dirPart = expanded.left(slash + 1);
-		// The typed echo of dirPart: same length difference from the end.
-		typedPrefix = raw.left(raw.size() - (expanded.size() - slash - 1));
+		const int typedSlash = raw.lastIndexOf(u'/');
+		if (typedSlash < 0)
+			return false;
+		typedDirPart = raw.left(typedSlash + 1);
 	}
 	const QDir dir(dirPart);
 	if (!dir.exists())
@@ -417,7 +491,7 @@ inline bool showPathCompletion(ScintillaEditBase &editor, const QString &documen
 	QStringList entries;
 	for (const QFileInfo &entry : dir.entryInfoList(QDir::AllEntries | QDir::NoDotAndDotDot, QDir::Name))
 	{
-		QString item = typedPrefix + entry.fileName();
+		QString item = typedDirPart + entry.fileName();
 		if (entry.isDir())
 			item += u'/';
 		entries.append(item);
@@ -590,6 +664,7 @@ inline bool showCallTip(ScintillaEditBase &editor, const Dictionary &dict, CallT
 		if (state.active)
 		{
 			editor.send(SCI_CALLTIPCANCEL);
+			editor.setProperty("nppCallTipText", QVariant());
 			state.active = false;
 			state.currentOverload = 0;
 		}
@@ -632,6 +707,8 @@ inline bool showCallTip(ScintillaEditBase &editor, const Dictionary &dict, CallT
 	editor.send(SCI_CALLTIPSHOW, state.startPos, reinterpret_cast<sptr_t>(tip.constData()));
 	if (highlightEnd > highlightStart)
 		editor.send(SCI_CALLTIPSETHLT, highlightStart, highlightEnd);
+	editor.setProperty("nppCallTipText", QString::fromUtf8(tip));
+	editor.setProperty("nppCallTipHighlight", QString::number(highlightStart) + u':' + QString::number(highlightEnd));
 	state.active = true;
 	return true;
 }
@@ -649,30 +726,10 @@ inline bool callTipNavigate(ScintillaEditBase &editor, const Dictionary &dict, C
 	editor.send(SCI_CALLTIPSHOW, state.startPos, reinterpret_cast<sptr_t>(tip.constData()));
 	if (highlightEnd > highlightStart)
 		editor.send(SCI_CALLTIPSETHLT, highlightStart, highlightEnd);
+	editor.setProperty("nppCallTipText", QString::fromUtf8(tip));
+	editor.setProperty("nppCallTipHighlight", QString::number(highlightStart) + u':' + QString::number(highlightEnd));
 	return true;
 }
-
-// Settings of Preferences > Auto-Completion, read from the same ini group the
-// port uses everywhere, with the upstream defaults of Parameters.cpp
-// (_autocStatus = autoc_both, from length 1, ignore numbers, function parameters).
-struct Settings
-{
-	int action = 3; // autoc_none = 0, autoc_func = 1, autoc_word = 2, autoc_both = 3; default both
-	int fromLen = 1;
-	bool ignoreNumbers = true;
-	bool funcParams = true;
-
-	static Settings load()
-	{
-		Settings settings;
-		const QSettings prefs(QSettings::IniFormat, QSettings::UserScope, "notepad-plus-plus", "linux-preview");
-		settings.action = prefs.value(QStringLiteral("AutoCompletion/autoCAction"), 3).toInt();
-		settings.fromLen = std::clamp(prefs.value(QStringLiteral("AutoCompletion/triggerFromNbChar"), 1).toInt(), 1, 9);
-		settings.ignoreNumbers = prefs.value(QStringLiteral("AutoCompletion/autoCIgnoreNumbers"), true).toBool();
-		settings.funcParams = prefs.value(QStringLiteral("AutoCompletion/funcParams"), true).toBool();
-		return settings;
-	}
-};
 
 inline bool isWordCharacter(int ch)
 {
@@ -685,9 +742,13 @@ inline bool charAdded(ScintillaEditBase &editor, const Dictionary &dict, CallTip
 {
 	if (!ch)
 		return false;
+	if (state.active && editor.send(SCI_CALLTIPACTIVE) == 0)
+		state.active = false;
 	// The calltip consumes brackets/separators even when autocomplete is off,
 	// exactly like the original update() when function parameters are enabled.
-	if (settings.funcParams || state.active)
+	// The upstream gate is the calltip's actual visibility, not the cached flag:
+	// content resets and external cancellation must not keep the feature alive.
+	if (settings.funcParams || editor.send(SCI_CALLTIPACTIVE) != 0)
 	{
 		const QChar qc = QLatin1Char(char(ch));
 		if (qc == dict.env.start || qc == dict.env.param || qc == dict.env.stop
@@ -701,7 +762,7 @@ inline bool charAdded(ScintillaEditBase &editor, const Dictionary &dict, CallTip
 	}
 	if (settings.action == 0 || !isWordCharacter(ch))
 		return false;
-	if (editor.send(SCI_AUTOCACTIVE) != 0)
+	if (!settings.brief && editor.send(SCI_AUTOCACTIVE) != 0)
 		return false; // Scintilla filters an already visible list, like upstream
 	const qint64 curPos = editor.send(SCI_GETCURRENTPOS);
 	const qint64 startPos = editor.send(SCI_WORDSTARTPOSITION, curPos, 1);

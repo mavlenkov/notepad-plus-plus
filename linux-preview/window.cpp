@@ -97,6 +97,7 @@
 #include "line-sort.h"
 #include "blank-operations.h"
 #include "autocompletion.h"
+#include "autocompletion-preferences.h"
 #include "comments.h"
 #include "hash-tools.h"
 #include "about-tools.h"
@@ -600,6 +601,16 @@ protected:
 			contextMenuEvent(&menu);
 			key->accept();
 			return;
+		}
+		// Preferences > Auto-Completion use-ENTER/use-TAB: with the key disabled the
+		// popup is cancelled first and the key keeps its normal meaning, like upstream.
+		if (send(SCI_AUTOCACTIVE) && key->modifiers() == Qt::NoModifier &&
+			(key->key() == Qt::Key_Return || key->key() == Qt::Key_Enter || key->key() == Qt::Key_Tab))
+		{
+			const auto settings = NppAutoCompletion::Settings::load();
+			const bool enterKey = key->key() == Qt::Key_Return || key->key() == Qt::Key_Enter;
+			if ((enterKey && !settings.useEnter) || (!enterKey && !settings.useTab))
+				send(SCI_AUTOCCANCEL);
 		}
 		const auto mode = send(SCI_GETSELECTIONMODE);
 		const bool rectangle = mode == SC_SEL_RECTANGLE || mode == SC_SEL_THIN;
@@ -2573,7 +2584,7 @@ void PreviewWindow::addPreferencesMenu()
 		auto *layout = new QGridLayout(&dialog);
 		auto *categories = new QListWidget(&dialog);
 		for (const char *section : {"Preference/Global", "Preference/Tabbar", "Preference/Scintillas2", "Preference/NewDoc", "Preference/DefaultDir", "Preference/Highlighting",
-			"Preference/Searching", "Preference/Backup", "Preference/MultiInstance", "Preference/Print", "Preference/MISC"})
+			"Preference/Searching", "Preference/Backup", "Preference/MultiInstance", "Preference/Print", "Preference/AutoCompletion", "Preference/MISC"})
 			categories->addItem(NppUiLanguage::attribute(section, "title"));
 		categories->setMaximumWidth(190);
 		layout->addWidget(categories, 0, 0);
@@ -2696,6 +2707,7 @@ void PreviewWindow::addPreferencesMenu()
 		instanceLayout->addStretch();
 		pages->addWidget(instances);
 		pages->addWidget(NppPrintPreferences::page(pages, _preferences));
+		pages->addWidget(NppAutoCompletionPreferences::page(pages, _preferences));
 		auto *misc = new QWidget(pages);
 		auto *miscLayout = new QVBoxLayout(misc);
 		miscLayout->addWidget(NppFileDetection::group(misc, _preferences), 0, Qt::AlignLeading);

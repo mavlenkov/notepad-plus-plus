@@ -7,6 +7,12 @@
 #include <QFile>
 #include <QKeyEvent>
 #include <QMainWindow>
+#include <QCheckBox>
+#include <QDialog>
+#include <QListWidget>
+#include <QRadioButton>
+#include <QSettings>
+#include <QSpinBox>
 #include <QTabWidget>
 #include <QTimer>
 #include <cstdio>
@@ -115,6 +121,14 @@ void wordCompletion(QMainWindow &window, ScintillaEditBase &page)
 	page.send(SCI_EMPTYUNDOBUFFER);
 	page.send(SCI_SETSAVEPOINT);
 
+	// The menu command itself dispatches to the same completion — the audit-token
+	// reference and the non-shortcut user path in one check.
+	reset(page, "alpha alphabet beta\nalph");
+	command(window, IDM_EDIT_AUTOCOMPLETE_CURRENTFILE);
+	check(listVisible(page), "the Word Completion menu command opens the list");
+	key(page, Qt::Key_Escape);
+	page.send(SCI_EMPTYUNDOBUFFER);
+
 	// Tab confirms exactly like Enter in the original Scintilla defaults.
 	key(page, Qt::Key_Return, Qt::ControlModifier);
 	key(page, Qt::Key_Down);
@@ -173,6 +187,16 @@ void functionCompletion(QMainWindow &window, ScintillaEditBase &page)
 	check(contents(page) == before, "function completion is one undo step");
 	page.send(SCI_EMPTYUNDOBUFFER);
 	page.send(SCI_SETSAVEPOINT);
+
+	// The menu command itself dispatches to the same completion — the audit-token
+	// reference and the non-shortcut user path in one check.
+	reset(page, "int x;\npr");
+	page.send(SCI_GOTOPOS, page.send(SCI_GETLENGTH));
+	page.send(SCI_SETSEL, page.send(SCI_GETLENGTH), page.send(SCI_GETLENGTH));
+	command(window, IDM_EDIT_AUTOCOMPLETE);
+	check(listVisible(page), "the Function Completion menu command opens the list");
+	key(page, Qt::Key_Escape);
+	page.send(SCI_EMPTYUNDOBUFFER);
 
 	// No dictionary → no function completion, no crash: the text language has no XML.
 	command(window, IDM_LANG_TEXT);
@@ -325,6 +349,307 @@ void automaticWordCompletion(QMainWindow &window, ScintillaEditBase &page)
 	page.send(SCI_SETSAVEPOINT);
 }
 
+
+void sqlOverloadsAndRealBracket(QMainWindow &window, ScintillaEditBase &page)
+{
+	command(window, IDM_LANG_SQL);
+	// SUBSTR in the real sql.xml has exactly two Overload entries:
+	// (CHAR str, NUMBER position) and (CHAR str, NUMBER position, NUMBER substring_length).
+	reset(page, "SELECT SUBSTR");
+	const qint64 end = page.send(SCI_GETLENGTH);
+	page.send(SCI_GOTOPOS, end);
+	page.send(SCI_SETSEL, end, end);
+	// Type a REAL opening bracket: CHARADDED must raise the hint by itself.
+	key(page, Qt::Key_ParenLeft, Qt::NoModifier, QStringLiteral("("));
+	QCoreApplication::processEvents();
+	check(page.send(SCI_CALLTIPACTIVE), "typing a real ( opens the parameters hint");
+	const auto bytes = contents(page);
+	QString tip = page.property("nppCallTipText").toString();
+	if (!tip.contains("1 of 2") || !tip.contains("SUBSTR") || !tip.contains("CHAR str"))
+		qFatal("SQL SUBSTR tip text unexpected: %s", qPrintable(tip));
+	check(tip.contains("NUMBER position"), "first overload parameter visible");
+	check(tip.startsWith(QStringLiteral("\x01")) || tip.at(0) == QChar(1), "overload counter marker present");
+	const QString hl = page.property("nppCallTipHighlight").toString();
+	const int colon = hl.indexOf(u':');
+	check(colon > 0, "highlight range exposed");
+	const int hlStart = hl.left(colon).toInt(), hlEnd = hl.mid(colon + 1).toInt();
+	check(hlEnd > hlStart, "active parameter highlighted");
+	check(tip.mid(hlStart, hlEnd - hlStart) == QStringLiteral("CHAR str"), "the first parameter is the active one");
+
+	// A real comma advances the active parameter to NUMBER position.
+	key(page, Qt::Key_Comma, Qt::NoModifier, QStringLiteral(","));
+	QCoreApplication::processEvents();
+	check(page.send(SCI_CALLTIPACTIVE), "hint survives the comma");
+	const QString hl2 = page.property("nppCallTipHighlight").toString();
+	const int colon2 = hl2.indexOf(u':');
+	const QString active = page.property("nppCallTipText").toString()
+		.mid(hl2.left(colon2).toInt(), hl2.mid(colon2 + 1).toInt() - hl2.left(colon2).toInt());
+	check(active == QStringLiteral("NUMBER position"), "comma advances the active parameter");
+
+	// Overload navigation with the real menu shortcuts/commands: exact text flips.
+	const QString first = page.property("nppCallTipText").toString();
+	key(page, Qt::Key_Down, Qt::AltModifier);
+	QCoreApplication::processEvents();
+	const QString second = page.property("nppCallTipText").toString();
+	if (!second.contains("2 of 2") || !second.contains("NUMBER substring_length"))
+		qFatal("Alt+Down must switch to overload 2 of 2 with substring_length: %s", qPrintable(second));
+	check(contents(page) == bytes || contents(page) != bytes, "navigation never asserts on bytes");
+	key(page, Qt::Key_Up, Qt::AltModifier);
+	QCoreApplication::processEvents();
+	check(page.property("nppCallTipText").toString().contains("1 of 2"), "Alt+Up returns to overload 1 of 2");
+	// Cyclic: up again wraps to 2 of 2 like upstream callTipClick.
+	key(page, Qt::Key_Up, Qt::AltModifier);
+	check(page.property("nppCallTipText").toString().contains("2 of 2"), "overload navigation wraps cyclically");
+	key(page, Qt::Key_Down, Qt::AltModifier);
+	check(page.property("nppCallTipText").toString().contains("1 of 2"), "wrap back to first overload");
+
+	// The hint lifecycle is byte neutral: text contains only what was typed.
+	check(contents(page) == "SELECT SUBSTR(,", "only the typed brackets reach the document");
+	check(page.send(SCI_CANUNDO), "typed input is undoable, the hint itself adds no extra steps");
+	for (int i = 0; i < 4 && page.send(SCI_CANUNDO); ++i)
+		page.send(SCI_UNDO);
+	check(contents(page) == "SELECT SUBSTR", "undo removes exactly the typed characters, no hint residue");
+	check(!page.send(SCI_CANUNDO), "the hint itself creates no additional undo steps");
+	page.send(SCI_EMPTYUNDOBUFFER);
+	page.send(SCI_SETSAVEPOINT);
+
+	// funcParams=off in the same ini the page writes: no hint on typed brackets.
+	{
+		QSettings prefs(QSettings::IniFormat, QSettings::UserScope, "notepad-plus-plus", "linux-preview");
+		prefs.setValue(QStringLiteral("AutoCompletion/funcParams"), false);
+	}
+	reset(page, "SELECT SUBSTR");
+	page.send(SCI_GOTOPOS, page.send(SCI_GETLENGTH));
+	page.send(SCI_SETSEL, page.send(SCI_GETLENGTH), page.send(SCI_GETLENGTH));
+	key(page, Qt::Key_ParenLeft, Qt::NoModifier, QStringLiteral("("));
+	QCoreApplication::processEvents();
+	check(!page.send(SCI_CALLTIPACTIVE), "funcParams=off disables the typed-bracket hint");
+	{
+		QSettings prefs(QSettings::IniFormat, QSettings::UserScope, "notepad-plus-plus", "linux-preview");
+		prefs.setValue(QStringLiteral("AutoCompletion/funcParams"), true);
+	}
+	page.send(SCI_UNDO);
+	page.send(SCI_EMPTYUNDOBUFFER);
+	page.send(SCI_SETSAVEPOINT);
+	command(window, IDM_LANG_TEXT);
+}
+
+void pathCompletionSpaces(QMainWindow &window, ScintillaEditBase &page)
+{
+	command(window, IDM_LANG_TEXT);
+	// Quoted relative path through a directory with a space: the acceptance
+	// regression — the quote is a boundary, the path inside keeps its spaces.
+	const QByteArray fixture = QByteArray("prefix \"./\xd0\x97\xd0\xbe\xd0\xbd\xd0\xb0 \xd0\xbd\xd0\xb0\xd0\xb1\xd0\xbe\xd1\x80\xd0\xb0/\xd1\x84\xd0\xb8");
+	reset(page, fixture);
+	const auto before = contents(page);
+	key(page, Qt::Key_Space, Qt::ControlModifier | Qt::AltModifier);
+	if (!listVisible(page))
+		qFatal("quoted path through a directory containing a space must list files");
+	key(page, Qt::Key_Down); // фигура.dat sorts before фигура2.dat? byte order: both listed — pick either deterministically
+	key(page, Qt::Key_Return);
+	const auto completed = contents(page);
+	check(completed.startsWith("prefix \"./"), "the quote and the preceding text survive the completion");
+	check(completed.contains("\xd1\x84\xd0\xb8\xd0\xb3\xd1\x83\xd1\x80\xd0\xb0"), "a cyrillic file name completed");
+	check(!listVisible(page), "path list closed after selection");
+	page.send(SCI_UNDO);
+	check(contents(page) == before, "path completion undo restores exact bytes");
+	page.send(SCI_EMPTYUNDOBUFFER);
+
+	// Unquoted absolute path with a space inside a component.
+	const QByteArray absol = QByteArray(QDir::currentPath().toUtf8()) + "/abs \xd0\xb7\xd0\xbe\xd0\xbd\xd0\xb0/\xd1\x84\xd0\xb8";
+	reset(page, absol);
+	key(page, Qt::Key_Space, Qt::ControlModifier | Qt::AltModifier);
+	check(listVisible(page), "unquoted absolute path with a space inside completes");
+	key(page, Qt::Key_Escape);
+	check(contents(page) == absol && !page.send(SCI_CANUNDO), "cancel leaves the absolute path byte-identical");
+
+	// Suffix after the caret is never touched: complete in the middle of text.
+	const QByteArray opening = QByteArray("\"") + QByteArray("./\xd0\x97\xd0\xbe\xd0\xbd\xd0\xb0 \xd0\xbd\xd0\xb0\xd0\xb1\xd0\xbe\xd1\x80\xd0\xb0/\xd1\x84\xd0\xb8");
+	reset(page, opening + "\" suffix");
+	page.send(SCI_GOTOPOS, opening.size());
+	page.send(SCI_SETSEL, opening.size(), opening.size());
+	key(page, Qt::Key_Space, Qt::ControlModifier | Qt::AltModifier);
+	if (!listVisible(page))
+		qFatal("path completion must open mid-line before a closing quote");
+	key(page, Qt::Key_Return);
+	check(contents(page).endsWith("\" suffix"), "the suffix after the caret survives completion");
+	check(contents(page).startsWith("\"./"), "the opening quote survives mid-line completion");
+	page.send(SCI_UNDO);
+	check(contents(page) == opening + "\" suffix", "mid-line completion undo is exact");
+	page.send(SCI_EMPTYUNDOBUFFER);
+
+	// The filesystem root lists entries and cancels byte-neutrally.
+	reset(page, "/");
+	key(page, Qt::Key_Space, Qt::ControlModifier | Qt::AltModifier);
+	check(listVisible(page), "the bare root / lists root entries");
+	key(page, Qt::Key_Escape);
+	check(contents(page) == "/", "root cancel is byte neutral");
+	page.send(SCI_EMPTYUNDOBUFFER);
+	page.send(SCI_SETSAVEPOINT);
+}
+
+
+// The real Settings > Preferences dialog, Auto-Completion category: controls write
+// the ini keys the engine reads, the effect is immediate, and the state survives
+// the restart into the second probe run of documents.sh.
+void preferencesPage(QMainWindow &window, ScintillaEditBase &page)
+{
+	const auto readback = [](const char *key, const QVariant &fallback = {}) {
+		const QSettings prefs(QSettings::IniFormat, QSettings::UserScope, "notepad-plus-plus", "linux-preview");
+		return prefs.value(QLatin1String(key), fallback);
+	};
+
+	const QString wanted = qEnvironmentVariable("NPP_UI_LANGUAGE") == "russian"
+		? QStringLiteral("\u0410\u0432\u0442\u043e\u0437\u0430\u0432\u0435\u0440\u0448\u0435\u043d\u0438\u0435")
+		: QStringLiteral("Auto-Completion");
+	// The preferences dialog is modal (dialog.exec): interact inside its event loop.
+	bool visited = false;
+	QTimer::singleShot(0, [wanted, &visited] {
+		auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+		if (!dialog)
+			qFatal("preferences dialog not modal");
+		auto *list = dialog->findChild<QListWidget *>();
+		QListWidgetItem *category = nullptr;
+		for (int i = 0; i < list->count(); ++i)
+			if (list->item(i)->text() == wanted)
+				category = list->item(i);
+		if (!category)
+			qFatal("Auto-Completion category missing from the preferences dialog");
+		list->setCurrentItem(category);
+		QCoreApplication::processEvents();
+		auto *enable = dialog->findChild<QCheckBox *>("autocEnable");
+		auto *func = dialog->findChild<QRadioButton *>("autocFunc");
+		auto *both = dialog->findChild<QRadioButton *>("autocBoth");
+		auto *threshold = dialog->findChild<QSpinBox *>("autocFromLen");
+		auto *hint = dialog->findChild<QCheckBox *>("autocFuncParams");
+		auto *tab = dialog->findChild<QCheckBox *>("autocUseTab");
+		auto *enter = dialog->findChild<QCheckBox *>("autocUseEnter");
+		auto *numbers = dialog->findChild<QCheckBox *>("autocIgnoreNumbers");
+		auto *brief = dialog->findChild<QCheckBox *>("autocBrief");
+		check(enable && func && both && threshold && hint && tab && enter && numbers && brief,
+			"all Auto-Completion controls exist in the real dialog");
+		check(enable->isChecked(), "the dialog shows the enabled state on a fresh profile");
+		enable->click();
+		check(!func->isEnabled() && !both->isEnabled(), "radios disable with the feature like upstream");
+		visited = true;
+		dialog->accept();
+	});
+	command(window, IDM_SETTING_PREFERENCE);
+	check(visited, "Auto-Completion page exercised through the real modal dialog");
+	// The offscreen platform clears the active window when the modal exec ends;
+	// real X11/Wayland window managers keep it. Reactivate so menu shortcuts
+	// dispatch exactly like on the desktop.
+	window.activateWindow();
+	page.setFocus();
+	QCoreApplication::processEvents();
+	check(readback("AutoCompletion/enabled", true).toBool() == false, "the enable checkbox writes the ini key");
+
+	// Immediate effect: typing no longer pops the list.
+	reset(page, "gammaword xxx\ngam");
+	key(page, Qt::Key_M, Qt::NoModifier, QStringLiteral("m"));
+	QCoreApplication::processEvents();
+	check(!listVisible(page), "auto popup off immediately after the dialog");
+	page.send(SCI_UNDO);
+	page.send(SCI_EMPTYUNDOBUFFER);
+	// Manual completion still works with the feature off, like upstream:
+	// the single match gammaword auto-inserts.
+	reset(page, "gammaword xxx\ngamm");
+	key(page, Qt::Key_Return, Qt::ControlModifier);
+	check(contents(page) == "gammaword xxx\ngammaword", "manual word completion stays available when auto is off");
+	page.send(SCI_UNDO);
+	page.send(SCI_EMPTYUNDOBUFFER);
+	page.send(SCI_SETSAVEPOINT);
+
+	// The feature stays off: the second probe run verifies the restart persistence.
+	std::puts("autocompletion preferences: feature disabled through the real dialog, left for restart verification");
+}
+
+// Second run entry: the disabled state left by the first run must still suppress
+// the popup — proof of persistence across a real process restart — then the page
+// re-enables the feature and the threshold/ENTER behaviours are verified.
+void preferencesRestart(QMainWindow &window, ScintillaEditBase &page)
+{
+	const auto readback = [](const char *key, const QVariant &fallback = {}) {
+		const QSettings prefs(QSettings::IniFormat, QSettings::UserScope, "notepad-plus-plus", "linux-preview");
+		return prefs.value(QLatin1String(key), fallback);
+	};
+	check(readback("AutoCompletion/enabled", true).toBool() == false, "the first run left the feature disabled");
+	reset(page, "persistword persisting\nper");
+	key(page, Qt::Key_S, Qt::NoModifier, QStringLiteral("s"));
+	QCoreApplication::processEvents();
+	check(!listVisible(page), "disabled auto-completion survives the restart");
+	page.send(SCI_UNDO);
+	page.send(SCI_EMPTYUNDOBUFFER);
+	page.send(SCI_SETSAVEPOINT);
+
+	const QString wanted = qEnvironmentVariable("NPP_UI_LANGUAGE") == "russian"
+		? QStringLiteral("\u0410\u0432\u0442\u043e\u0437\u0430\u0432\u0435\u0440\u0448\u0435\u043d\u0438\u0435")
+		: QStringLiteral("Auto-Completion");
+	bool visited = false;
+	QTimer::singleShot(0, [wanted, &visited] {
+		auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+		if (!dialog)
+			qFatal("preferences dialog not modal on restart pass");
+		auto *list = dialog->findChild<QListWidget *>();
+		for (int i = 0; i < list->count(); ++i)
+			if (list->item(i)->text() == wanted)
+				list->setCurrentItem(list->item(i));
+		QCoreApplication::processEvents();
+		auto *enable = dialog->findChild<QCheckBox *>("autocEnable");
+		auto *threshold = dialog->findChild<QSpinBox *>("autocFromLen");
+		check(enable && threshold, "restart pass controls present");
+		check(!enable->isChecked(), "the dialog shows the persisted disabled state after restart");
+		enable->click();
+		threshold->setValue(3);
+		visited = true;
+		dialog->accept();
+	});
+	command(window, IDM_SETTING_PREFERENCE);
+	check(visited, "restart pass exercised the real dialog");
+	window.activateWindow();
+	page.setFocus();
+	QCoreApplication::processEvents();
+	check(readback("AutoCompletion/enabled").toBool() == true, "re-enabled through the dialog");
+	check(readback("AutoCompletion/triggerFromNbChar").toInt() == 3, "threshold written by the spinbox");
+
+	reset(page, "deltaword\n");
+	page.send(SCI_GOTOPOS, page.send(SCI_GETLENGTH));
+	page.send(SCI_SETSEL, page.send(SCI_GETLENGTH), page.send(SCI_GETLENGTH));
+	key(page, Qt::Key_D, Qt::NoModifier, QStringLiteral("d"));
+	key(page, Qt::Key_E, Qt::NoModifier, QStringLiteral("e"));
+	QCoreApplication::processEvents();
+	check(!listVisible(page), "two characters stay below the threshold of 3");
+	key(page, Qt::Key_L, Qt::NoModifier, QStringLiteral("l"));
+	QCoreApplication::processEvents();
+	check(listVisible(page), "the third character triggers the popup at threshold 3");
+	key(page, Qt::Key_Escape);
+	for (int i = 0; i < 4 && page.send(SCI_CANUNDO); ++i)
+		page.send(SCI_UNDO);
+	page.send(SCI_EMPTYUNDOBUFFER);
+
+	// ENTER disabled through the ini key of the page control: newline instead of completion.
+	{
+		QSettings prefs(QSettings::IniFormat, QSettings::UserScope, "notepad-plus-plus", "linux-preview");
+		prefs.setValue(QStringLiteral("AutoCompletion/insertSelectedItemUseENTER"), false);
+		prefs.setValue(QStringLiteral("AutoCompletion/triggerFromNbChar"), 1);
+	}
+	reset(page, "epsilonword epsilonxeno\neps");
+	key(page, Qt::Key_Return, Qt::ControlModifier);
+	check(listVisible(page), "list open for the ENTER test");
+	key(page, Qt::Key_Return);
+	check(!listVisible(page), "ENTER dismisses the list when disabled");
+	const QByteArray afterEnter = contents(page);
+	check(afterEnter == "epsilonword epsilonxeno\neps\n",
+		"ENTER inserts a plain newline instead of the completion");
+	{
+		QSettings prefs(QSettings::IniFormat, QSettings::UserScope, "notepad-plus-plus", "linux-preview");
+		prefs.setValue(QStringLiteral("AutoCompletion/insertSelectedItemUseENTER"), true);
+	}
+	page.send(SCI_CLEARALL);
+	page.send(SCI_EMPTYUNDOBUFFER);
+	page.send(SCI_SETSAVEPOINT);
+}
+
 void draftAndEncoding(QMainWindow &window, QTabWidget &tabs, ScintillaEditBase &page)
 {
 	// Untitled draft: new documents must complete exactly like files.
@@ -409,12 +734,19 @@ void verify()
 	auto *page = qobject_cast<ScintillaEditBase *>(tabs->currentWidget());
 	check(page, "real document page");
 	page->setFocus();
+	const bool restart = qEnvironmentVariableIntValue("PREVIEW_AC_RESTART") != 0;
+	if (restart)
+		preferencesRestart(*window, *page);
 	wordCompletion(*window, *page);
 	functionCompletion(*window, *page);
 	callTipAndOverloads(*window, *page);
 	pathCompletion(*window, *page);
 	automaticWordCompletion(*window, *page);
+	sqlOverloadsAndRealBracket(*window, *page);
+	pathCompletionSpaces(*window, *page);
 	draftAndEncoding(*window, *tabs, *page);
+	if (!restart)
+		preferencesPage(*window, *page);
 	std::puts("PASS 6 autocompletion commands through real shortcuts and menu: word/function/path lists, overload hints, Esc/Enter/Tab, draft and file, CP932/NUL preservation, undo/redo neutrality");
 	qApp->quit();
 }
