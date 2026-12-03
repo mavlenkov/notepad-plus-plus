@@ -89,7 +89,19 @@ void upgradeVerify()
 	auto &page = *context.page;
 	const auto wantLength = qgetenv("NPP_VERIFY_LEN").toLongLong();
 	if (page.send(SCI_GETLENGTH) != wantLength)
+	{
+		// Diagnostics that survive the driver timeout: what the probe actually sees.
+		static int reported = 0;
+		if (++reported % 20 == 1)
+		{
+			const auto *modal = QApplication::activeModalWidget();
+			fprintf(stderr, "upgrade-verify waiting: length %lld want %lld, modified %d, tabs %d, modal [%s]\n",
+				(long long)page.send(SCI_GETLENGTH), (long long)wantLength,
+				int(context.window->isWindowModified()), context.tabs->count(),
+				modal ? qPrintable(modal->objectName().isEmpty() ? modal->metaObject()->className() : modal->objectName()) : "-");
+		}
 		return; // restore still in progress
+	}
 	if (context.step == 0)
 	{
 		require(context.window->isWindowModified(), "recovered draft is marked modified");
@@ -100,24 +112,28 @@ void upgradeVerify()
 			int(page.send(SCI_GETZOOM)));
 		context.step = 1;
 		// Discard the recovered draft on exit: recovery itself is already proven.
-		QTimer::singleShot(150, [] {
-			for (int round = 0; round < 3; ++round)
-			{
-				auto *dialog = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
-				if (!dialog)
-					break;
-				bool clicked = false;
-				for (auto *button : dialog->buttons())
-					if (dialog->buttonRole(button) == QMessageBox::DestructiveRole)
-					{
-						button->click();
-						clicked = true;
-						break;
-					}
-				if (!clicked)
-					dialog->reject();
-			}
+		// The prompts — the save/discard question for the modified draft and, when the
+		// store had to consult older generations, the recovery confirmation still modal
+		// from startup — do not follow a fixed schedule, so a single timed shot cannot
+		// answer them: pump modal dialogs until none remain, preferring destructive
+		// (discard) buttons and rejecting anything else, then close.
+		auto *pump = new QTimer(context.window);
+		QObject::connect(pump, &QTimer::timeout, [] {
+			auto *dialog = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+			if (!dialog)
+				return;
+			for (auto *button : dialog->buttons())
+				if (dialog->buttonRole(button) == QMessageBox::DestructiveRole)
+				{
+					fprintf(stderr, "upgrade-verify: discarding via destructive button\n");
+					button->click();
+					return;
+				}
+			fprintf(stderr, "upgrade-verify: dismissing modal [%s]\n",
+				qPrintable(dialog->objectName().isEmpty() ? dialog->metaObject()->className() : dialog->objectName()));
+			dialog->reject();
 		});
+		pump->start(60);
 		context.window->close();
 	}
 }

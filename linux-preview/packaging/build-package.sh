@@ -106,9 +106,39 @@ find "$scratch/package" -type d -exec chmod 0755 {} +
 find "$scratch/package" -type f ! -perm -0100 -exec chmod 0644 {} +
 find "$scratch/package" -type f -perm -0100 -exec chmod 0755 {} +
 cd "$scratch/package"
-tar --owner=0 --group=0 --numeric-owner --sort=name -cJf "$out/$name.tar.xz" "$name"
+
+# Publication contract for concurrent builders and readers of one version:
+# the archive is packed under a unique staging name inside the same directory
+# (never matching the artifact glob), then hard-linked into the final name —
+# link() is atomic and fails when the final name exists, so a finished pair is
+# never clobbered and a reader can only ever see a complete archive. The
+# checksum is computed from the PUBLISHED bytes and appears strictly after the
+# archive, so a .sha256 presence implies the complete pair. An interrupted
+# builder leaves at worst the archive without its checksum — not a damaged
+# artifact, and a later builder heals the pair from the published bytes;
+# previous versions keep their own names and are never touched.
+# scratch lives inside $out (see mktemp above), so the staging names are unique
+# per builder by construction and on the same filesystem for the atomic link.
+stage="$scratch/incomplete.tar.xz"
+tar --owner=0 --group=0 --numeric-owner --sort=name -cJf "$stage" "$name"
+if ln -- "$stage" "$out/$name.tar.xz" 2>/dev/null; then
+    echo "published $name.tar.xz"
+else
+    echo "artifact $name.tar.xz already published by a concurrent builder; reusing it"
+fi
 # The checksum file names the tarball relatively so `sha256sum -c` works
 # after the pair is copied elsewhere.
-(cd -- "$out" && sha256sum "$name.tar.xz" > "$name.tar.xz.sha256")
+sums=$(cd -- "$out" && sha256sum "$name.tar.xz")
+if [[ -f $out/$name.tar.xz.sha256 ]]; then
+    existing=$(cat "$out/$name.tar.xz.sha256")
+    [[ $existing == "$sums" ]] || { echo "existing checksum mismatches the published archive" >&2; exit 1; }
+else
+    sumstage="$scratch/incomplete.sha256"
+    printf '%s\n' "$sums" > "$sumstage"
+    ln -- "$sumstage" "$out/$name.tar.xz.sha256" 2>/dev/null || {
+        existing=$(cat "$out/$name.tar.xz.sha256")
+        [[ $existing == "$sums" ]] || { echo "concurrent checksum mismatches" >&2; exit 1; }
+    }
+fi
 cat "$out/$name.tar.xz.sha256"
 echo "PACKAGE: $out/$name.tar.xz"

@@ -55,6 +55,15 @@ def verify_pair(tarball):
                    check=True, stdout=subprocess.DEVNULL)
 
 
+def delivered(tarball):
+    """A published artifact is the complete pair: build-package.sh hard-links the
+    finished archive into its final name atomically and only then publishes the
+    checksum, so an archive without its checksum is a build still in progress
+    (or an interrupted one) — not yet delivered, never corruption. Readers skip
+    it instead of opening or rejecting it."""
+    return tarball.exists() and Path(str(tarball) + ".sha256").exists()
+
+
 def parse_describe(name):
     match = re.search(r"-v([\d.]+)-(\d+)-g[0-9a-f]+\.tar\.xz$", name)
     if not match:  # dirty artifacts never match: they end with -dirty.tar.xz
@@ -75,7 +84,7 @@ def build_parent_package():
     parent = git("rev-parse", "HEAD~1")
     describe = git("describe", "--tags", "--always", parent)
     expected = work / "packages" / f"notepad-plus-plus-linux-x86_64-{describe}.tar.xz"
-    if expected.exists():
+    if expected.exists() and delivered(expected):
         verify_pair(expected)
         print(f"reusing previous-version package {expected.name}", flush=True)
         return expected
@@ -115,7 +124,7 @@ def prepare_pair():
     earlier = {}
     for tarball in (work / "packages").glob("notepad-plus-plus-linux-x86_64-*.tar.xz"):
         other = parse_describe(tarball.name)
-        if other and other[0] == tag and other[1] < count:
+        if other and other[0] == tag and other[1] < count and delivered(tarball):
             earlier[other[1]] = tarball
     if earlier:
         old_tarball = earlier[sorted(earlier)[-1]]
@@ -170,6 +179,20 @@ class Profile:
         try:
             proc = subprocess.run([binary, *paths], env=env, cwd=self.directory,
                                   stdout=log, stderr=subprocess.STDOUT, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            tail = (self.directory / f"{stage}.log").read_bytes().decode(errors="replace")[-3000:]
+            inventory = []
+            try:
+                for item in sorted(self.session.iterdir()):
+                    inventory.append(f"{item.name} {item.stat().st_size} bytes")
+                manifest = self.session / "session.xml"
+                if manifest.exists():
+                    inventory.append("session.xml references: " +
+                                     ", ".join(sorted(set(re.findall(r'backupFilePath="([^"]*)"', manifest.read_text(errors="replace"))))) or "none")
+            except FileNotFoundError:
+                inventory.append("session directory missing")
+            raise RuntimeError(f"{stage}: editor timed out after {timeout}s\n"
+                               f"session files: {'; '.join(inventory)}\n--- probe log tail ---\n{tail}")
         finally:
             log.close()
         if proc.returncode:
@@ -177,14 +200,27 @@ class Profile:
             raise RuntimeError(f"{stage}: editor exited rc={proc.returncode}\n{tail}")
 
     def backup_with_edit(self):
-        """The exact expected draft backup (internal UTF-8 without BOM) in the session dir."""
+        """The exact expected draft backup (internal UTF-8 without BOM), durably LINKED
+        by the committed session.xml — not merely present as bytes in some neighboring
+        file. The store writes backup files before the manifest inside one snapshot,
+        and the renames are separated by fsync-heavy atomic writes: a kill synchronized
+        on bare bytes can land before the manifest commit, after which recovery
+        legitimately restores the previous generation WITHOUT the edit — the contract
+        only promises the last edit once the snapshot write completed, i.e. once the
+        manifest references the matching backup."""
         want = CONTENT[3:] + b"\r\n" + MARKER
+        manifest = self.session / "session.xml"
         try:
-            for candidate in self.session.iterdir():
+            refs = re.findall(r'backupFilePath="([^"]+)"', manifest.read_text(errors="strict"))
+        except (FileNotFoundError, UnicodeDecodeError):
+            return False
+        for ref in refs:
+            candidate = self.session / ref
+            try:
                 if candidate.is_file() and candidate.read_bytes() == want:
                     return True
-        except FileNotFoundError:
-            pass
+            except FileNotFoundError:
+                continue
         return False
 
 
@@ -238,6 +274,10 @@ def exercise(root, env):
             app.kill()
             app.wait()
     assert (p.session / "session.xml").exists(), "session manifest written by the old build"
+    # The whole profile state as the crash left it: the package reinstall below
+    # must not touch it — only the editor binary and resources change.
+    manifest_before = {item.name: hashlib.sha256(item.read_bytes()).hexdigest()
+                       for item in sorted(p.session.iterdir()) if item.is_file()}
 
     # 4. Install the NEWER package over the same prefix.
     install(unpack(new_tarball, root / "unpack-new"), destdir)
@@ -248,6 +288,10 @@ def exercise(root, env):
     print(f"version: {old_version}  ->  {new_version}", flush=True)
     assert foreign.read_bytes() == "мои личные данные плагина\n".encode(), \
         "foreign plugin file intact across the upgrade"
+    manifest_after = {item.name: hashlib.sha256(item.read_bytes()).hexdigest()
+                      for item in sorted(p.session.iterdir()) if item.is_file()}
+    assert manifest_after == manifest_before, \
+        f"reinstalling the package must not touch the profile: {manifest_before} vs {manifest_after}"
 
     # 5. Verify run of the NEW build on the old profile, no file arguments:
     #    the session must reopen the tab with the recovered draft.
