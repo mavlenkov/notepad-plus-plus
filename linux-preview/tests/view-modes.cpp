@@ -188,6 +188,89 @@ void run()
 	check(qAbs((hiR - loR) - (hiL - loL)) <= 4, "RTL pixels: string width preserved — glyphs not distorted");
 	std::printf("INFO rtl pixels: LTR %d..%d RTL %d..%d width %d\n", loL, hiL, loR, hiR, width);
 
+	// The exact rendered example of the accepted mirror backend: the logical
+	// document "FILE 1234567" must paint in the visual order 7654321 ELIF —
+	// the same glyphs in reverse order, undistorted. Rendered proof: the ink
+	// of the RTL line, cropped to its bounding box, matches the ink of the
+	// LTR reference string "7654321 ELIF" row by row, while the logical bytes
+	// of the document never change.
+	auto inkRows = [&page](int rows) {
+		const auto img = page->viewport()->grab().toImage().convertToFormat(QImage::Format_Grayscale8);
+		int lo = img.width(), hi = -1;
+		for (int y = 0; y < qMin(rows, img.height()); ++y)
+			for (int x = 0; x < img.width(); ++x)
+				if (img.pixelColor(x, y).value() < 128)
+				{
+					lo = qMin(lo, x);
+					hi = qMax(hi, x);
+				}
+		QStringList bits;
+		for (int y = 0; y < qMin(rows, img.height()); ++y)
+		{
+			QString row;
+			for (int x = lo; x <= hi; ++x)
+				row += img.pixelColor(x, y).value() < 128 ? QLatin1Char('#') : QLatin1Char('.');
+			bits.append(row);
+		}
+		return bits;
+	};
+	const int lineHeight = static_cast<int>(page->send(SCI_TEXTHEIGHT, 0));
+	const QByteArray logical = "FILE 1234567\n";
+	page->send(SCI_CLEARALL);
+	page->sends(SCI_ADDTEXT, logical.size(), logical.constData());
+	page->send(SCI_EMPTYUNDOBUFFER);
+	page->send(SCI_SETSEL, 0, 0);
+	QCoreApplication::processEvents();
+	QCoreApplication::processEvents();
+	const QStringList mirroredInk = inkRows(lineHeight + 2);
+	const QByteArray logicalKept = contents(*page);
+	// The LTR reverse reference: exactly the visual order the mirror must show.
+	command(win, IDM_EDIT_LTR);
+	page->send(SCI_CLEARALL);
+	const QByteArray reference = "7654321 ELIF\n";
+	page->sends(SCI_ADDTEXT, reference.size(), reference.constData());
+	page->send(SCI_EMPTYUNDOBUFFER);
+	page->send(SCI_SETSEL, 0, 0);
+	QCoreApplication::processEvents();
+	QCoreApplication::processEvents();
+	const QStringList referenceInk = inkRows(lineHeight + 2);
+	check(logicalKept.startsWith("FILE 1234567"), "RTL mirror fixture: logical bytes unchanged");
+	// Per-character mirrored positioning can round a pixel differently than
+	// one continuous LTR run, so rows are compared through their overlap at
+	// the best small horizontal shift instead of demanding equal widths.
+	int matchingRows = 0, comparedRows = 0;
+	for (int y = 0; y < qMin(mirroredInk.size(), referenceInk.size()); ++y)
+	{
+		const QString a = mirroredInk[y], b = referenceInk[y];
+		if (a.isEmpty() || b.isEmpty())
+			continue;
+		++comparedRows;
+		double best = 0.0;
+		for (int shift = -4; shift <= 4; ++shift)
+		{
+			int same = 0, total = 0;
+			for (int x = 0; x < a.size(); ++x)
+			{
+				const int bx = x + shift;
+				if (bx < 0 || bx >= b.size())
+					continue;
+				++total;
+				if (a[x] == b[bx])
+					++same;
+			}
+			if (total > 0)
+				best = qMax(best, static_cast<double>(same) / total);
+		}
+		if (best >= 0.92)
+			++matchingRows;
+	}
+	check(comparedRows > 0 && matchingRows * 100 >= comparedRows * 85,
+	      "RTL mirror fixture: FILE 1234567 paints as 7654321 ELIF — undistorted glyphs in reverse");
+	std::printf("INFO rtl mirror fixture: rows %d/%d matched, widths %d/%d\n", matchingRows, comparedRows,
+	            mirroredInk.value(0).size(), referenceInk.value(0).size());
+	// Back to the mirrored document the rest of this section drives.
+	command(win, IDM_EDIT_RTL);
+
 	// Physical keyboard: the exact command remapping of the original
 	// changeTextDirection — in RTL the Right key performs CHARLEFT.
 	page->send(SCI_SETSEL, 4, 4);

@@ -11,17 +11,19 @@ export TMPDIR="$build/tmp"
 exec 9>"$build/build.lock"
 flock 9
 
-# Fast-path skip: the upstream Qt backend is transformed into a patched copy
-# by rtl-backend.py (upstream itself stays untouched input), so the engines
-# must rebuild when the transformation script or the backend inputs change.
+# No hand-written input checklist decides freshness here: the fast path IS
+# the dependency graph of the real build. The upstream Qt backend is
+# transformed into a patched copy by rtl-backend.py, which rewrites a file
+# only when its content actually changes, so the timestamps make(1) compares
+# are honest; the same holds for the content-compared Lexilla.cxx filter
+# below. An unchanged run is then a quick make no-op covering EVERY real
+# input — Scintilla core/UI headers and sources, the lexers, the lexlib,
+# boostregex, the build files and this transformation — while a changed or
+# corrupted input simply rebuilds exactly what the graph says. Nothing is
+# ever stamped ready: an interrupted or failed run leaves no marker that a
+# later run could mistake for completion, and the flock above serializes
+# concurrent invocations.
 backend="$repo/scintilla/qt/ScintillaEditBase"
-stamp="$build/.input-stamp"
-inputs="$preview/rtl-backend.py $backend/PlatQt.cpp $backend/PlatQt.h $backend/ScintillaEditBase.cpp $backend/ScintillaEditBase.h $backend/ScintillaQt.cpp $backend/ScintillaQt.h $backend/ScintillaEditBase.pro $repo/lexilla/src/makefile $repo/lexilla/src/Lexilla.cxx"
-current=$(sha256sum $inputs 2>/dev/null | sha256sum | cut -d' ' -f1)
-if [[ -s "$engines/libScintillaEditBase.so.5" && -s "$engines/liblexilla.so" && -f "$stamp" ]] && [[ $(cat "$stamp") == "$current" ]]; then
-	printf 'Editor libraries in %s are current\n' "$engines"
-	exit 0
-fi
 
 # Patched copy of the Qt backend: the .pro references ../../src and
 # ../../include, mirrored here with symlinks to the untouched upstream.
@@ -87,5 +89,4 @@ for lib in libScintillaEditBase.so.5 liblexilla.so; do
 	fi
 done
 ln -sfnT libScintillaEditBase.so.5 "$engines/libScintillaEditBase.so"
-printf '%s\n' "$current" > "$stamp"
 printf 'Built editor libraries in %s\n' "$engines"
