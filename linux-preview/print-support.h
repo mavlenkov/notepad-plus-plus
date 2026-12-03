@@ -18,6 +18,9 @@
 #include <QPrintDialog>
 #include <QPrinter>
 #include <QPrinterInfo>
+#include <QRadioButton>
+#include <QTimer>
+#include <QFileInfo>
 #include <QPageLayout>
 #include <QDialog>
 #include <QSettings>
@@ -35,8 +38,13 @@ struct Settings
 	bool formFeedPageBreak = false;
 	QString headerLeft, headerMiddle, headerRight;
 	QString footerLeft, footerMiddle, footerRight;
-	// Hundredths of a millimetre, like the upstream RECT _marge; zero means absent.
+	// Millimetres, like the upstream RECT _marge of preference.rc; zero means absent.
 	int marginLeft = 0, marginTop = 0, marginRight = 0, marginBottom = 0;
+	// Header/footer fonts: upstream defaults Arial 9pt regular when unset.
+	QString headerFontName, footerFontName;
+	int headerFontSize = 0, footerFontSize = 0;
+	bool headerFontBold = false, headerFontItalic = false;
+	bool footerFontBold = false, footerFontItalic = false;
 
 	bool headerPresent() const { return !headerLeft.isEmpty() || !headerMiddle.isEmpty() || !headerRight.isEmpty(); }
 	bool footerPresent() const { return !footerLeft.isEmpty() || !footerMiddle.isEmpty() || !footerRight.isEmpty(); }
@@ -58,22 +66,49 @@ struct Settings
 		settings.marginTop = preferences.value(QStringLiteral("marginTop"), 0).toInt();
 		settings.marginRight = preferences.value(QStringLiteral("marginRight"), 0).toInt();
 		settings.marginBottom = preferences.value(QStringLiteral("marginBottom"), 0).toInt();
+		settings.headerFontName = preferences.value(QStringLiteral("headerFontName")).toString();
+		settings.footerFontName = preferences.value(QStringLiteral("footerFontName")).toString();
+		settings.headerFontSize = preferences.value(QStringLiteral("headerFontSize"), 0).toInt();
+		settings.footerFontSize = preferences.value(QStringLiteral("footerFontSize"), 0).toInt();
+		settings.headerFontBold = preferences.value(QStringLiteral("headerFontBold"), false).toBool();
+		settings.headerFontItalic = preferences.value(QStringLiteral("headerFontItalic"), false).toBool();
+		settings.footerFontBold = preferences.value(QStringLiteral("footerFontBold"), false).toBool();
+		settings.footerFontItalic = preferences.value(QStringLiteral("footerFontItalic"), false).toBool();
 		preferences.endGroup();
 		return settings;
 	}
 };
 
-// The upstream header/footer variables of Printer.cpp. Date and time formats
-// follow the user locale like the Win32 GetDateFormat/GetTimeFormat calls.
-inline QString expandVariables(QString text, int page)
+// The upstream header/footer variables of Printer.cpp and the preference page
+// variable list: dates and time follow the user locale like the Win32
+// GetDateFormat/GetTimeFormat calls, the file variables come from the printed
+// document like expandNppEnvironmentStrs over the current buffer. For an
+// unsaved document the untitled tab name is the only "path" the buffer has.
+inline QString expandVariables(QString text, int page, const QString &filePath)
 {
 	const QLocale locale;
 	const QDateTime now = QDateTime::currentDateTime();
+	const QFileInfo file(filePath);
+	text.replace(QStringLiteral("$(FULL_CURRENT_PATH)"), filePath);
+	text.replace(QStringLiteral("$(FILE_NAME)"), file.fileName());
+	text.replace(QStringLiteral("$(CURRENT_DIRECTORY)"), file.dir().absolutePath());
 	text.replace(QStringLiteral("$(SHORT_DATE)"), locale.toString(now.date(), QLocale::ShortFormat));
 	text.replace(QStringLiteral("$(LONG_DATE)"), locale.toString(now.date(), QLocale::LongFormat));
 	text.replace(QStringLiteral("$(TIME)"), locale.toString(now.time(), QStringLiteral("hh:mm")));
 	text.replace(QStringLiteral("$(CURRENT_PRINTING_PAGE)"), QString::number(page));
 	return text;
+}
+
+inline QFont partFont(const QString &name, int size, bool bold, bool italic, const QFont &documentFont, double resolution)
+{
+	// Upstream default: Arial 9pt regular when the setting is empty.
+	QFont font(name.isEmpty() ? QStringLiteral("Arial") : name);
+	if (font.family().isEmpty())
+		font = documentFont;
+	font.setBold(bold);
+	font.setItalic(italic);
+	font.setPixelSize(qMax(1, int(std::lround((size > 0 ? size : 9) * resolution / 72.0))));
+	return font;
 }
 
 struct VisualLine
@@ -95,6 +130,7 @@ struct Layout
 };
 
 inline Layout layoutDocument(const QString &text, int firstLineNumber, const QFont &font, const QFont &marginFont,
+	const QFont &headerFont, const QFont &footerFont,
 	const Settings &settings, qreal pageWidth, qreal pageHeight, qreal mmToDevice)
 {
 	Layout layout;
@@ -111,14 +147,12 @@ inline Layout layoutDocument(const QString &text, int firstLineNumber, const QFo
 
 	// The upstream inner margin is one and a half text line heights on every side.
 	const qreal printMargin = layout.lineHeight + layout.lineHeight / 2;
-	QFont headerFont = font;
-	headerFont.setPixelSize(qMax(6, int(std::lround(font.pixelSize() * 0.75))));
 	const qreal headerHeight = settings.headerPresent() ? QFontMetricsF(headerFont).lineSpacing() * 1.5 : 0;
-	const qreal footerHeight = settings.footerPresent() ? QFontMetricsF(headerFont).lineSpacing() * 1.5 : 0;
-	const qreal userLeft = settings.marginLeft / 100.0 * mmToDevice;
-	const qreal userTop = settings.marginTop / 100.0 * mmToDevice;
-	const qreal userRight = settings.marginRight / 100.0 * mmToDevice;
-	const qreal userBottom = settings.marginBottom / 100.0 * mmToDevice;
+	const qreal footerHeight = settings.footerPresent() ? QFontMetricsF(footerFont).lineSpacing() * 1.5 : 0;
+	const qreal userLeft = settings.marginLeft * mmToDevice;
+	const qreal userTop = settings.marginTop * mmToDevice;
+	const qreal userRight = settings.marginRight * mmToDevice;
+	const qreal userBottom = settings.marginBottom * mmToDevice;
 
 	layout.textLeft = printMargin + userLeft + digitsWidth;
 	layout.textTop = printMargin + userTop + headerHeight;
@@ -196,7 +230,7 @@ inline Layout layoutDocument(const QString &text, int firstLineNumber, const QFo
 // Prints the given byte range of the editor document. Returns the number of
 // pages actually sent to the printer.
 inline int printBytes(ScintillaEditBase &editor, QPrinter &printer, qint64 startPos, qint64 endPos,
-	const Settings &settings, int firstPage, int lastPage)
+	const Settings &settings, int firstPage, int lastPage, const QString &filePath)
 {
 	if (endPos < startPos)
 		std::swap(startPos, endPos);
@@ -215,7 +249,9 @@ inline int printBytes(ScintillaEditBase &editor, QPrinter &printer, qint64 start
 	// measurement happens in device pixels of the actual printer so that fonts,
 	// wrapping and page geometry share one coordinate system at any resolution.
 	const double resolution = printer.resolution();
-	QByteArray fontName(64, '\0');
+	// Ask the API how much room the face name needs instead of guessing a fixed buffer.
+	const auto fontNameLen = editor.send(SCI_STYLEGETFONT, STYLE_DEFAULT, 0);
+	QByteArray fontName(int(fontNameLen) + 1, '\0');
 	editor.send(SCI_STYLEGETFONT, STYLE_DEFAULT, reinterpret_cast<sptr_t>(fontName.data()));
 	const int fontSize = int(editor.send(SCI_STYLEGETSIZE, STYLE_DEFAULT));
 	QFont font(QString::fromUtf8(fontName.constData()));
@@ -225,10 +261,14 @@ inline int printBytes(ScintillaEditBase &editor, QPrinter &printer, qint64 start
 	QFont marginFont = font;
 	marginFont.setPixelSize(qMax(1, int(std::lround(qMax(6, fontSize - 2) * resolution / 72.0))));
 
+	const QFont headerFont = partFont(settings.headerFontName, settings.headerFontSize,
+		settings.headerFontBold, settings.headerFontItalic, font, resolution);
+	const QFont footerFont = partFont(settings.footerFontName, settings.footerFontSize,
+		settings.footerFontBold, settings.footerFontItalic, font, resolution);
 	const QRectF pageRect = printer.pageRect(QPrinter::DevicePixel);
 	const int firstLine = settings.lineNumbers ? int(editor.send(SCI_LINEFROMPOSITION, startPos)) : 0;
-	const Layout layout = layoutDocument(text, firstLine, font, marginFont, settings, pageRect.width(), pageRect.height(),
-		resolution / 25.4);
+	const Layout layout = layoutDocument(text, firstLine, font, marginFont, headerFont, footerFont,
+		settings, pageRect.width(), pageRect.height(), resolution / 25.4);
 
 	QPainter painter;
 	if (!painter.begin(&printer))
@@ -241,8 +281,6 @@ inline int printBytes(ScintillaEditBase &editor, QPrinter &printer, qint64 start
 		if (printed)
 			printer.newPage();
 		painter.save();
-		QFont headerFont = font;
-		headerFont.setPixelSize(qMax(1, int(std::lround(font.pixelSize() * 0.75))));
 		const QFontMetricsF headerMetrics(headerFont);
 		const qreal headerLine = QFontMetricsF(headerFont).lineSpacing();
 		painter.setPen(Qt::black);
@@ -253,7 +291,7 @@ inline int printBytes(ScintillaEditBase &editor, QPrinter &printer, qint64 start
 			const auto part = [&](const QString &text, int align) {
 				if (text.isEmpty())
 					return;
-				const QString expanded = expandVariables(text, page);
+				const QString expanded = expandVariables(text, page, filePath);
 				painter.drawText(QRectF(layout.textLeft + (align == 0 ? 5 : 0), base - headerLine, layout.textRight - layout.textLeft - (align == 0 ? 5 : 0), headerLine),
 					align == 0 ? Qt::AlignLeft : align == 1 ? Qt::AlignHCenter : Qt::AlignRight, expanded);
 			};
@@ -264,12 +302,12 @@ inline int printBytes(ScintillaEditBase &editor, QPrinter &printer, qint64 start
 		}
 		if (settings.footerPresent())
 		{
-			painter.setFont(headerFont);
+			painter.setFont(footerFont);
 			const qreal base = layout.textBottom + headerLine / 2;
 			const auto part = [&](const QString &text, int align) {
 				if (text.isEmpty())
 					return;
-				const QString expanded = expandVariables(text, page);
+				const QString expanded = expandVariables(text, page, filePath);
 				painter.drawText(QRectF(layout.textLeft + (align == 0 ? 5 : 0), base, layout.textRight - layout.textLeft - (align == 0 ? 5 : 0), headerLine),
 					align == 0 ? Qt::AlignLeft : align == 1 ? Qt::AlignHCenter : Qt::AlignRight, expanded);
 			};
@@ -336,17 +374,27 @@ inline void restorePageLayout(QSettings &preferences, QPrinter &printer)
 // IDM_FILE_PRINT: the system print dialog. Like upstream, a non-empty selection
 // enables printing just the selection and the page range limits the output;
 // cancelling sends nothing anywhere.
-inline int printWithDialog(QWidget *parent, ScintillaEditBase &editor, QSettings &preferences)
+inline int printWithDialog(QWidget *parent, ScintillaEditBase &editor, QSettings &preferences, const QString &filePath)
 {
 	QPrinter printer(QPrinter::HighResolution);
 	restorePageLayout(preferences, printer);
-	printer.setDocName(QStringLiteral("Notepad++"));
+	printer.setDocName(filePath);
 	QPrintDialog dialog(&printer, parent);
 	const auto start = editor.send(SCI_GETSELECTIONSTART);
 	const auto end = editor.send(SCI_GETSELECTIONEND);
 	const bool hasSelection = end > start;
 	if (hasSelection)
+	{
 		dialog.setOption(QAbstractPrintDialog::PrintSelection, true);
+		// Upstream passes PD_SELECTION: the dialog defaults to printing just the
+		// selection, with All Pages still one explicit click away. The dialog
+		// resets its radios while it is being shown, so the default is applied
+		// once the exec event loop starts.
+		QTimer::singleShot(0, &dialog, [&dialog] {
+			if (auto *selection = dialog.findChild<QRadioButton *>(QStringLiteral("printSelection")))
+				selection->setChecked(true);
+		});
+	}
 	if (dialog.exec() != QDialog::Accepted)
 		return 0;
 	qint64 rangeStart = 0, rangeEnd = editor.send(SCI_GETLENGTH);
@@ -362,7 +410,7 @@ inline int printWithDialog(QWidget *parent, ScintillaEditBase &editor, QSettings
 		lastPage = dialog.toPage();
 	}
 	const Settings settings = Settings::load(preferences);
-	const int printed = printBytes(editor, printer, rangeStart, rangeEnd, settings, firstPage, lastPage);
+	const int printed = printBytes(editor, printer, rangeStart, rangeEnd, settings, firstPage, lastPage, filePath);
 	if (printed > 0)
 	{
 		savePageLayout(preferences, printer.pageLayout());
@@ -371,11 +419,11 @@ inline int printWithDialog(QWidget *parent, ScintillaEditBase &editor, QSettings
 	return printed;
 }
 
-inline int printNow(ScintillaEditBase &editor, QPrinter &printer, const Settings &settings)
+inline int printNow(ScintillaEditBase &editor, QPrinter &printer, const Settings &settings, const QString &filePath)
 {
-	printer.setDocName(QStringLiteral("Notepad++"));
+	printer.setDocName(filePath);
 	// Upstream PRINTNOW prints the whole document on the default printer even
 	// when a selection exists.
-	return printBytes(editor, printer, 0, editor.send(SCI_GETLENGTH), settings, 1, std::numeric_limits<int>::max());
+	return printBytes(editor, printer, 0, editor.send(SCI_GETLENGTH), settings, 1, std::numeric_limits<int>::max(), filePath);
 }
 }

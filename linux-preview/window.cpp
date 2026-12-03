@@ -749,6 +749,15 @@ private:
 
 	DocumentPage *documentAt(int index) const { return static_cast<DocumentPage *>(_tabs->widget(index)); }
 	DocumentPage *currentDocument() const { return documentAt(_tabs->currentIndex()); }
+
+	// What the upstream buffer calls the full path of the document: the real file
+	// path when the tab is backed by a file, the untitled tab name otherwise.
+	static QString printFilePath(DocumentPage *page)
+	{
+		if (page && page->doc->source == Source::File && !page->doc->path.isEmpty())
+			return page->doc->path;
+		return page ? page->name() : QString();
+	}
 	static DocumentPage *singleEmptyDraft(DocumentTabs *view)
 	{
 		auto *page = static_cast<DocumentPage *>(view->currentWidget());
@@ -3370,7 +3379,7 @@ void PreviewWindow::addEditMenu()
 		});
 	onCommand(IDM_FILE_PRINT, [this] {
 		if (auto *page = currentDocument())
-			NppPrint::printWithDialog(this, *page, _preferences);
+			NppPrint::printWithDialog(this, *page, _preferences, printFilePath(page));
 	});
 	onCommand(IDM_FILE_PRINTNOW, [this] {
 		if (auto *page = currentDocument())
@@ -3381,7 +3390,7 @@ void PreviewWindow::addEditMenu()
 			if (info.isNull())
 				return;
 			QPrinter printer(info, QPrinter::HighResolution);
-			NppPrint::printNow(*page, printer, NppPrint::Settings::load(_preferences));
+			NppPrint::printNow(*page, printer, NppPrint::Settings::load(_preferences), printFilePath(page));
 		}
 	});
 	for (const auto &[id, url] : {std::pair<int, const char *>{IDM_HOMESWEETHOME, NppAbout::homeUrl},

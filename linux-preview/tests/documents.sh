@@ -120,9 +120,31 @@ fi
 if [[ $probe == print ]]; then
     # The isolated profile has no cups server, so the print dialog offers only
     # Qt devices; printing is redirected into private pdf files by the probe.
+    # When NPP_PRINT_TEST_CUPSD points at a test cupsd binary, a private
+    # scheduler with a capturing backend is started and Print Now is validated
+    # physically through the real cups transport — never any system queue.
+    scheduler_pid=
+    capture_env=()
+    if [[ -n ${NPP_PRINT_TEST_CUPSD:-} && -x ${NPP_PRINT_TEST_CUPSD:-} ]]; then
+        python3 "$preview/tests/print-scheduler.py" "$case_dir/scheduler" > "$case_dir/scheduler.sock" &
+        scheduler_pid=$!
+        for _ in $(seq 1 80); do [[ -s $case_dir/scheduler.sock ]] && break; sleep 0.1; done
+        cups_sock=$(head -1 "$case_dir/scheduler.sock")
+        if [[ -z $cups_sock ]]; then
+            echo "FAIL private cups scheduler did not start" >&2; exit 1
+        fi
+        capture_env=(CUPS_SERVER="$cups_sock" PREVIEW_PRINT_CAPTURE="$case_dir/scheduler/received.prn")
+    fi
     for run in "$NPP_UI_LANGUAGE" english; do
-        timeout 40s "${probe_env[@]}" NPP_UI_LANGUAGE="$run" "$preview/work/npp-linux-preview" -nosession second.txt
+        # Two passes per language: the second proves the page layout survives a restart.
+        for pass in first restart; do
+            restart_env=()
+            [[ $pass == restart ]] && restart_env=(PREVIEW_PRINT_RESTART=1)
+            timeout 60s env "${capture_env[@]}" "${restart_env[@]}" LD_LIBRARY_PATH="$case_dir" LD_PRELOAD=test.so                 NPP_UI_LANGUAGE="$run" "$preview/work/npp-linux-preview" -nosession second.txt || {
+                kill "$scheduler_pid" 2>/dev/null; exit 1; }
+        done
     done
+    [[ -n $scheduler_pid ]] && kill "$scheduler_pid" 2>/dev/null
     exit 0
 fi
 if [[ $probe == hash-tools ]]; then

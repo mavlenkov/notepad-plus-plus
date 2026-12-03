@@ -199,7 +199,7 @@
 
 ## Сборка и рабочие файлы
 
-Для сборки нужны Bash, Python 3.9 или новее, Rust с поддержкой edition 2024, компилятор C++17, GNU Make, `flock`, `pkg-config` и файлы разработки GIO и Qt 6 Widgets, Concurrent, D-Bus и Core5Compat. На ALT Linux заголовки GIO предоставляет `glib2-devel`. Пакеты `qt6-base-devel` и `qt6-5compat-devel` предоставляют заголовки, модули qmake и инструменты `qmake-qt6` и `rcc`.
+Для сборки нужны Bash, Python 3.9 или новее, Rust с поддержкой edition 2024, компилятор C++17, GNU Make, `flock`, `pkg-config` и файлы разработки GIO и Qt 6 Widgets, Concurrent, D-Bus, PrintSupport и Core5Compat (все модули Qt входят в qt6-base-devel, кроме Core5Compat). На ALT Linux заголовки GIO предоставляет `glib2-devel`. Пакеты `qt6-base-devel` и `qt6-5compat-devel` предоставляют заголовки, модули qmake и инструменты `qmake-qt6` и `rcc`.
 
 Из корня репозитория выполни `./linux-preview/run.sh --build-only`. При первой сборке скрипт компилирует Scintilla и Lexilla. После изменения их исходников запусти `./linux-preview/build-engines.sh`, затем `./linux-preview/run.sh`. Пользовательский лексер UDL требует Win32. Сборочные файлы и результаты проверок сохраняются в `linux-preview/work/`. Диалоги KDE используют временный каталог графического сеанса для связи со службами рабочего стола.
 
@@ -214,6 +214,6 @@ NPP_QT_CORE5COMPAT_INCLUDE="$sdk/usr/include/qt6/QtCore5Compat" ./linux-preview/
 
 ## Проверки
 
-Запусти `./linux-preview/test.sh` из корня репозитория. Для тестов дополнительно нужны Qt 6 Test, Xvfb, xdotool, GNU timeout, D-Bus (`dbus-daemon`, `dbus-run-session`), `gio` и `update-desktop-database` из desktop-file-utils. Для проверки открытия стандартным приложением тесты создают временные ассоциации MIME внутри проекта. Тесты файлового менеджера и корзины используют отдельную шину D-Bus и временную корзину соответственно. Проверки командной строки и восстановления сессии запускают редактор на отдельном X-сервере с временным профилем. Остальные сценарии используют Qt offscreen. Тесты сверяют содержимое вкладок после перезапуска, байты файлов, состояние команд, стиль токенов Lexilla и переходы к результатам поиска.
+Запусти `./linux-preview/test.sh` из корня репозитория. Для тестов дополнительно нужны Qt 6 Test, Xvfb, xdotool, GNU timeout, D-Bus (`dbus-daemon`, `dbus-run-session`), `gio` и `update-desktop-database` из desktop-file-utils, а также `pdftotext` и `pdfinfo` из poppler для физической разборки печатного вывода. Для проверки открытия стандартным приложением тесты создают временные ассоциации MIME внутри проекта. Тесты файлового менеджера и корзины используют отдельную шину D-Bus и временную корзину соответственно. Проверки командной строки и восстановления сессии запускают редактор на отдельном X-сервере с временным профилем. Остальные сценарии используют Qt offscreen. Тесты сверяют содержимое вкладок после перезапуска, байты файлов, состояние команд, стиль токенов Lexilla и переходы к результатам поиска.
 
 Для отдельных проверок используй скрипты в [tests](tests/). Снимки на этой машине сохранены в рабочем каталоге проекта. [Восстановленный черновик](work/session-check/restored-session.png) · [Настройки резервного копирования](work/manual-session-check/backup-settings.png) · [Главное окно](work/toolbar-check/toolbar.png) · [Окно замены](work/find-check/replace.png)

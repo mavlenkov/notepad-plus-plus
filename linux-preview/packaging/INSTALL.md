@@ -25,7 +25,7 @@ notepad-plus-plus-linux-x86_64-<версия>/
 сборки (имена — пакеты ALT, версия дистрибутива p11/11.5):
 
 - libqt6-widgets (тянет libqt6-core, libqt6-gui), libqt6-dbus, libqt6-concurrent,
-  libqt6-core5compat
+  libqt6-core5compat, libqt6-printsupport (печать и настройка страницы)
 - libgio (glib2), libX11 — обычно уже установлены в KDE-окружении
 - shared-mime-info и xdg-utils — регистрация типов и интеграция «открыть
   в стандартном приложении»; PowerShell — только для команд запуска
