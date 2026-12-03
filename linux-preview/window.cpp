@@ -825,6 +825,10 @@ private:
 		QByteArray normalGeometry;
 	};
 	SpecialView _special;
+	// Last compositor-verified always-on-top state and the generation counter
+	// that keeps late asynchronous answers from overwriting newer truth.
+	bool _alwaysOnTopConfirmed = false;
+	int _alwaysOnTopGeneration = 0;
 	QToolButton *_restoreButton = nullptr;
 	void fullScreenToggle();
 	void postItToggle();
@@ -4492,20 +4496,35 @@ void PreviewWindow::addViewMenu()
 	});
 	fullScreen->setCheckable(true);
 	fullScreen->setShortcutContext(Qt::ApplicationShortcut);
-	auto *alwaysOnTop = onCommand(IDM_VIEW_ALWAYSONTOP, [this](bool checked) { setAlwaysOnTop(checked); });
+	auto *alwaysOnTop = onCommand(IDM_VIEW_ALWAYSONTOP, [this](bool) { setAlwaysOnTop(!_alwaysOnTopConfirmed); });
 	alwaysOnTop->setCheckable(true);
-	// The real state on Wayland lives in the compositor: a window pinned
-	// through the KWin system menu must show as checked when the menu opens,
-	// exactly like the original reading its own window style.
+	// The real state lives in the compositor on both platforms: a window
+	// pinned through the window manager's own menu must show as checked when
+	// the menu opens, exactly like the original reading its own window style.
 	if (auto *viewMenu = qobject_cast<QMenu *>(alwaysOnTop->parent()))
 		connect(viewMenu, &QMenu::aboutToShow, this, [this, alwaysOnTop] {
-			if (!NppKwinAbove::waylandSession())
+			if (NppKwinAbove::waylandSession())
+			{
+				const int generation = _alwaysOnTopGeneration;
+				QPointer<QAction> action(alwaysOnTop);
+				NppKwinAbove::query(this, [this, action, generation](bool ok, bool above) {
+					// A late answer must never overwrite newer truth: only the
+					// generation the query started in may apply its result.
+					if (ok && action && generation == _alwaysOnTopGeneration)
+					{
+						_alwaysOnTopConfirmed = above;
+						action->setChecked(above);
+					}
+				});
 				return;
-			auto *action = alwaysOnTop;
-			NppKwinAbove::query(windowHandle(), NppKwinAbove::captionOf(windowTitle()), [action](bool ok, bool above) {
-				if (ok && action)
-					action->setChecked(above);
-			});
+			}
+			bool readable = false;
+			const bool above = NppKwinAbove::X11::readAbove(xcb_window_t(winId()), readable);
+			if (readable)
+			{
+				_alwaysOnTopConfirmed = above;
+				alwaysOnTop->setChecked(above);
+			}
 		});
 	auto *postIt = onCommand(IDM_VIEW_POSTIT, [this] {
 		if (!_special.distractionFree)
@@ -4541,12 +4560,51 @@ void PreviewWindow::setAlwaysOnTop(bool enabled)
 		// target window is verified by own pid + normal type + uuid, never by
 		// caption alone, and the checkbox follows the state verified through
 		// org.kde.KWin.getWindowInfo rather than the click. Without the runner
-		// or on any error the checkbox simply keeps the honest old state.
-		NppKwinAbove::toggle(windowHandle(), NppKwinAbove::captionOf(windowTitle()), [action](bool ok, bool above) {
-			if (ok && action)
-				action->setChecked(above);
+		// or on any error the checkbox honestly returns to the last verified
+		// state instead of showing a wish.
+		if (enabled == _alwaysOnTopConfirmed)
+		{
+			// Absolute semantics: never toggle a state already reached.
+			action->setChecked(_alwaysOnTopConfirmed);
+			return;
+		}
+		// The QAction itself has already flipped visually before this handler
+		// ran — nothing about the real window has changed yet, so the checkbox
+		// is snapped back to the last confirmed state immediately rather than
+		// left showing a wish for seconds. Only a compositor-verified answer
+		// may move it again.
+		action->setChecked(_alwaysOnTopConfirmed);
+		const int generation = ++_alwaysOnTopGeneration;
+		QPointer<QAction> guard(action);
+		NppKwinAbove::toggle(this, [this, guard, generation](bool ok, bool above) {
+			if (generation != _alwaysOnTopGeneration || !guard)
+				return; // superseded by a newer request or a dead action
+			if (ok)
+				_alwaysOnTopConfirmed = above;
+			guard->setChecked(_alwaysOnTopConfirmed);
 		});
 		return;
+	}
+	// X11: the truth is the _NET_WM_STATE_ABOVE atom of the real window — an
+	// external pin through the window manager is honored exactly as the
+	// original honors its own style bits. Setting and clearing go through
+	// the EWMH client message in place, without any window re-creation.
+	bool readable = false;
+	const bool actual = NppKwinAbove::X11::readAbove(xcb_window_t(winId()), readable);
+	if (readable)
+	{
+		_alwaysOnTopConfirmed = actual;
+		if (actual == enabled)
+		{
+			action->setChecked(enabled);
+			return;
+		}
+		if (NppKwinAbove::X11::requestAbove(xcb_window_t(winId()), enabled))
+		{
+			_alwaysOnTopConfirmed = enabled;
+			action->setChecked(enabled);
+			return;
+		}
 	}
 	auto flags = windowFlags();
 	const bool active = (flags & Qt::WindowStaysOnTopHint) != 0;

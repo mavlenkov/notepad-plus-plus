@@ -32,6 +32,10 @@ void run()
 	// it must not trigger any mode command.
 	// alwaysontop and its twin carry a BYTE-IDENTICAL caption on purpose:
 	// the compositor tells the windows apart by pid, the product must too.
+	// The caption is deliberately exercise-irrelevant: matching never uses
+	// the document title (a real file «Отчёт [*].txt» collapses through the
+	// Qt "[*]" placeholder mechanics the same way), only the stable
+	// application fragment enters the runner query at all.
 	const QString tag = (stage == "alwaysontop" || stage == "twin")
 		? QStringLiteral(" [vm-twin-test]")
 		: QStringLiteral(" [vm-") + QString::fromUtf8(stage) + QStringLiteral("]");
@@ -51,7 +55,7 @@ void run()
 	int id = 0;
 	if (stage == "fullscreen") id = IDM_VIEW_FULLSCREENTOGGLE;
 	else if (stage == "postit") id = IDM_VIEW_POSTIT;
-	else if (stage == "alwaysontop" || stage == "alwaystoggle" || stage == "reflect") id = IDM_VIEW_ALWAYSONTOP;
+	else if (stage == "alwaysontop" || stage == "alwaystoggle" || stage == "reflect" || stage == "absent") id = IDM_VIEW_ALWAYSONTOP;
 	else if (stage == "distractionfree") id = IDM_VIEW_DISTRACTIONFREE;
 	else qFatal("vm-compositor: unknown stage");
 	for (auto *a : window->findChildren<QAction *>())
@@ -67,6 +71,19 @@ void run()
 				QTimer::singleShot(3500, window, [a]() {
 					a->trigger();
 					std::printf("STAGE alwaystoggle SECOND\n");
+					std::fflush(stdout);
+				});
+				return;
+			}
+			if (stage == "absent")
+			{
+				// No session bus: the click must never leave a misleading
+				// checkbox behind — the final state is reported honestly.
+				a->trigger();
+				std::printf("STAGE absent CLICKED\n");
+				std::fflush(stdout);
+				QTimer::singleShot(4500, window, [a]() {
+					std::printf("STAGE absent CHECKED=%d\n", a->isChecked() ? 1 : 0);
 					std::fflush(stdout);
 				});
 				return;

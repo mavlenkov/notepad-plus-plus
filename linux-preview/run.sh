@@ -97,7 +97,7 @@ mkdir -p -- "$work/tmp"
         "$tab_icons" -nt "$bridge" || "$scih" -nt "$bridge" || "$boosth" -nt "$bridge" || "$lexh" -nt "$bridge" || "$0" -nt "$bridge" ]]; then
         # An edit during compilation must still be newer than the published output.
         touch -- "$started"
-        pkg-config --cflags --libs Qt6Widgets Qt6Concurrent Qt6DBus Qt6PrintSupport > "$work/qt-widgets.flags"
+        pkg-config --cflags --libs Qt6Widgets Qt6Concurrent Qt6DBus Qt6PrintSupport xcb > "$work/qt-widgets.flags"
         if ! pkg-config --exists gio-2.0 && [[ -d "$work/pkgconfig" ]]; then
             export PKG_CONFIG_PATH="${PKG_CONFIG_PATH:+$PKG_CONFIG_PATH:}$work/pkgconfig"
         fi

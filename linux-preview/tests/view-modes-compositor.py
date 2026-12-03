@@ -146,7 +146,7 @@ def xprop_state(env):
     return out
 
 
-def scenario_x11(root, env, probe):
+def scenario_x11(root, env, probe, pinbin):
     print("== X11: Xvfb + private kwin_x11 ==", flush=True)
     env = dict(env, QT_QPA_PLATFORM="xcb")
     # Xvfb is a long-running server: a `with Popen(...)` block would hang in
@@ -209,6 +209,59 @@ def scenario_x11(root, env, probe):
             if stage in ("distractionfree",) and state is not None:
                 check("x11 distractionfree: also keep-above", "_NET_WM_STATE_ABOVE" in state)
     finally:
+        # X11 reflection runs while the compositor is still alive: pinned
+        # externally through the EWMH client message — exactly what the window
+        # manager's own menu does — the View menu must then show the command
+        # checked and the first click must unpin, all measured through the real
+        # atoms of the window, no re-creation. Teardown follows after it.
+        editor, elog = run_editor(env, "reflect", root, probe)
+        editors.append(editor)
+        # The probe opens the menu on its own in-editor clock, so the external
+        # pin must land well before that: start early and keep retrying.
+        time.sleep(1.2)
+        active = subprocess.run(["xprop", "-root", "_NET_ACTIVE_WINDOW"], env=env,
+                                capture_output=True, text=True, timeout=5).stdout
+        m = re.search(r"window id # (0x[0-9a-fA-F]+)", active)
+        pinned = ""
+        if m and m.group(1) != "0x0":
+            wid = m.group(1)
+            # KWin honors the external client message reliably only once the
+            # window has been genuinely activated in its focus chain — exactly
+            # what a user clicking the window manager's own menu causes. The
+            # activation plus repeated attempts mirror that real interaction.
+            subprocess.run(["xdotool", "windowactivate", str(int(wid, 16))], env=env,
+                           capture_output=True, timeout=5)
+            pin_deadline = time.monotonic() + 8
+            while time.monotonic() < pin_deadline:
+                subprocess.run([str(pinbin), wid], env=env, capture_output=True, timeout=5)
+                time.sleep(0.6)
+                state = xprop_state(env) or ""
+                if "_NET_WM_STATE_ABOVE" in state:
+                    pinned = state
+                    break
+        # the probe then opens the menu, reads CHECKED and clicks once
+        deadline = time.monotonic() + 18
+        unpinned = ""
+        while time.monotonic() < deadline:
+            state = xprop_state(env) or ""
+            if pinned and "_NET_WM_STATE_ABOVE" not in state:
+                unpinned = state
+                break
+            time.sleep(0.6)
+        editor.terminate()
+        try:
+            editor.wait(4)
+        except subprocess.TimeoutExpired:
+            editor.kill()
+            editor.wait()
+        reflected = False
+        try:
+            reflected = "CHECKED=1" in open(elog.name, encoding="utf-8", errors="replace").read()
+        except OSError:
+            pass
+        check("x11 reflect: externally pinned window shows checked menu, first click unpins",
+              "_NET_WM_STATE_ABOVE" in pinned and reflected and bool(unpinned),
+              f"extpinned={'_NET_WM_STATE_ABOVE' in pinned} menuReflect={reflected} unpinned={bool(unpinned)}")
         # Reverse startup order, every cleanup path included: editors first,
         # then compositor, private dbus and finally the Xvfb server itself.
         # The teardown is verified — a reaped child is part of the contract.
@@ -408,6 +461,28 @@ def scenario_wayland(root, env, probe):
         check("wayland reflect: externally pinned window shows checked menu, first click unpins",
               matched and reflected and matched2,
               f"extpinned={matched} menuReflect={reflected} unpinned={matched2}")
+
+        # No session bus at all: the click must not leave a misleading checked
+        # menu item — without the backend nothing can be pinned and the visual
+        # state has to stay honest.
+        absent_env = dict(wle, DBUS_SESSION_BUS_ADDRESS="unix:path=/nonexistent-npp-pin")
+        editor, elog = run_editor(absent_env, "absent", root, probe)
+        editors.append(editor)
+        time.sleep(8)
+        editor.terminate()
+        try:
+            editor.wait(4)
+        except subprocess.TimeoutExpired:
+            editor.kill()
+            editor.wait()
+        absent_state = ""
+        try:
+            absent_state = open(elog.name, encoding="utf-8", errors="replace").read()
+        except OSError:
+            pass
+        check("wayland absent: unreachable backend never leaves a misleading checked menu",
+              "CLICKED" in absent_state and "CHECKED=0" in absent_state,
+              absent_state.strip().replace("\n", " | ")[-110:])
     finally:
         reaped = [stop(editor) for editor in editors]
         reaped.append(stop(wm))
@@ -440,8 +515,11 @@ def main():
                         "-I" + str(scintilla / "src"), "-I" + str(preview.parent / "PowerEditor/src"),
                         str(preview / "tests/view-modes-compositor.cpp"), "@" + str(work / "qt-widgets.flags"),
                         "-o", probe], env=env, check=True)
+        pinbin = root / "vm-x11-pin"
+        subprocess.run(["c++", "-std=c++17", "-O2", "-o", str(pinbin),
+                        str(preview / "tests/vm-x11-pin.c"), "-lxcb"], env=env, check=True)
         if not os.environ.get("VM_ONLY_WAYLAND"):
-            scenario_x11(root, env, probe)
+            scenario_x11(root, env, probe, pinbin)
         scenario_wayland(root, env, probe)
     if failures:
         print("FAIL view-modes-compositor:", failures, flush=True)
