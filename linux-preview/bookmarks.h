@@ -107,6 +107,10 @@ inline void install(ScintillaEditBase &editor, QMenu *menu)
 			if (clickedMargin == margin && modifiers == Scintilla::KeyMod::Norm)
 			{
 				const auto line = editor.send(SCI_LINEFROMPOSITION, position);
+				// Hidden-line markers (18/19) belong to the view-modes module:
+				// clicking them reveals the section instead of toggling a bookmark.
+				if (editor.send(SCI_MARKERGET, line) & ((1 << 18) | (1 << 19)))
+					return;
 				set(editor, line, !has(editor, line));
 			}
 		});

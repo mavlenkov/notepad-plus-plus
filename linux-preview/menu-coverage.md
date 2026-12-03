@@ -4,11 +4,11 @@
 
 | Счётчик | Единиц |
 | --- | ---: |
-| есть ссылка в тесте (не доказательство поведения) | 248 |
+| есть ссылка в тесте (не доказательство поведения) | 255 |
 | ссылка в логике порта, тест не именует | 86 |
 | динамическое семейство | 0 |
 | согласованное отложенное поведение первого выпуска | 2 |
-| пробел: нет обработчика | 33 |
+| пробел: нет обработчика | 26 |
 | **всего** | **369** |
 
 «Есть ссылка в тесте» — текстовое совпадение id в сценарном тесте: связь, а не доказательство поведения. Структурные проверки присутствия/порядка (toolbar.cpp) и сама эта сверка из доказательств исключены. Настоящие пользовательские проверки по группам — в разделе «Поведенческие доказательства по группам» ниже.
@@ -33,7 +33,7 @@
 | IDM_CONFUPDATERPROXY | &? | Set Updater Proxy... | настройка proxy встроенного обновлятора — отложена вместе с WinGUp |
 | IDM_UPDATE_NPP | &? | Update Notepad++ | встроенная проверка обновлений WinGUp отложена решением пользователя; согласованный путь — установка нового пакета в тот же префикс (tests/upgrade.py) |
 
-## Открытые пробелы без обработчика (36 команд, семейства учтены выше)
+## Открытые пробелы без обработчика (29 команд, семейства учтены выше)
 
 | Команда | Меню | Строка ресурса | Сочетание по умолчанию |
 | --- | --- | --- | --- |
@@ -54,14 +54,7 @@
 | IDM_SEARCH_CHANGED_NEXT | &Search › Change History | Go to Next Change |  |
 | IDM_SEARCH_CHANGED_PREV | &Search › Change History | Go to Previous Change |  |
 | IDM_VIEW_DOC_MAP | &View | &Document Map |  |
-| IDM_VIEW_HIDELINES | &View | &Hide Lines | Alt+H |
-| IDM_VIEW_POSTIT | &View | &Post-It | F12 |
-| IDM_VIEW_ALWAYSONTOP | &View | Always on &Top |  |
-| IDM_VIEW_DISTRACTIONFREE | &View | D&istraction Free Mode |  |
 | IDM_VIEW_FUNC_LIST | &View | Function &List |  |
-| IDM_EDIT_RTL | &View | T&ext Direction RTL | Ctrl+Alt+R |
-| IDM_EDIT_LTR | &View | Te&xt Direction LTR | Ctrl+Alt+L |
-| IDM_VIEW_FULLSCREENTOGGLE | &View | To&ggle Full Screen Mode | F11 |
 | IDM_VIEW_LOAD_IN_NEW_INSTANCE | &View › &Move/Clone Current Document | &Open in New Instance |  |
 | IDM_VIEW_GOTO_NEW_INSTANCE | &View › &Move/Clone Current Document | Mo&ve to New Instance |  |
 | IDM_VIEW_IN_CHROME | &View › &View Current File in | &Chrome |  |

@@ -52,6 +52,9 @@
 #include <QMessageBox>
 #include <QMimeData>
 #include <QPointer>
+#include <QToolBar>
+#include <QToolButton>
+#include <QDockWidget>
 #include <QProcess>
 #include <QProgressDialog>
 #include <QPushButton>
@@ -74,6 +77,7 @@
 #include <QtConcurrentRun>
 
 #include "bookmarks.h"
+#include "view-modes.h"
 #include "clipboard-history.h"
 #include "column-dialog.h"
 #include "default-viewer.h"
@@ -752,6 +756,29 @@ private:
 	NppAbout::CmdLineArgsDialog *_cmdLineArgsDialog = nullptr;
 	ClipboardHistory *_clipboardHistory;
 	EditorStatus *_editorStatus;
+	// View display modes — port of the original _beforeSpecialView bookkeeping.
+	struct SpecialView {
+		bool fullScreen = false;
+		bool postIt = false;
+		bool distractionFree = false;
+		bool menuWasVisible = true;
+		bool statusWasVisible = true;
+		bool tabWasVisible = true;
+		bool alwaysOnTopWas = false;
+		bool secondViewWasOn = false;
+		QList<QPointer<QDockWidget>> visibleDocks;
+		QList<QPointer<QToolBar>> visibleToolbars;
+		QByteArray normalGeometry;
+	};
+	SpecialView _special;
+	QToolButton *_restoreButton = nullptr;
+	void fullScreenToggle();
+	void postItToggle();
+	void distractionFreeToggle();
+	void setAlwaysOnTop(bool enabled);
+	void updateRestoreButton();
+	void exitSpecialModes();
+	void setTextDirection(bool rtl);
 	QAction *_saveAction;
 	QAction *_saveAllAction;
 	QSettings _preferences{QSettings::IniFormat, QSettings::UserScope, "notepad-plus-plus", "linux-preview"};
@@ -1255,6 +1282,9 @@ void PreviewWindow::updateActiveInfo(DocumentPage *page)
 	_editorStatus->setDocument(*page, Languages::description(page->doc->language), static_cast<unsigned>(page->doc->info.encoding),
 		page->doc->info.endings, page->doc->ansiMode);
 	_menus.command(IDM_VIEW_WRAP)->setChecked(page->send(SCI_GETWRAPMODE) != SC_WRAP_NONE);
+	_menus.command(IDM_EDIT_RTL)->setChecked(NppTextDirection::isRTL(*page));
+	_menus.command(IDM_EDIT_LTR)->setChecked(!NppTextDirection::isRTL(*page));
+	NppHiddenLines::reapply(*page);
 	_navigation->refresh();
 	updateSaveActions();
 	updateReadOnlyActions(page);
@@ -1849,6 +1879,7 @@ void PreviewWindow::preparePage(DocumentPage &page)
 	page.send(SCI_SETMOUSESELECTIONRECTANGULARSWITCH, true);
 	page.send(SCI_SETUNDOSELECTIONHISTORY, SC_UNDO_SELECTION_HISTORY_ENABLED | SC_UNDO_SELECTION_HISTORY_SCROLL);
 	NppBookmarks::install(page, qobject_cast<QMenu *>(_menus.command(IDM_SEARCH_TOGGLE_BOOKMARK)->parent()));
+	NppHiddenLines::install(page);
 	NppMark::configure(page);
 	NppMarkStyles::configure(page);
 	NppFolding::install(page);
@@ -1866,6 +1897,10 @@ DocumentPage *PreviewWindow::clonePage(DocumentPage *source, DocumentTabs *targe
 	auto clone = std::make_unique<DocumentPage>(target, source->doc);
 	preparePage(*clone);
 	clone->send(SCI_SETDOCPOINTER, 0, source->send(SCI_GETDOCPOINTER));
+	// Text direction belongs to the shared document, like Buffer::isRTL of the
+	// original — a clone in the other view inherits it.
+	if (NppTextDirection::isRTL(*source))
+		NppTextDirection::apply(*clone, true);
 	clone->setLanguage(source->doc->language, true, true);
 	auto *page = attachPage(std::move(clone), target);
 	if (placeholder)
@@ -4391,6 +4426,258 @@ void PreviewWindow::addViewMenu()
 	onCommand(IDM_VIEW_WRAP, [this](bool checked) {
 		setDocumentWrap(currentDocument(), checked);
 	})->setCheckable(true);
+	onCommand(IDM_VIEW_HIDELINES, [this] { NppHiddenLines::hide(*currentDocument()); });
+	auto *fullScreen = onCommand(IDM_VIEW_FULLSCREENTOGGLE, [this] {
+		if (!_special.distractionFree)
+			fullScreenToggle();
+	});
+	fullScreen->setCheckable(true);
+	fullScreen->setShortcutContext(Qt::ApplicationShortcut);
+	auto *alwaysOnTop = onCommand(IDM_VIEW_ALWAYSONTOP, [this](bool checked) { setAlwaysOnTop(checked); });
+	alwaysOnTop->setCheckable(true);
+	auto *postIt = onCommand(IDM_VIEW_POSTIT, [this] {
+		if (!_special.distractionFree)
+			postItToggle();
+	});
+	postIt->setShortcutContext(Qt::ApplicationShortcut);
+	onCommand(IDM_EDIT_RTL, [this] { setTextDirection(true); })->setCheckable(true);
+	onCommand(IDM_EDIT_LTR, [this] { setTextDirection(false); })->setCheckable(true);
+	onCommand(IDM_VIEW_DISTRACTIONFREE, [this] {
+		if ((_special.distractionFree && _special.fullScreen && _special.postIt) ||
+			(!_special.distractionFree && !_special.fullScreen && !_special.postIt))
+			distractionFreeToggle();
+	})->setShortcutContext(Qt::ApplicationShortcut);
+}
+
+// --- View display modes: port of fullScreenToggle/postItToggle/ -------------
+// --- distractionFreeToggle from Notepad_plus.cpp. What is hidden exactly: ---
+// --- fullscreen hides the menu bar and the toolbars; post-it hides the tab ---
+// --- bar, the status bar, menu and toolbars and forces always-on-top; -----
+// --- distraction-free combines both and additionally collapses the second --
+// --- view and every visible dock panel. Everything is recorded before being -
+// --- hidden and restored exactly, including panels the user hid beforehand. -
+
+void PreviewWindow::setAlwaysOnTop(bool enabled)
+{
+	auto flags = windowFlags();
+	const bool active = (flags & Qt::WindowStaysOnTopHint) != 0;
+	if (active == enabled)
+	{
+		_menus.command(IDM_VIEW_ALWAYSONTOP)->setChecked(enabled);
+		return;
+	}
+	// Toggling a window flag re-creates the native window on most platforms:
+	// Qt hides the widget, so it is shown again right away.
+	setWindowFlag(Qt::WindowStaysOnTopHint, enabled);
+	show();
+	_menus.command(IDM_VIEW_ALWAYSONTOP)->setChecked(enabled);
+}
+
+void PreviewWindow::updateRestoreButton()
+{
+	const bool special = _special.fullScreen || _special.postIt || _special.distractionFree;
+	if (!special)
+	{
+		if (_restoreButton)
+			_restoreButton->hide();
+		return;
+	}
+	if (!_restoreButton)
+	{
+		_restoreButton = new QToolButton(this);
+		_restoreButton->setText(QStringLiteral("\u21a9"));
+		auto tooltip = NppUiLanguage::port("viewmodes.restore-tooltip");
+		_restoreButton->setToolTip(tooltip.isEmpty() ? QStringLiteral("Restore the normal view") : tooltip);
+		_restoreButton->setAutoRaise(true);
+		_restoreButton->setCursor(Qt::ArrowCursor);
+		connect(_restoreButton, &QToolButton::clicked, this, &PreviewWindow::exitSpecialModes);
+	}
+	_restoreButton->adjustSize();
+	const int x = width() - _restoreButton->width() - 4;
+	_restoreButton->move(qMax(0, x), 2);
+	_restoreButton->show();
+	_restoreButton->raise();
+}
+
+void PreviewWindow::exitSpecialModes()
+{
+	// The guaranteed way back: one click leaves every special display mode,
+	// however they were combined.
+	if (_special.distractionFree)
+		distractionFreeToggle();
+	else
+	{
+		if (_special.postIt)
+			postItToggle();
+		if (_special.fullScreen)
+			fullScreenToggle();
+	}
+}
+
+void PreviewWindow::fullScreenToggle()
+{
+	if (!_special.fullScreen)
+	{
+		_special.normalGeometry = saveGeometry();
+		if (!_special.postIt)
+		{
+			// Hide the menu and the toolbars, remembering what was visible.
+			_special.menuWasVisible = !menuBar()->isHidden();
+			if (_special.menuWasVisible)
+				menuBar()->hide();
+			_special.visibleToolbars.clear();
+			for (auto *bar : findChildren<QToolBar *>())
+				if (!bar->isHidden() && !bar->objectName().contains("restore", Qt::CaseInsensitive))
+				{
+					_special.visibleToolbars.append(bar);
+					bar->hide();
+				}
+		}
+		showFullScreen();
+		_special.fullScreen = true;
+	}
+	else
+	{
+		showNormal();
+		if (!_special.normalGeometry.isEmpty())
+			restoreGeometry(_special.normalGeometry);
+		if (!_special.postIt)
+		{
+			if (_special.menuWasVisible)
+				menuBar()->show();
+			for (const auto &bar : _special.visibleToolbars)
+				if (bar)
+					bar->show();
+			_special.visibleToolbars.clear();
+		}
+		_special.fullScreen = false;
+	}
+	_menus.command(IDM_VIEW_FULLSCREENTOGGLE)->setChecked(_special.fullScreen);
+	updateRestoreButton();
+	if (currentDocument())
+		currentDocument()->setFocus();
+}
+
+void PreviewWindow::postItToggle()
+{
+	if (!_special.postIt)
+	{
+		// Record and hide: always-on-top state, tab bar, status bar always;
+		// menu and toolbars only when fullscreen has not hidden them already.
+		_special.alwaysOnTopWas = (windowFlags() & Qt::WindowStaysOnTopHint) != 0;
+		_special.tabWasVisible = !_views[0]->isHidden();
+		_special.statusWasVisible = !statusBar()->isHidden();
+		if (_special.statusWasVisible)
+			statusBar()->hide();
+		for (auto *view : _views)
+			view->tabBar()->hide();
+		if (!_special.fullScreen)
+		{
+			_special.menuWasVisible = !menuBar()->isHidden();
+			if (_special.menuWasVisible)
+				menuBar()->hide();
+			_special.visibleToolbars.clear();
+			for (auto *bar : findChildren<QToolBar *>())
+				if (!bar->isHidden())
+				{
+					_special.visibleToolbars.append(bar);
+					bar->hide();
+				}
+		}
+		if (!_special.alwaysOnTopWas)
+			setAlwaysOnTop(true);
+		_special.postIt = true;
+	}
+	else
+	{
+		if (!_special.fullScreen)
+		{
+			if (_special.menuWasVisible)
+				menuBar()->show();
+			for (const auto &bar : _special.visibleToolbars)
+				if (bar)
+					bar->show();
+			_special.visibleToolbars.clear();
+		}
+		if (_special.statusWasVisible)
+			statusBar()->show();
+		for (auto *view : _views)
+			view->tabBar()->setVisible(_special.tabWasVisible);
+		if (!_special.alwaysOnTopWas)
+			setAlwaysOnTop(false);
+		_special.postIt = false;
+	}
+	updateRestoreButton();
+	if (currentDocument())
+		currentDocument()->setFocus();
+}
+
+void PreviewWindow::distractionFreeToggle()
+{
+	if (!_special.distractionFree)
+	{
+		// Record the second view and the visible dock panels before entering.
+		_special.secondViewWasOn = otherView(_tabs)->count() && otherView(_tabs)->isVisible();
+		_special.visibleDocks.clear();
+		for (auto *dock : findChildren<QDockWidget *>())
+			if (!dock->isHidden())
+				_special.visibleDocks.append(dock);
+		_special.distractionFree = true;
+		fullScreenToggle();
+		postItToggle();
+		if (_special.secondViewWasOn)
+		{
+			if (otherView(_tabs) == _views[0])
+				_splitter->showViews(false, true);
+			else
+				_splitter->showViews(true, false);
+		}
+		for (const auto &dock : _special.visibleDocks)
+			if (dock)
+				dock->hide();
+	}
+	else
+	{
+		postItToggle();
+		fullScreenToggle();
+		if (_special.secondViewWasOn)
+		{
+			_splitter->showViews(true, true);
+			_special.secondViewWasOn = false;
+		}
+		for (const auto &dock : _special.visibleDocks)
+			if (dock)
+				dock->show();
+		_special.visibleDocks.clear();
+		_special.distractionFree = false;
+	}
+	updateRestoreButton();
+	if (currentDocument())
+		currentDocument()->setFocus();
+}
+
+void PreviewWindow::setTextDirection(bool rtl)
+{
+	auto *page = currentDocument();
+	if (!page)
+		return;
+	// One-way commands like the original: re-selecting the active direction is
+	// a no-op with an audible hint.
+	if (NppTextDirection::isRTL(*page) == rtl)
+	{
+		QApplication::beep();
+		return;
+	}
+	const auto shared = page->send(SCI_GETDOCPOINTER);
+	for (auto *view : _views)
+		for (int index = 0; index < view->count(); ++index)
+		{
+			auto *candidate = static_cast<DocumentPage *>(view->widget(index));
+			if (candidate && candidate->send(SCI_GETDOCPOINTER) == shared)
+				NppTextDirection::apply(*candidate, rtl);
+		}
+	_menus.command(IDM_EDIT_RTL)->setChecked(rtl);
+	_menus.command(IDM_EDIT_LTR)->setChecked(!rtl);
 }
 
 void PreviewWindow::showSummary()

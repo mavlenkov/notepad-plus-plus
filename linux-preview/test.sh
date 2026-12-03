@@ -83,7 +83,9 @@ python3 "$preview/tests/split-views.py"
 for suite in edit-commands bookmarks recent-files toolbar test-languages view-options search-results editor-status folding session-file session-store tab-preferences editor-splitter; do
     bash "$preview/tests/$suite.sh"
 done
+bash "$preview/tests/view-modes.sh"
 python3 -B "$preview/tests/package-publish.py"
+python3 -B "$preview/tests/view-modes-compositor.py"
 python3 -B "$preview/tests/packaging.py"
 python3 -B "$preview/tests/large-files.py"
 python3 -B "$preview/tests/upgrade.py"
