@@ -94,6 +94,13 @@ QStringList findInstance(const QString &path)
 
 void childReport()
 {
+	// Only the instance carrying the main fixture reports; the interference
+	// fixtures spawn their own children which must not clobber its file.
+	if (!QCoreApplication::arguments().contains(QString::fromUtf8(qgetenv("NPP_TEST_DOC"))))
+	{
+		QTimer::singleShot(2500, qApp, [] { std::fflush(stdout); ::exit(0); });
+		return;
+	}
 	// The second instance: verify what the handoff actually delivered and
 	// write it down for the parent probe — language, caret line/column, and
 	// the document path itself.
@@ -114,7 +121,43 @@ void childReport()
 		}
 		std::printf("PASS child instance: opened document, caret at line %d col %d\n", line, col);
 		std::fflush(stdout);
-		QTimer::singleShot(400, qApp, [] { QApplication::quit(); });
+		// Caret stability: the user's own input (Ctrl+Home then a character)
+		// must never be repositioned by anything the startup sequence still
+		// has pending — the independent acceptance caught exactly that jump.
+		page->send(SCI_SETSEL, 0, 0);
+		page->sends(SCI_INSERTTEXT, 0, "X");
+		page->send(SCI_SETSEL, 1, 1);
+		const auto afterInput = page->send(SCI_GETCURRENTPOS);
+		auto *samples = new int(0);
+		auto *moved = new bool(false);
+		auto *timer = new QTimer(qApp);
+		timer->setInterval(300);
+		QObject::connect(timer, &QTimer::timeout, qApp, [page, afterInput, samples, moved, timer] {
+			++*samples;
+			if (page->send(SCI_GETCURRENTPOS) != afterInput)
+				*moved = true;
+			if (*samples >= 4)
+			{
+				timer->stop();
+				const QString out = QString::fromUtf8(qgetenv("NPP_TEST_CHILD_REPORT"));
+				QFile f(out);
+				if (f.open(QIODevice::WriteOnly | QIODevice::Append))
+				{
+					f.write(*moved ? "caret=unstable\n" : "caret=stable\n");
+					f.close();
+				}
+				delete samples;
+				delete moved;
+				timer->deleteLater();
+				// A modal error dialog (the interference fixtures provoke one)
+				// would pin this process inside its nested loop forever; the
+				// report is already on disk and -nosession owns nothing, so
+				// the probe child ends itself decisively.
+				std::fflush(stdout);
+				::exit(0);
+			}
+		});
+		timer->start();
 	});
 }
 
@@ -212,7 +255,7 @@ void run()
 		// The child's own report: caret line/column as delivered by -n/-c.
 		const QString report = QString::fromUtf8(qgetenv("NPP_TEST_CHILD_REPORT"));
 		QString received;
-		for (int i = 0; i < 40 && received.isEmpty(); ++i)
+		for (int i = 0; i < 60 && !received.contains("caret="); ++i)
 		{
 			pump(200);
 			QFile f(report);
@@ -221,6 +264,7 @@ void run()
 		}
 		check(received.contains("line=3") && received.contains("col=4"), "child instance: caret delivered at the exact line/column");
 		check(received.contains("len=17"), "child instance: document bytes complete");
+		check(received.contains("caret=stable"), "child instance: user input never repositioned by pending startup events");
 
 		// --- View in browser ---
 		// The fixture document is still named and clean; the disk file is what opens.
@@ -274,6 +318,67 @@ void run()
 			"untitled document: browser commands disabled");
 		trigger(win, IDM_FILE_CLOSE);
 
+		// External interference during a move: the receiver can only ever load
+		// what is on disk NOW, so when the file was moved away or replaced
+		// underneath us, the acknowledgement can never match the document in
+		// memory and this window MUST keep its original — the exact regression
+		// the independent acceptance reproduced on both servers.
+		{
+			auto *tabs = win.findChild<QTabWidget *>("mainDocumentTabs");
+			// The second fixture is still a clean named document here.
+			const QString doc2 = QString::fromUtf8(qgetenv("NPP_TEST_DOC2"));
+			const QString stash = doc2 + ".moved-away";
+			for (int i = 0; i < tabs->count(); ++i)
+				tabs->setCurrentIndex(i); // settle on the last tab — doc2
+			QCoreApplication::processEvents();
+			const int beforeMove = tabs->count();
+			// The file watcher is expected to notice the interference and ask
+			// inside its own nested dialog loop — only a timer can answer there.
+			// The answer preserving the in-memory original is always "No".
+			auto *watcher = new QTimer(qApp);
+			watcher->setInterval(120);
+			QObject::connect(watcher, &QTimer::timeout, qApp, [] {
+				for (auto *widget : QApplication::topLevelWidgets())
+					if (auto *box = qobject_cast<QMessageBox *>(widget))
+						if (box->isVisible() && box->button(QMessageBox::No))
+							box->done(QMessageBox::No);
+			});
+			watcher->start();
+			// The transfer targets the page by identity, not focus — so the
+			// probe steps away to another tab: the file watcher's default
+			// scope is the current document only, and the interference stays
+			// a pure transfer-mechanism test exactly like the acceptance
+			// scenario, where the watcher cache had not yet updated.
+			// Case 1: the file disappears right before the command.
+			QFile::rename(doc2, stash);
+			trigger(win, IDM_VIEW_GOTO_NEW_INSTANCE);
+			tabs->setCurrentIndex(0);
+			for (int i = 0; i < 12; ++i) pump(200);
+			check(tabs->count() == beforeMove, "move with the file externally missing: source document preserved");
+			// Case 2: the file is replaced by different bytes.
+			QFile::rename(stash, doc2);
+			{
+				QFile f(doc2);
+				if (f.open(QIODevice::WriteOnly | QIODevice::Truncate))
+				{
+					f.write("replaced-by-another-revision\n");
+					f.close();
+				}
+			}
+			tabs->setCurrentIndex(tabs->count() - 1);
+			QCoreApplication::processEvents();
+			trigger(win, IDM_VIEW_GOTO_NEW_INSTANCE);
+			tabs->setCurrentIndex(0);
+			for (int i = 0; i < 12; ++i) pump(200);
+			check(tabs->count() == beforeMove, "move with the file externally replaced: source document preserved");
+
+			// The in-memory original is intact and still editable — read the
+			// page directly: re-activating the tab would itself wake the file
+			// watcher, which is not what this transfer check is about.
+			auto *victim = static_cast<ScintillaEditBase *>(tabs->widget(tabs->count() - 1));
+			check(victim && victim->send(SCI_GETLENGTH) == 5, "interference cases: in-memory bytes of the original intact");
+		}
+
 				// GOTO (move): the source tab closes in this window. An untitled tab
 		// keeps the window alive so the rest of the probe can run; the genuine
 		// last-document window close is verified by the driver's MOVEONLY pass.
@@ -282,13 +387,22 @@ void run()
 		QCoreApplication::processEvents();
 		const int tabsAtMove = win.findChild<QTabWidget *>("mainDocumentTabs")->count();
 		trigger(win, IDM_VIEW_GOTO_NEW_INSTANCE);
-		pump(400);
-		const int tabsAfter = win.findChild<QTabWidget *>("mainDocumentTabs")->count();
-		check(tabsAfter == tabsAtMove - 1, "GOTO move: source document closed in the first instance");
+		// The close is confirmed by the receiver actually loading the same
+		// revision — that handshake takes a process start, not milliseconds.
+		int tabsAfter = win.findChild<QTabWidget *>("mainDocumentTabs")->count();
+		for (int i = 0; i < 50 && tabsAfter != tabsAtMove - 1; ++i)
+		{
+			pump(200);
+			tabsAfter = win.findChild<QTabWidget *>("mainDocumentTabs")->count();
+		}
+		check(tabsAfter == tabsAtMove - 1, "GOTO move: source document closed in the first instance once the receiver confirmed the same revision");
 
 		std::printf(failures ? "FAILURES %d\n" : "ALL PASS\n", failures);
 		std::fflush(stdout);
-		QApplication::quit();
+		// A stray modal dialog (the file watcher can still be inside its own
+		// nested loop) must never turn the probe into a timeout: the report
+		// is printed, the exit code carries the verdict.
+		::exit(failures ? 1 : 0);
 	});
 }
 

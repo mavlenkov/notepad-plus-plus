@@ -84,6 +84,7 @@ for suite in edit-commands bookmarks recent-files toolbar test-languages view-op
     bash "$preview/tests/$suite.sh"
 done
 bash "$preview/tests/view-modes.sh"
+bash "$preview/tests/new-instance.sh"
 python3 -B "$preview/tests/package-publish.py"
 python3 -B "$preview/tests/view-modes-compositor.py"
 python3 -B "$preview/tests/packaging.py"

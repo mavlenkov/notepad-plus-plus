@@ -3176,6 +3176,26 @@ void PreviewWindow::openInNewInstance(bool move)
 	const auto caret = page->send(SCI_GETCURRENTPOS);
 	args.append(QStringLiteral("-n") + QString::number(page->send(SCI_LINEFROMPOSITION, caret) + 1));
 	args.append(QStringLiteral("-c") + QString::number(page->send(SCI_GETCOLUMN, caret) + 1));
+	// The move is confirmed by the receiving process: the revision of the
+	// document in memory right now — stat stamp plus the digest of the exact
+	// loaded bytes — travels in a private acknowledgement file the child
+	// writes only after it genuinely loaded that file. A moved-away,
+	// replaced or unreadable disk file produces no (or a different)
+	// acknowledgement and this window then keeps its copy — the original
+	// document in memory is never traded for a process that merely started.
+	const QString expected = page->doc->diskStamp;
+	QString ackFile, ackDir;
+	if (move)
+	{
+		static unsigned transferCounter = 0;
+		ackDir = QDir::temp().filePath(QStringLiteral("npp-transfer-%1-%2")
+			.arg(QCoreApplication::applicationPid()).arg(++transferCounter));
+		if (QDir().mkpath(ackDir))
+		{
+			ackFile = ackDir + QStringLiteral("/ack");
+			args.append(QStringLiteral("-transferAck=") + ackFile);
+		}
+	}
 	// The real installed launcher of this very build — never a test double:
 	// the path of the running binary itself, started as an independent
 	// process with no shell in between, so any Unicode or spacing of the
@@ -3183,23 +3203,164 @@ void PreviewWindow::openInNewInstance(bool move)
 	qint64 pid = 0;
 	if (!QProcess::startDetached(QCoreApplication::applicationFilePath(), args, QString(), &pid) || pid <= 0)
 	{
+		if (!ackDir.isEmpty())
+			QDir(ackDir).removeRecursively();
 		showFileError(NppUiLanguage::commandCaption(move ? IDM_VIEW_GOTO_NEW_INSTANCE : IDM_VIEW_LOAD_IN_NEW_INSTANCE),
 			NppUiLanguage::port("view.instance-launch-failed"), path);
 		return;
 	}
 	if (!move)
 		return;
-	// TransferMove of the original: the document leaves this window once the
-	// second process is running; the last document takes the window with it.
-	if (allPages().size() <= 1)
-	{
-		close();
-		return;
-	}
-	const int index = _tabs->indexOf(page);
-	if (index >= 0)
-		closeTab(index);
+	if (ackFile.isEmpty())
+		return; // no handshake could be arranged: the safe side is keeping the document
+	// Poll briefly for the receiver's acknowledgement, then close exactly the
+	// tab the transfer started from — never whichever tab is current by then,
+	// and never a buffer the user made dirty in the meantime.
+	QPointer<DocumentPage> target(page);
+	auto *timer = new QTimer(this);
+	timer->setInterval(200);
+	const qint64 deadline = QDateTime::currentMSecsSinceEpoch() + 30000;
+	connect(timer, &QTimer::timeout, this, [this, timer, target, expected, ackFile, ackDir, deadline] {
+		bool done = false, confirmed = false;
+		if (QFileInfo::exists(ackFile))
+		{
+			done = true;
+			QFile in(ackFile);
+			if (in.open(QIODevice::ReadOnly))
+				confirmed = QString::fromUtf8(in.readAll()).trimmed() == expected;
+		}
+		else if (QDateTime::currentMSecsSinceEpoch() > deadline)
+			done = true;
+		if (!done)
+			return;
+		timer->stop();
+		timer->deleteLater();
+		QDir(ackDir).removeRecursively();
+		if (!confirmed || !target || target->isDirty())
+			return;
+		if (allPages().size() <= 1)
+		{
+			close();
+			return;
+		}
+		const int index = _tabs->indexOf(target);
+		if (index >= 0)
+			closeTab(index);
+	});
+	timer->start();
 }
+
+namespace {
+
+// Split a desktop-entry Exec line the way the Desktop Entry Specification
+// describes: arguments separated by unquoted spaces, double quotes grouping,
+// backslash escaping inside them. Field codes (%f %F %u %U %i %c %k and the
+// rest) are dropped — the document path is supplied by the caller as exactly
+// one argument, so nothing in the line may reinterpret or split it.
+QStringList parseDesktopExec(const QString &exec)
+{
+	QStringList tokens;
+	QString current;
+	bool quoted = false, escaped = false, filled = false;
+	for (const auto ch : exec)
+	{
+		if (escaped)
+		{
+			current.append(ch);
+			escaped = false;
+		}
+		else if (ch == QLatin1Char('\\') && quoted)
+			escaped = true;
+		else if (ch == QLatin1Char('"'))
+			quoted = !quoted;
+		else if (ch.isSpace() && !quoted)
+		{
+			if (!current.isEmpty() || filled)
+				tokens.append(current);
+			current.clear();
+			filled = false;
+		}
+		else
+		{
+			current.append(ch);
+			filled = true;
+		}
+	}
+	if (!current.isEmpty() || filled)
+		tokens.append(current);
+	QStringList result;
+	for (const auto &token : tokens)
+		if (!token.startsWith(QLatin1Char('%')))
+			result.append(token);
+	return result;
+}
+
+// The concrete registration of one browser product — the Linux desktop-entry
+// counterpart of the App Paths key the original reads. Exact desktop ids of
+// the product only, native and packaged spellings; another vendor's browser
+// is never an acceptable answer.
+QStringList browserDesktopIds(int id)
+{
+	if (id == IDM_VIEW_IN_FIREFOX)
+		return {QStringLiteral("org.mozilla.firefox.desktop"), QStringLiteral("firefox.desktop"),
+			QStringLiteral("org.mozilla.firefox_wayland.desktop")};
+	if (id == IDM_VIEW_IN_CHROME)
+		return {QStringLiteral("com.google.Chrome.desktop"), QStringLiteral("google-chrome.desktop"),
+			QStringLiteral("org.chromium.Chromium.desktop"), QStringLiteral("chromium.desktop"),
+			QStringLiteral("chromium-browser.desktop")};
+	if (id == IDM_VIEW_IN_EDGE)
+		return {QStringLiteral("com.microsoft.Edge.desktop"), QStringLiteral("microsoft-edge.desktop")};
+	return {};
+}
+
+// Resolve the Exec of a registered desktop file of the product: the program
+// (an absolute path outside PATH is the normal desktop integration) plus any
+// fixed arguments the entry carries, field codes removed.
+std::pair<QString, QStringList> browserFromDesktopEntry(int id)
+{
+	for (const auto &idName : browserDesktopIds(id))
+		for (const auto &base : QStandardPaths::standardLocations(QStandardPaths::ApplicationsLocation))
+		{
+			QFile file(base + QLatin1Char('/') + idName);
+			if (!file.open(QIODevice::ReadOnly | QIODevice::Text))
+				continue;
+			bool inEntry = false;
+			QString exec;
+			while (!file.atEnd())
+			{
+				const auto line = QString::fromUtf8(file.readLine()).trimmed();
+				if (line.startsWith(QLatin1Char('[')))
+				{
+					if (inEntry)
+						break;
+					inEntry = line == QLatin1String("[Desktop Entry]");
+					continue;
+				}
+				if (inEntry && line.startsWith(QLatin1String("Exec=")))
+				{
+					exec = line.mid(strlen("Exec=")).trimmed();
+					break;
+				}
+			}
+			if (exec.isEmpty())
+				continue;
+			const auto tokens = parseDesktopExec(exec);
+			if (tokens.isEmpty())
+				continue;
+			QString program = tokens.first();
+			if (!program.contains(QLatin1Char('/')) || !QFileInfo::exists(program))
+			{
+				const QString found = QStandardPaths::findExecutable(program);
+				if (found.isEmpty())
+					continue;
+				program = found;
+			}
+			return {program, tokens.mid(1)};
+		}
+	return {};
+}
+
+} // namespace
 
 void PreviewWindow::viewInBrowser(int id)
 {
@@ -3221,19 +3382,26 @@ void PreviewWindow::viewInBrowser(int id)
 			QStringLiteral("chromium"), QStringLiteral("chromium-browser")};
 	else if (id == IDM_VIEW_IN_EDGE)
 		candidates = {QStringLiteral("microsoft-edge"), QStringLiteral("microsoft-edge-stable")};
-	QString program;
-	for (const auto &candidate : candidates)
-	{
-		program = QStandardPaths::findExecutable(candidate);
-		if (!program.isEmpty())
-			break;
-	}
+	// The desktop registration is the primary truth (its Exec may point
+	// outside PATH entirely); a plain executable on PATH is the fallback,
+	// exactly like the original falling back to the plain program name.
+	auto resolved = browserFromDesktopEntry(id);
+	QString program = resolved.first;
+	QStringList arguments = resolved.second;
+	if (program.isEmpty())
+		for (const auto &candidate : candidates)
+		{
+			program = QStandardPaths::findExecutable(candidate);
+			if (!program.isEmpty())
+				break;
+		}
 	if (!program.isEmpty())
 	{
 		// One single argument, no shell: spaces, quotes, Unicode or a hash in
 		// the path cannot split or reinterpret it, and an absolute path never
 		// parses as an option no matter what the file is called.
-		if (QProcess::startDetached(program, {page->doc->path}))
+		arguments.append(page->doc->path);
+		if (QProcess::startDetached(program, arguments))
 			return;
 	}
 	QMessageBox dialog(QMessageBox::Information,
@@ -6357,7 +6525,7 @@ extern "C" int open_window(int argc, char **argv, TrackEdit track, EditorGone ed
 	PreviewWindow window(track, editorGone, forget, exportSpellings, load, restore, save, search, matches, stats, sort, fileLoader);
 	QStringList paths;
 	bool parseOptions = true, demo = false, noSession = false, openSession = false, monitor = false, foldersAsWorkspace = false;
-	QString cmdlineLang;
+	QString cmdlineLang, transferAck;
 	int cmdlineLine = 0, cmdlineColumn = 0, cmdlineX = -1, cmdlineY = -1;
 	for (const auto &arg : app.arguments().mid(1))
 	{
@@ -6389,6 +6557,8 @@ extern "C" int open_window(int argc, char **argv, TrackEdit track, EditorGone ed
 			cmdlineX = arg.mid(2).toInt();
 		else if (parseOptions && arg.startsWith("-y") && arg.size() > 2)
 			cmdlineY = arg.mid(2).toInt();
+		else if (parseOptions && arg.startsWith("-transferAck="))
+			transferAck = arg.mid(strlen("-transferAck="));
 		else
 			paths.append(arg);
 	}
@@ -6419,15 +6589,12 @@ extern "C" int open_window(int argc, char **argv, TrackEdit track, EditorGone ed
 		}
 	if (cmdlineLine > 0 || cmdlineColumn > 0)
 	{
-		// Documents load through the asynchronous file loader: at this point
-		// the freshly opened file may still be empty, so the original's caret
-		// handoff is applied once the event loop has settled the load —
-		// re-applied convergently, the same caret arrives at the same spot.
-		PreviewWindow *target = &window;
-		auto applyCaret = [target, cmdlineLine, cmdlineColumn] {
-			auto *page = target->currentDocumentPublic();
-			if (!page)
-				return;
+		// Loading is synchronous in openPaths, so the original's caret handoff
+		// is applied exactly once, right now, in the document it traveled
+		// with. Anything later — the user's first keystroke included — is
+		// never repositioned again.
+		if (auto *page = window.currentDocumentPublic())
+		{
 			const auto line = static_cast<sptr_t>(qMax(0, cmdlineLine - 1));
 			sptr_t pos = 0;
 			if (cmdlineColumn > 0)
@@ -6437,10 +6604,30 @@ extern "C" int open_window(int argc, char **argv, TrackEdit track, EditorGone ed
 			page->send(SCI_SETSEL, static_cast<uptr_t>(pos), static_cast<sptr_t>(pos));
 			page->send(SCI_ENSUREVISIBLE, static_cast<uptr_t>(line));
 			page->send(SCI_SCROLLCARET);
-		};
-		applyCaret();
-		QTimer::singleShot(150, target, applyCaret);
-		QTimer::singleShot(600, target, applyCaret);
+		}
+	}
+	if (!transferAck.isEmpty())
+	{
+		// The instance-transfer handshake: the parent keeps its copy of the
+		// document until this file reports exactly which disk revision this
+		// process actually loaded — the same content digest the session store
+		// uses, so a moved or replaced file can never match by accident.
+		// No acknowledgement whatsoever is written when the document failed
+		// to load: the parent then keeps its original, which is the safe side.
+		if (auto *page = window.currentDocumentPublic())
+			if (!page->doc->diskStamp.isEmpty() && page->doc->source == Source::File)
+			{
+				const QString staging = transferAck + ".partial";
+				QFile out(staging);
+				if (out.open(QIODevice::WriteOnly | QIODevice::Truncate))
+				{
+					out.write(page->doc->diskStamp.toUtf8());
+					out.write("\n");
+					out.flush();
+					out.close();
+					QFile::rename(staging, transferAck);
+				}
+			}
 	}
 	if (cmdlineX >= 0 || cmdlineY >= 0)
 	{
