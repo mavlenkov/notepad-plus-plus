@@ -54,6 +54,9 @@
 #include <QMessageBox>
 #include <QMimeData>
 #include <QPointer>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
 #include <QToolBar>
 #include <QToolButton>
 #include <QDockWidget>
@@ -83,6 +86,7 @@
 #include "clipboard-history.h"
 #include "column-dialog.h"
 #include "default-viewer.h"
+#include <gio/gdesktopappinfo.h>
 #include "desktop-folders.h"
 #include "document-tabs.h"
 #include "document-list.h"
@@ -3156,6 +3160,42 @@ void PreviewWindow::renameDocument()
 	periodicSnapshot();
 }
 
+namespace {
+
+// The private channel of one instance transfer: an abstract unix socket —
+// no filesystem object at all, so there is nothing to inherit, predict or
+// clean up beyond closing the descriptor. The random name is the token of
+// the handshake; the receiver connects back and reports which revision it
+// actually loaded. Linux abstract namespace — exactly the local system
+// link this port is allowed to rely on.
+int transferSocket(const QByteArray &name, bool server)
+{
+	const int fd = ::socket(AF_UNIX, (server ? SOCK_STREAM : SOCK_STREAM) | SOCK_CLOEXEC | (server ? SOCK_NONBLOCK : 0), 0);
+	if (fd < 0)
+		return -1;
+	sockaddr_un address{};
+	address.sun_family = AF_UNIX;
+	address.sun_path[0] = '\0';
+	const int length = qMin<int>(name.size(), sizeof(address.sun_path) - 2);
+	std::memcpy(address.sun_path + 1, name.constData(), length);
+	const auto total = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + 1 + length);
+	const bool ok = server ? ::bind(fd, reinterpret_cast<sockaddr *>(&address), total) == 0 && ::listen(fd, 1) == 0
+		: ::connect(fd, reinterpret_cast<sockaddr *>(&address), total) == 0;
+	if (!ok)
+	{
+		::close(fd);
+		return -1;
+	}
+	return fd;
+}
+
+QByteArray transferChannelName()
+{
+	return QByteArray("npp-transfer-") + QUuid::createUuid().toString(QUuid::WithoutBraces).toUtf8();
+}
+
+} // namespace
+
 void PreviewWindow::openInNewInstance(bool move)
 {
 	auto *page = currentDocument();
@@ -3176,25 +3216,25 @@ void PreviewWindow::openInNewInstance(bool move)
 	const auto caret = page->send(SCI_GETCURRENTPOS);
 	args.append(QStringLiteral("-n") + QString::number(page->send(SCI_LINEFROMPOSITION, caret) + 1));
 	args.append(QStringLiteral("-c") + QString::number(page->send(SCI_GETCOLUMN, caret) + 1));
-	// The move is confirmed by the receiving process: the revision of the
+	// The move is confirmed by the receiving process over a private abstract
+	// unix socket created solely for this transfer: the revision of the
 	// document in memory right now — stat stamp plus the digest of the exact
-	// loaded bytes — travels in a private acknowledgement file the child
-	// writes only after it genuinely loaded that file. A moved-away,
-	// replaced or unreadable disk file produces no (or a different)
-	// acknowledgement and this window then keeps its copy — the original
-	// document in memory is never traded for a process that merely started.
+	// loaded bytes — is what the child must report after genuinely loading
+	// that file. A moved-away, replaced or unreadable disk file produces no
+	// (or a different) acknowledgement and this window then keeps its copy —
+	// the original document in memory is never traded for a process that
+	// merely started. Nothing is written to any outside-chosen path: the
+	// channel exists only as a kernel object owned by this operation.
 	const QString expected = page->doc->diskStamp;
-	QString ackFile, ackDir;
+	const QString originalPath = path;
+	DocumentState *const docIdentity = page->doc.get();
+	int ackFd = -1;
 	if (move)
 	{
-		static unsigned transferCounter = 0;
-		ackDir = QDir::temp().filePath(QStringLiteral("npp-transfer-%1-%2")
-			.arg(QCoreApplication::applicationPid()).arg(++transferCounter));
-		if (QDir().mkpath(ackDir))
-		{
-			ackFile = ackDir + QStringLiteral("/ack");
-			args.append(QStringLiteral("-transferAck=") + ackFile);
-		}
+		const QByteArray channel = transferChannelName();
+		ackFd = transferSocket(channel, true);
+		if (ackFd >= 0)
+			args.append(QStringLiteral("-transferAck=") + QString::fromUtf8(channel));
 	}
 	// The real installed launcher of this very build — never a test double:
 	// the path of the running binary itself, started as an independent
@@ -3203,161 +3243,135 @@ void PreviewWindow::openInNewInstance(bool move)
 	qint64 pid = 0;
 	if (!QProcess::startDetached(QCoreApplication::applicationFilePath(), args, QString(), &pid) || pid <= 0)
 	{
-		if (!ackDir.isEmpty())
-			QDir(ackDir).removeRecursively();
+		if (ackFd >= 0)
+			::close(ackFd);
 		showFileError(NppUiLanguage::commandCaption(move ? IDM_VIEW_GOTO_NEW_INSTANCE : IDM_VIEW_LOAD_IN_NEW_INSTANCE),
 			NppUiLanguage::port("view.instance-launch-failed"), path);
 		return;
 	}
 	if (!move)
 		return;
-	if (ackFile.isEmpty())
+	if (ackFd < 0)
 		return; // no handshake could be arranged: the safe side is keeping the document
-	// Poll briefly for the receiver's acknowledgement, then close exactly the
-	// tab the transfer started from — never whichever tab is current by then,
-	// and never a buffer the user made dirty in the meantime.
+	// Await the receiver's revision report, then close exactly the document
+	// the transfer started from: same page, same DocumentState identity,
+	// same path and the same clean version it still represents. Saving or
+	// Save-As meanwhile moves the version or the path on and the transfer is
+	// off — the user's newer state always wins. The view is found through
+	// tabsFor: whichever pane is active now is irrelevant.
+	struct PendingReport
+	{
+		int fd = -1;
+		QByteArray bytes;
+		~PendingReport()
+		{
+			if (fd >= 0)
+				::close(fd);
+		}
+	};
 	QPointer<DocumentPage> target(page);
-	auto *timer = new QTimer(this);
+	auto state = std::make_shared<int>(0); // 0 waiting, 1 confirmed, 2 refused
+	auto pending = std::make_shared<PendingReport>();
+	auto timer = new QTimer(this);
 	timer->setInterval(200);
 	const qint64 deadline = QDateTime::currentMSecsSinceEpoch() + 30000;
-	connect(timer, &QTimer::timeout, this, [this, timer, target, expected, ackFile, ackDir, deadline] {
-		bool done = false, confirmed = false;
-		if (QFileInfo::exists(ackFile))
+	connect(timer, &QTimer::timeout, this,
+		[this, timer, target, expected, originalPath, docIdentity, ackFd, state, pending, deadline] {
+		if (*state == 0)
 		{
-			done = true;
-			QFile in(ackFile);
-			if (in.open(QIODevice::ReadOnly))
-				confirmed = QString::fromUtf8(in.readAll()).trimmed() == expected;
+			// The accepted connection survives across polls through the state
+			// object: the bytes of a tiny report may simply not have arrived
+			// in the same instant — EAGAIN means keep waiting, EOF before any
+			// byte means the peer confirms nothing. Bounded by construction:
+			// a revision stamp is a line of digits and hex — anything beyond
+			// a few kilobytes is not a handshake at all and never matches.
+			if (*state == 0 && pending->fd < 0)
+			{
+				const int connection = ::accept4(ackFd, nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK);
+				if (connection >= 0)
+					pending->fd = connection;
+			}
+			if (pending->fd >= 0)
+			{
+				char chunk[1024];
+				const auto received = ::recv(pending->fd, chunk, sizeof(chunk), MSG_DONTWAIT);
+				if (received > 0)
+				{
+					pending->bytes.append(chunk, static_cast<int>(received));
+					if (pending->bytes.size() > 4096 || pending->bytes.contains('\n'))
+					{
+						*state = QString::fromUtf8(pending->bytes.left(4096)).trimmed() == expected ? 1 : 2;
+						::close(pending->fd);
+						pending->fd = -1;
+					}
+				}
+				else if (received == 0 || (received < 0 && errno != EAGAIN && errno != EWOULDBLOCK))
+				{
+					if (!pending->bytes.isEmpty())
+						*state = QString::fromUtf8(pending->bytes.left(4096)).trimmed() == expected ? 1 : 2;
+					else
+						*state = 2; // a channel peer that says nothing confirms nothing
+					::close(pending->fd);
+					pending->fd = -1;
+				}
+			}
 		}
-		else if (QDateTime::currentMSecsSinceEpoch() > deadline)
-			done = true;
-		if (!done)
+		const bool expired = QDateTime::currentMSecsSinceEpoch() > deadline;
+		if (*state == 0 && !expired)
 			return;
 		timer->stop();
 		timer->deleteLater();
-		QDir(ackDir).removeRecursively();
-		if (!confirmed || !target || target->isDirty())
+		::close(ackFd); // closing the descriptor retires the abstract socket itself
+		if (*state != 1 || !target)
+			return;
+		if (target->doc.get() != docIdentity || target->doc->path != originalPath
+			|| target->doc->diskStamp != expected || target->isDirty())
 			return;
 		if (allPages().size() <= 1)
 		{
 			close();
 			return;
 		}
-		const int index = _tabs->indexOf(target);
-		if (index >= 0)
-			closeTab(index);
+		auto *view = tabsFor(target);
+		if (!view)
+			return;
+		if (!peerIn(target, otherView(view)) && !mayClose(target))
+			return;
+		removePage(target);
+		normalizeViews();
+		activatePage(currentDocument());
+		periodicSnapshot();
 	});
 	timer->start();
 }
 
 namespace {
 
-// Split a desktop-entry Exec line the way the Desktop Entry Specification
-// describes: arguments separated by unquoted spaces, double quotes grouping,
-// backslash escaping inside them. Field codes (%f %F %u %U %i %c %k and the
-// rest) are dropped — the document path is supplied by the caller as exactly
-// one argument, so nothing in the line may reinterpret or split it.
-QStringList parseDesktopExec(const QString &exec)
-{
-	QStringList tokens;
-	QString current;
-	bool quoted = false, escaped = false, filled = false;
-	for (const auto ch : exec)
-	{
-		if (escaped)
-		{
-			current.append(ch);
-			escaped = false;
-		}
-		else if (ch == QLatin1Char('\\') && quoted)
-			escaped = true;
-		else if (ch == QLatin1Char('"'))
-			quoted = !quoted;
-		else if (ch.isSpace() && !quoted)
-		{
-			if (!current.isEmpty() || filled)
-				tokens.append(current);
-			current.clear();
-			filled = false;
-		}
-		else
-		{
-			current.append(ch);
-			filled = true;
-		}
-	}
-	if (!current.isEmpty() || filled)
-		tokens.append(current);
-	QStringList result;
-	for (const auto &token : tokens)
-		if (!token.startsWith(QLatin1Char('%')))
-			result.append(token);
-	return result;
-}
-
-// The concrete registration of one browser product — the Linux desktop-entry
-// counterpart of the App Paths key the original reads. Exact desktop ids of
-// the product only, native and packaged spellings; another vendor's browser
-// is never an acceptable answer.
-QStringList browserDesktopIds(int id)
+// The exact desktop-entry ids of one browser product — native and packaged
+// spellings of that product only. Chromium is NOT Chrome and another vendor
+// is never an answer, exactly like the original looking for the concrete
+// chrome.exe, firefox.exe or msedge.exe of one manufacturer.
+QStringList browserIds(int id)
 {
 	if (id == IDM_VIEW_IN_FIREFOX)
-		return {QStringLiteral("org.mozilla.firefox.desktop"), QStringLiteral("firefox.desktop"),
-			QStringLiteral("org.mozilla.firefox_wayland.desktop")};
+		return {QStringLiteral("org.mozilla.firefox.desktop"), QStringLiteral("firefox.desktop")};
 	if (id == IDM_VIEW_IN_CHROME)
-		return {QStringLiteral("com.google.Chrome.desktop"), QStringLiteral("google-chrome.desktop"),
-			QStringLiteral("org.chromium.Chromium.desktop"), QStringLiteral("chromium.desktop"),
-			QStringLiteral("chromium-browser.desktop")};
+		return {QStringLiteral("com.google.Chrome.desktop"), QStringLiteral("google-chrome.desktop")};
 	if (id == IDM_VIEW_IN_EDGE)
 		return {QStringLiteral("com.microsoft.Edge.desktop"), QStringLiteral("microsoft-edge.desktop")};
 	return {};
 }
 
-// Resolve the Exec of a registered desktop file of the product: the program
-// (an absolute path outside PATH is the normal desktop integration) plus any
-// fixed arguments the entry carries, field codes removed.
-std::pair<QString, QStringList> browserFromDesktopEntry(int id)
+// The registered application of the concrete product through the normal
+// Linux desktop API: GIO resolves the exact desktop id — including Flatpak
+// and other packaged registrations — and performs the documented Exec field
+// expansion itself, at the field code's own position in the command line.
+GDesktopAppInfo *browserApplication(int id)
 {
-	for (const auto &idName : browserDesktopIds(id))
-		for (const auto &base : QStandardPaths::standardLocations(QStandardPaths::ApplicationsLocation))
-		{
-			QFile file(base + QLatin1Char('/') + idName);
-			if (!file.open(QIODevice::ReadOnly | QIODevice::Text))
-				continue;
-			bool inEntry = false;
-			QString exec;
-			while (!file.atEnd())
-			{
-				const auto line = QString::fromUtf8(file.readLine()).trimmed();
-				if (line.startsWith(QLatin1Char('[')))
-				{
-					if (inEntry)
-						break;
-					inEntry = line == QLatin1String("[Desktop Entry]");
-					continue;
-				}
-				if (inEntry && line.startsWith(QLatin1String("Exec=")))
-				{
-					exec = line.mid(strlen("Exec=")).trimmed();
-					break;
-				}
-			}
-			if (exec.isEmpty())
-				continue;
-			const auto tokens = parseDesktopExec(exec);
-			if (tokens.isEmpty())
-				continue;
-			QString program = tokens.first();
-			if (!program.contains(QLatin1Char('/')) || !QFileInfo::exists(program))
-			{
-				const QString found = QStandardPaths::findExecutable(program);
-				if (found.isEmpty())
-					continue;
-				program = found;
-			}
-			return {program, tokens.mid(1)};
-		}
-	return {};
+	for (const auto &desktopId : browserIds(id))
+		if (auto *application = g_desktop_app_info_new(desktopId.toUtf8().constData()))
+			return application;
+	return nullptr;
 }
 
 } // namespace
@@ -3374,34 +3388,41 @@ void PreviewWindow::viewInBrowser(int id)
 	// product being present, exactly like the App Paths registry entry the
 	// original looks up. IE has no Linux installation at all — there the
 	// original's own localized "cannot be found" box is the honest behavior.
+	// The desktop registration through the normal Linux desktop API is the
+	// primary truth: GIO itself expands the entry's field codes at their own
+	// positions, so a forwarding-style Exec passes the file exactly where
+	// the registration asks for it. A plain executable of the same product
+	// on PATH is the fallback, like the original's plain program name.
+	if (auto *application = browserApplication(id))
+	{
+		g_autoptr(GFile) file = g_file_new_for_path(QFile::encodeName(page->doc->path).constData());
+		GList files{file, nullptr, nullptr};
+		g_autoptr(GError) error = nullptr;
+		const bool launched = g_app_info_launch(G_APP_INFO(application), &files, nullptr, &error);
+		g_object_unref(application);
+		if (launched)
+			return;
+	}
 	QStringList candidates;
 	if (id == IDM_VIEW_IN_FIREFOX)
 		candidates = {QStringLiteral("firefox")};
 	else if (id == IDM_VIEW_IN_CHROME)
-		candidates = {QStringLiteral("google-chrome"), QStringLiteral("google-chrome-stable"),
-			QStringLiteral("chromium"), QStringLiteral("chromium-browser")};
+		candidates = {QStringLiteral("google-chrome"), QStringLiteral("google-chrome-stable")};
 	else if (id == IDM_VIEW_IN_EDGE)
 		candidates = {QStringLiteral("microsoft-edge"), QStringLiteral("microsoft-edge-stable")};
-	// The desktop registration is the primary truth (its Exec may point
-	// outside PATH entirely); a plain executable on PATH is the fallback,
-	// exactly like the original falling back to the plain program name.
-	auto resolved = browserFromDesktopEntry(id);
-	QString program = resolved.first;
-	QStringList arguments = resolved.second;
-	if (program.isEmpty())
-		for (const auto &candidate : candidates)
-		{
-			program = QStandardPaths::findExecutable(candidate);
-			if (!program.isEmpty())
-				break;
-		}
+	QString program;
+	for (const auto &candidate : candidates)
+	{
+		program = QStandardPaths::findExecutable(candidate);
+		if (!program.isEmpty())
+			break;
+	}
 	if (!program.isEmpty())
 	{
 		// One single argument, no shell: spaces, quotes, Unicode or a hash in
 		// the path cannot split or reinterpret it, and an absolute path never
 		// parses as an option no matter what the file is called.
-		arguments.append(page->doc->path);
-		if (QProcess::startDetached(program, arguments))
+		if (QProcess::startDetached(program, {page->doc->path}))
 			return;
 	}
 	QMessageBox dialog(QMessageBox::Information,
@@ -6609,23 +6630,29 @@ extern "C" int open_window(int argc, char **argv, TrackEdit track, EditorGone ed
 	if (!transferAck.isEmpty())
 	{
 		// The instance-transfer handshake: the parent keeps its copy of the
-		// document until this file reports exactly which disk revision this
-		// process actually loaded — the same content digest the session store
-		// uses, so a moved or replaced file can never match by accident.
-		// No acknowledgement whatsoever is written when the document failed
-		// to load: the parent then keeps its original, which is the safe side.
+		// document until the private channel reports exactly which disk
+		// revision this process actually loaded — the same content digest the
+		// session store uses, so a moved or replaced file can never match by
+		// accident. Nothing is written to any path: the answer is a few bytes
+		// on the abstract socket the parent owns for this one transfer, and
+		// a failed load simply sends nothing — the parent then keeps its
+		// original, which is the safe side.
 		if (auto *page = window.currentDocumentPublic())
 			if (!page->doc->diskStamp.isEmpty() && page->doc->source == Source::File)
 			{
-				const QString staging = transferAck + ".partial";
-				QFile out(staging);
-				if (out.open(QIODevice::WriteOnly | QIODevice::Truncate))
+				const int fd = transferSocket(transferAck.toUtf8(), false);
+				if (fd >= 0)
 				{
-					out.write(page->doc->diskStamp.toUtf8());
-					out.write("\n");
-					out.flush();
-					out.close();
-					QFile::rename(staging, transferAck);
+					const auto answer = page->doc->diskStamp.toUtf8() + '\n';
+					size_t sent = 0;
+					while (sent < static_cast<size_t>(answer.size()))
+					{
+						const auto written = ::write(fd, answer.constData() + sent, answer.size() - sent);
+						if (written <= 0)
+							break;
+						sent += written;
+					}
+					::close(fd);
 				}
 			}
 	}

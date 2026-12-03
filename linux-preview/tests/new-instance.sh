@@ -28,10 +28,13 @@ mkdir -p "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME" "$XDG_DATA_HOME/applications"
 # honest localized missing path is part of the verification.
 mkdir -p "$case_dir/programs" "$case_dir/bin" "$case_dir/browserlog"
 make_logger() {
-    # $1 — file to create, $2 — log name
+    # $1 — file to create, $2 — log name; logs argc and every argument, one per line
     cat > "$1" <<PROG
 #!/usr/bin/env bash
-if [ \$# -ne 1 ]; then printf 'ARGC %s\n' "\$#" > "$case_dir/browserlog/$2"; else printf '%s\n' "\$1" > "$case_dir/browserlog/$2"; fi
+{
+printf 'argc=%s\n' "\$#"
+for argument in "\$@"; do printf '%s\n' "\$argument"; done
+} > "$case_dir/browserlog/$2"
 PROG
     chmod +x "$1"
 }
@@ -40,7 +43,7 @@ cat > "$XDG_DATA_HOME/applications/org.mozilla.firefox.desktop" <<DESKTOP
 [Desktop Entry]
 Type=Application
 Name=Firefox Test Double
-Exec=$case_dir/programs/firefox-real %u
+Exec=$case_dir/programs/firefox-real @@u %u @@
 DESKTOP
 make_logger "$case_dir/bin/google-chrome" chrome.log
 export PATH="$case_dir/bin:/usr/bin:/bin"
@@ -64,12 +67,13 @@ cd -- "$case_dir"
 failures=0
 run_probe() {
     local language="$1" rc=0
-    rm -f "$NPP_TEST_CHILD_REPORT" "$case_dir/browserlog"/*.log 2>/dev/null || true
+    rm -f "$case_dir/child-report-$language.txt" "$case_dir/browserlog"/*.log 2>/dev/null || true
     printf 'alpha\nbeta\ngamma\n' > "$doc"
     printf 'keep\n' > "$doc2"
     rm -f "$doc2.moved-away"
     QT_QPA_PLATFORM="${NPP_TEST_QPA:-offscreen}" timeout 90s env \
         LD_LIBRARY_PATH="$case_dir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" LD_PRELOAD="$case_dir/test.so" \
+        NPP_TEST_CHILD_REPORT="$case_dir/child-report-$language.txt" \
         NPP_UI_LANGUAGE="$language" "$preview/work/npp-linux-preview" -nosession "$doc" "$doc2" >"$case_dir/out-$language.log" 2>&1 || rc=$?
     cat "$case_dir/out-$language.log"
     if [ "$rc" -ne 0 ]; then
@@ -81,11 +85,11 @@ run_probe() {
         echo "FAIL driver: probe $language did not reach ALL PASS" >&2
         failures=$((failures + 1))
     fi
-    if [ ! -s "$NPP_TEST_CHILD_REPORT" ]; then
+    if [ ! -s "$case_dir/child-report-$language.txt" ]; then
         echo "FAIL driver: no child report for $language" >&2
         failures=$((failures + 1))
     fi
-    if ! grep -q "caret=stable" "$NPP_TEST_CHILD_REPORT" 2>/dev/null; then
+    if ! grep -q "caret=stable" "$case_dir/child-report-$language.txt" 2>/dev/null; then
         echo "FAIL driver: child caret stability missing for $language" >&2
         failures=$((failures + 1))
     fi
@@ -95,22 +99,54 @@ for language in english russian; do
     run_probe "$language"
 done
 
-# Moving out the LAST document closes the window itself — the process ends.
-rm -f "$case_dir/browserlog"/*.log 2>/dev/null || true
+# Moving out the LAST document closes the window itself — the process must
+# end with rc==0 AND the actual receiving instance must have confirmed its
+# own correct outcome before the scratch goes away.
+verify_move_last() {
+    # $1 — parent exit code, $2 — child report file; nonzero return means RED
+    local parent_rc="$1" report="$2"
+    [ "$parent_rc" -eq 0 ] || return 1
+    [ -s "$report" ] || return 1
+    grep -q "caret=stable" "$report" 2>/dev/null || return 1
+    return 0
+}
+rm -f "$case_dir/browserlog"/*.log "$case_dir/child2-report.txt" 2>/dev/null || true
+printf 'alpha\nbeta\ngamma\n' > "$doc"
 rc=0
 QT_QPA_PLATFORM="${NPP_TEST_QPA:-offscreen}" timeout 30s env \
     LD_LIBRARY_PATH="$case_dir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" LD_PRELOAD="$case_dir/test.so" \
-    NPP_TEST_MOVEONLY=1 NPP_TEST_DIR="$case_dir" NPP_TEST_DOC="$doc" \
+    NPP_TEST_MOVEONLY=1 NPP_TEST_DIR="$case_dir" NPP_TEST_DOC="$doc" NPP_TEST_DOC2="$doc2" \
     NPP_TEST_CHILD_REPORT="$case_dir/child2-report.txt" NPP_TEST_BROWSERLOG="$case_dir/browserlog" \
     NPP_UI_LANGUAGE=english "$preview/work/npp-linux-preview" -nosession "$doc" >"$case_dir/out-moveonly.log" 2>&1 &
 moveonly=$!
 wait "$moveonly" 2>/dev/null || rc=$?
-if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
-    echo "FAIL move-last: process timed out — the window did not close with its last document" >&2
-    kill "$moveonly" 2>/dev/null || true
+# wait for the receiver's own report — polling the result file, not guessing
+waited=0
+while [ ! -s "$case_dir/child2-report.txt" ] && [ "$waited" -lt 30 ]; do
+    sleep 0.5
+    waited=$((waited + 1))
+done
+sleep 1  # let the stability tail land in the report
+while ! grep -q "caret=" "$case_dir/child2-report.txt" 2>/dev/null && [ "$waited" -lt 60 ]; do
+    sleep 0.5
+    waited=$((waited + 1))
+done
+if verify_move_last "$rc" "$case_dir/child2-report.txt"; then
+    echo "PASS move-last: window closed with its last document (rc==0), receiver confirmed its correct outcome"
+else
+    echo "FAIL move-last: parent rc=$rc or missing/incorrect receiver report" >&2
+    failures=$((failures + 1))
+fi
+# Reversible negative control: this very verdict logic must go RED on a wrong
+# status and on a missing answer — otherwise the PASS above proves nothing.
+if verify_move_last 1 "$case_dir/child2-report.txt" 2>/dev/null; then
+    echo "FAIL negative control: wrong status accepted" >&2
+    failures=$((failures + 1))
+elif verify_move_last 0 "$case_dir/absent-report.txt" 2>/dev/null; then
+    echo "FAIL negative control: missing answer accepted" >&2
     failures=$((failures + 1))
 else
-    echo "PASS move-last: window closed with its last document, process ended"
+    echo "PASS negative control: wrong status and missing answer both make move-last red"
 fi
 
 # The -nosession children must never write or alter the user session stores.

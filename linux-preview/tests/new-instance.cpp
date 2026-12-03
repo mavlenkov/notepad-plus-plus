@@ -279,13 +279,16 @@ void run()
 			check(action(win, id).isEnabled(), "browser commands enabled for existing file");
 
 		trigger(win, IDM_VIEW_IN_FIREFOX);
-		pump(700);
+		pump(900);
 		const QString ff = readLog("firefox.log");
-		check(ff == docPath + "\n", "firefox: exactly one argument, the document path verbatim");
+		// The forwarding-style registration Exec="<prog>" @@u %u @@ must receive
+		// the file exactly at the field code's own position — the same sequence
+		// gio launch produces.
+		check(ff == "argc=3\n@@u\n" + docPath + "\n@@\n", "firefox desktop forwarding: document at the exact field-code position");
 
 		trigger(win, IDM_VIEW_IN_CHROME);
 		pump(700);
-		check(readLog("chrome.log") == docPath + "\n", "chrome: exactly one argument, the document path verbatim");
+		check(readLog("chrome.log") == "argc=1\n" + docPath + "\n", "chrome PATH fallback: exactly one argument, the document path verbatim");
 
 		// Edge/IE are not registered in the test PATH: the original's honest
 		// localized box must appear. A closer timer answers it inside the
@@ -302,7 +305,7 @@ void run()
 		trigger(win, IDM_VIEW_IN_IE);
 		pump(900);
 		check(dialogSeen, "IE unavailable: the original localized cannot-be-found dialog appears");
-		check(readLog("firefox.log") == docPath + "\n" && readLog("edge.log").isEmpty(),
+		check(readLog("firefox.log") == "argc=3\n@@u\n" + docPath + "\n@@\n" && readLog("edge.log").isEmpty(),
 			"missing programs are never substituted by another browser");
 
 		// Unsaved edits: the command still opens the DISK file — enabled.
@@ -377,6 +380,30 @@ void run()
 			// watcher, which is not what this transfer check is about.
 			auto *victim = static_cast<ScintillaEditBase *>(tabs->widget(tabs->count() - 1));
 			check(victim && victim->send(SCI_GETLENGTH) == 5, "interference cases: in-memory bytes of the original intact");
+		}
+
+		// Edit-and-save DURING a transfer: the user types and saves while the
+		// receiver is still starting — the version the transfer captured is
+		// gone, so the tab must stay even though the buffer is clean again.
+		{
+			auto *tabs = win.findChild<QTabWidget *>("mainDocumentTabs");
+			tabs->setCurrentIndex(0);
+			QCoreApplication::processEvents();
+			const int beforeCount = tabs->count();
+			trigger(win, IDM_VIEW_GOTO_NEW_INSTANCE);
+			auto *edited = editor(win);
+			edited->sends(SCI_INSERTTEXT, 0, "u");
+			trigger(win, IDM_FILE_SAVE);
+			QCoreApplication::processEvents();
+			for (int i = 0; i < 40; ++i)
+			{
+				pump(200);
+				if (tabs->count() != beforeCount)
+					break;
+			}
+			check(tabs->count() == beforeCount, "edit-and-save during the transfer: newer saved version is never closed");
+			// restore the fixture bytes for the final successful move
+			edited->send(SCI_SETSAVEPOINT); // content already saved with the extra char
 		}
 
 				// GOTO (move): the source tab closes in this window. An untitled tab
