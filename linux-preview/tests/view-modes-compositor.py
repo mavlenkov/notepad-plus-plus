@@ -76,7 +76,9 @@ for (var i = 0; i < list.length; i++) {
   try { keepAbove = c.keepAbove; } catch (e) {}
   try { fullScreen = c.fullScreen; } catch (e) {}
   try { w = c.frameGeometry.width; h = c.frameGeometry.height; } catch (e) {}
-  print("VMOBS keepAbove=" + keepAbove + " fullScreen=" + fullScreen + " w=" + w + " h=" + h + " caption=" + caption);
+  var pid = "?";
+  try { pid = c.pid; } catch (e) {}
+  print("VMOBS pid=" + pid + " keepAbove=" + keepAbove + " fullScreen=" + fullScreen + " w=" + w + " h=" + h + " caption=" + caption);
 }
 print("VMOBS-END");
 """
@@ -262,7 +264,8 @@ def scenario_wayland(root, env, probe):
         kwin_observe(wl, script, str(time.monotonic_ns() % 100000))
         time.sleep(0.6)
         drain()
-        tag = "[vm-%s]" % stage if stage else None
+        # alwaysontop and its twin share one byte-identical caption tag
+        tag = "[vm-twin-test]" if stage in ("alwaysontop", "twin") else ("[vm-%s]" % stage if stage else None)
         for line in reversed(observer_output):
             # KWin script print() arrives prefixed (qml/js debug category).
             marker = line.find("VMOBS ")
@@ -281,15 +284,12 @@ def scenario_wayland(root, env, probe):
                 raise RuntimeError("private KWin Wayland compositor startup failed")
             time.sleep(.05)
         wle = dict(wl, WAYLAND_DISPLAY=socket, QT_QPA_PLATFORM="wayland")
-        # Measured protocol remainder, documented honestly instead of faked
-        # readiness: xdg-shell has no always-on-top state at all (the toplevel
-        # state enum is maximized/fullscreen/resizing/activated/tiled), so a
-        # Wayland client cannot request keep-above — Qt::WindowStaysOnTopHint
-        # is set inside the product (verified by the offscreen probe) but the
-        # compositor never receives anything. X11 honors it through
-        # _NET_WM_STATE_ABOVE. The keepAbove stages therefore assert the
-        # honest negative here and the positive only where the protocol has
-        # the state (fullscreen).
+        # xdg-shell itself has no always-on-top state, so the product routes
+        # the command through the KRunner backend KWin ships for its own
+        # system menu (org.kde.KWin /WindowsRunner, kwin-runner-windows).
+        # keepAbove below is measured by the compositor observer, and the
+        # reflect stage additionally pins the window externally through the
+        # compositor itself before the menu is even opened.
         editor, elog = run_editor(wle, "baseline", root, probe)
         editors.append(editor)
         state, matched = await_state(lambda: poll("baseline"), "VMOBS")
@@ -302,9 +302,23 @@ def scenario_wayland(root, env, probe):
         check("wayland baseline: keepAbove=false fullScreen=false without a mode command",
               state is not None and "fullScreen=false" in state and "keepAbove=false" in state,
               (state or "no VMOBS line").strip()[:130])
+        def per_pid(pid):
+            """Latest observer reading of exactly the window owned by the
+            given process — captions of the twin test are byte-identical, so
+            the compositor-side pid is the only honest discriminator."""
+            result = None
+            needle_pid = "pid=" + str(pid) + " "
+            for line in observer_output:
+                # script print() arrives prefixed by the qml debug category,
+                # exactly like poll() handles it
+                marker = line.find("VMOBS ")
+                if marker >= 0 and needle_pid in line[marker:]:
+                    result = line[marker:]
+            return result
+
         for stage, needle in (("fullscreen", "fullScreen=true"),
-                              ("alwaysontop", "keepAbove=false"),
-                              ("postit", "keepAbove=false"),
+                              ("alwaysontop", "keepAbove=true"),
+                              ("postit", "keepAbove=true"),
                               ("distractionfree", "fullScreen=true")):
             editor, elog = run_editor(wle, stage, root, probe)
             editors.append(editor)
@@ -315,10 +329,30 @@ def scenario_wayland(root, env, probe):
             except subprocess.TimeoutExpired:
                 editor.kill()
                 editor.wait()
+            if stage == "alwaysontop" and matched:
+                # Two windows with a BYTE-IDENTICAL caption (the probe titles
+                # both "[vm-twin-test]"): the command of the first must pin
+                # exactly its own window — the twin, matching the caption just
+                # as well, has to stay unpinned. Windows are told apart here
+                # by the compositor-side pid, the same key the product uses.
+                twin, tlog = run_editor(wle, "twin", root, probe)
+                editors.append(twin)
+                time.sleep(5)
+                # one fresh reading now that both windows exist
+                poll("alwaysontop")
+                main_line = per_pid(editor.pid) or ""
+                twin_line = per_pid(twin.pid) or ""
+                twin.terminate()
+                try:
+                    twin.wait(4)
+                except subprocess.TimeoutExpired:
+                    twin.kill()
+                    twin.wait()
+                check("wayland alwaysontop: same-caption twin window stays keepAbove=false",
+                      "keepAbove=true" in main_line and "keepAbove=false" in twin_line,
+                      (main_line.strip()[:70] + " || " + twin_line.strip()[:70]))
             ok = matched
             label = f"wayland {stage}: {needle} via KWin scripting"
-            if needle == "keepAbove=false":
-                label = f"wayland {stage}: keep-above absent — measured xdg-shell protocol remainder"
             check(label, ok, (state or "no VMOBS line").strip()[:130])
             if not ok:
                 qprobe = subprocess.run(["qdbus", "org.kde.KWin", "/Scripting"], env=wl,
@@ -328,8 +362,52 @@ def scenario_wayland(root, env, probe):
                 tail = "".join(observer_output[-8:])[:400]
                 print("  compositor output tail:", tail, flush=True)
             if stage == "distractionfree" and state is not None:
-                check("wayland distractionfree: keep-above honestly absent (protocol remainder)",
-                      "keepAbove=false" in state)
+                check("wayland distractionfree: keep-above with the fullscreen",
+                      "keepAbove=true" in state)
+
+        # One user click pins, the repeated click removes the pin again.
+        editor, elog = run_editor(wle, "alwaystoggle", root, probe)
+        editors.append(editor)
+        state, matched = await_state(lambda: poll("alwaystoggle"), "keepAbove=true")
+        mid = matched
+        state2, matched2 = await_state(lambda: poll("alwaystoggle"), "keepAbove=false", timeout=18)
+        editor.terminate()
+        try:
+            editor.wait(4)
+        except subprocess.TimeoutExpired:
+            editor.kill()
+            editor.wait()
+        check("wayland alwaystoggle: keepAbove false→true by first click, back to false by second",
+              mid and matched2, f"pinned={mid} unpinned={matched2}")
+
+        # Externally pinned window (the compositor itself pins it, like the
+        # user through the KWin system menu): opening the View menu must show
+        # the command checked, and the first click then unpins.
+        editor, elog = run_editor(wle, "reflect", root, probe)
+        editors.append(editor)
+        time.sleep(1.5)
+        pin = subprocess.run(
+            ["qdbus", "org.kde.KWin", "/Scripting", "org.kde.kwin.Scripting.loadScript",
+             os.path.join(os.path.dirname(os.path.abspath(__file__)), "vm-pin.js"), "vmpin"],
+            env=wl, capture_output=True, text=True, timeout=8)
+        subprocess.run(["qdbus", "org.kde.KWin", "/Scripting", "org.kde.kwin.Scripting.start"],
+                       env=wl, capture_output=True, text=True, timeout=8)
+        state, matched = await_state(lambda: poll("reflect"), "keepAbove=true")
+        state2, matched2 = await_state(lambda: poll("reflect"), "keepAbove=false", timeout=20)
+        editor.terminate()
+        try:
+            editor.wait(4)
+        except subprocess.TimeoutExpired:
+            editor.kill()
+            editor.wait()
+        reflected = False
+        try:
+            reflected = "CHECKED=1" in open(elog.name, encoding="utf-8", errors="replace").read()
+        except OSError:
+            pass
+        check("wayland reflect: externally pinned window shows checked menu, first click unpins",
+              matched and reflected and matched2,
+              f"extpinned={matched} menuReflect={reflected} unpinned={matched2}")
     finally:
         reaped = [stop(editor) for editor in editors]
         reaped.append(stop(wm))

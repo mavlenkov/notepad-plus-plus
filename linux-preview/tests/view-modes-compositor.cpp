@@ -5,6 +5,7 @@
 #include <QAction>
 #include <QApplication>
 #include <QMainWindow>
+#include <QMenu>
 #include <QProcessEnvironment>
 #include <QTimer>
 #include <QWindow>
@@ -29,7 +30,11 @@ void run()
 	// windows of consecutive stages apart; re-applied because the editor
 	// rewrites its title on document events. The "baseline" stage only tags,
 	// it must not trigger any mode command.
-	const QString tag = QStringLiteral(" [vm-") + QString::fromUtf8(stage) + QStringLiteral("]");
+	// alwaysontop and its twin carry a BYTE-IDENTICAL caption on purpose:
+	// the compositor tells the windows apart by pid, the product must too.
+	const QString tag = (stage == "alwaysontop" || stage == "twin")
+		? QStringLiteral(" [vm-twin-test]")
+		: QStringLiteral(" [vm-") + QString::fromUtf8(stage) + QStringLiteral("]");
 	auto *tagger = new QTimer(window);
 	tagger->setInterval(400);
 	QObject::connect(tagger, &QTimer::timeout, window, [window, tag]() {
@@ -37,7 +42,7 @@ void run()
 			window->setWindowTitle(window->windowTitle() + tag);
 	});
 	tagger->start();
-	if (stage == "baseline")
+	if (stage == "baseline" || stage == "twin")
 	{
 		std::printf("STAGE baseline ACTIVE\n");
 		std::fflush(stdout);
@@ -46,12 +51,48 @@ void run()
 	int id = 0;
 	if (stage == "fullscreen") id = IDM_VIEW_FULLSCREENTOGGLE;
 	else if (stage == "postit") id = IDM_VIEW_POSTIT;
-	else if (stage == "alwaysontop") id = IDM_VIEW_ALWAYSONTOP;
+	else if (stage == "alwaysontop" || stage == "alwaystoggle" || stage == "reflect") id = IDM_VIEW_ALWAYSONTOP;
 	else if (stage == "distractionfree") id = IDM_VIEW_DISTRACTIONFREE;
 	else qFatal("vm-compositor: unknown stage");
 	for (auto *a : window->findChildren<QAction *>())
 		if (a->data().toInt() == id)
 		{
+			if (stage == "alwaystoggle")
+			{
+				// One click pins, the second click of the same user command
+				// must remove the pin again — the compositor measures both.
+				a->trigger();
+				std::printf("STAGE alwaystoggle FIRST\n");
+				std::fflush(stdout);
+				QTimer::singleShot(3500, window, [a]() {
+					a->trigger();
+					std::printf("STAGE alwaystoggle SECOND\n");
+					std::fflush(stdout);
+				});
+				return;
+			}
+			if (stage == "reflect")
+			{
+				// The compositor script pins the window externally first. The
+				// View menu opened afterwards must show the command checked
+				// (like the original reading its own window style), and the
+				// first click on it must then unpin.
+				QTimer::singleShot(3500, window, [window, a]() {
+					if (auto *menu = qobject_cast<QMenu *>(a->parent()))
+					{
+						menu->popup(window->rect().center());
+						QTimer::singleShot(1800, window, [menu, a]() {
+							std::printf("STAGE reflect CHECKED=%d\n", a->isChecked() ? 1 : 0);
+							std::fflush(stdout);
+							menu->close();
+							a->trigger();
+							std::printf("STAGE reflect UNPINNED\n");
+							std::fflush(stdout);
+						});
+					}
+				});
+				return;
+			}
 			a->trigger();
 			std::printf("STAGE %s ACTIVE\n", stage.constData());
 			std::fflush(stdout);

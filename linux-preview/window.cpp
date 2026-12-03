@@ -25,6 +25,7 @@
 #include <QTranslator>
 
 #include "ui-language.h"
+#include "kwin-keepabove.h"
 #include "plugin-api.h"
 #include <QDateTime>
 #include <QDialog>
@@ -4493,6 +4494,19 @@ void PreviewWindow::addViewMenu()
 	fullScreen->setShortcutContext(Qt::ApplicationShortcut);
 	auto *alwaysOnTop = onCommand(IDM_VIEW_ALWAYSONTOP, [this](bool checked) { setAlwaysOnTop(checked); });
 	alwaysOnTop->setCheckable(true);
+	// The real state on Wayland lives in the compositor: a window pinned
+	// through the KWin system menu must show as checked when the menu opens,
+	// exactly like the original reading its own window style.
+	if (auto *viewMenu = qobject_cast<QMenu *>(alwaysOnTop->parent()))
+		connect(viewMenu, &QMenu::aboutToShow, this, [this, alwaysOnTop] {
+			if (!NppKwinAbove::waylandSession())
+				return;
+			auto *action = alwaysOnTop;
+			NppKwinAbove::query(windowHandle(), NppKwinAbove::captionOf(windowTitle()), [action](bool ok, bool above) {
+				if (ok && action)
+					action->setChecked(above);
+			});
+		});
 	auto *postIt = onCommand(IDM_VIEW_POSTIT, [this] {
 		if (!_special.distractionFree)
 			postItToggle();
@@ -4517,18 +4531,35 @@ void PreviewWindow::addViewMenu()
 
 void PreviewWindow::setAlwaysOnTop(bool enabled)
 {
+	auto *action = _menus.command(IDM_VIEW_ALWAYSONTOP);
+	if (NppKwinAbove::waylandSession())
+	{
+		// xdg-shell has no always-on-top state at all: a Wayland client cannot
+		// request keep-above, so the Qt flag would never reach the compositor.
+		// KDE ships the toggle itself through its own KRunner backend of KWin
+		// (kwin-runner-windows) — the same backend the system menu uses. The
+		// target window is verified by own pid + normal type + uuid, never by
+		// caption alone, and the checkbox follows the state verified through
+		// org.kde.KWin.getWindowInfo rather than the click. Without the runner
+		// or on any error the checkbox simply keeps the honest old state.
+		NppKwinAbove::toggle(windowHandle(), NppKwinAbove::captionOf(windowTitle()), [action](bool ok, bool above) {
+			if (ok && action)
+				action->setChecked(above);
+		});
+		return;
+	}
 	auto flags = windowFlags();
 	const bool active = (flags & Qt::WindowStaysOnTopHint) != 0;
 	if (active == enabled)
 	{
-		_menus.command(IDM_VIEW_ALWAYSONTOP)->setChecked(enabled);
+		action->setChecked(enabled);
 		return;
 	}
 	// Toggling a window flag re-creates the native window on most platforms:
 	// Qt hides the widget, so it is shown again right away.
 	setWindowFlag(Qt::WindowStaysOnTopHint, enabled);
 	show();
-	_menus.command(IDM_VIEW_ALWAYSONTOP)->setChecked(enabled);
+	action->setChecked(enabled);
 }
 
 void PreviewWindow::updateRestoreButton()
