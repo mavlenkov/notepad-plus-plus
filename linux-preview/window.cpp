@@ -15,6 +15,7 @@
 #include <QStringDecoder>
 #include <QStringEncoder>
 #include <QApplication>
+#include <cstdio>
 #include <QCheckBox>
 #include <QClipboard>
 #include <QCloseEvent>
@@ -837,6 +838,20 @@ private:
 	bool _alwaysOnTopDesired = false;
 	bool _alwaysOnTopPinBusy = false;
 	int _alwaysOnTopGeneration = 0;
+	// Every explicit pin request — menu command or mode transition — advances
+	// this generation. Deferred or async continuations capture it and are
+	// discarded when a newer command superseded them: a late restore must
+	// never overwrite a newer target the user asked for afterwards.
+	int _pinCommandGeneration = 0;
+	// Wayland post-it entry is asynchronous by design: the reliable snapshot
+	// of the ORIGINAL compositor pin state must arrive before any flag or
+	// surface is touched, because the answer read afterwards would describe
+	// the already re-created window. The entry performs only inside the
+	// callback; a toggle requested while the snapshot is in flight cancels
+	// the not-yet-started entry instead of being lost.
+	bool _postItSnapshotPending = false;
+	bool _postItSnapshotArmed = false;
+	bool _postItCancelEntry = false;
 	QToolButton *_restoreButton = nullptr;
 	void fullScreenToggle();
 	void postItToggle();
@@ -844,6 +859,7 @@ private:
 	void applyDistractionMargins();
 	void resizeEvent(QResizeEvent *event) override;
 	void setAlwaysOnTop(bool enabled);
+	void applyPinTarget(bool enabled);
 	void applyWaylandPinTarget();
 	void updateRestoreButton();
 	void exitSpecialModes();
@@ -4507,7 +4523,10 @@ void PreviewWindow::addViewMenu()
 	});
 	fullScreen->setCheckable(true);
 	fullScreen->setShortcutContext(Qt::ApplicationShortcut);
-	auto *alwaysOnTop = onCommand(IDM_VIEW_ALWAYSONTOP, [this](bool) { setAlwaysOnTop(!_alwaysOnTopDesired); });
+	auto *alwaysOnTop = onCommand(IDM_VIEW_ALWAYSONTOP, [this](bool) {
+		++_pinCommandGeneration;
+		setAlwaysOnTop(!_alwaysOnTopDesired);
+	});
 	alwaysOnTop->setCheckable(true);
 	// The real state lives in the compositor on both platforms: a window
 	// pinned through the window manager's own menu must show as checked when
@@ -4561,7 +4580,17 @@ void PreviewWindow::addViewMenu()
 // --- view and every visible dock panel. Everything is recorded before being -
 // --- hidden and restored exactly, including panels the user hid beforehand. -
 
+
 void PreviewWindow::setAlwaysOnTop(bool enabled)
+{
+	// Every explicit command — the menu click, a mode entry or exit — starts
+	// a new command generation: a late deferred restore or a stale callback
+	// of any older generation must never overwrite this newer intent.
+	++_pinCommandGeneration;
+	applyPinTarget(enabled);
+}
+
+void PreviewWindow::applyPinTarget(bool enabled)
 {
 	auto *action = _menus.command(IDM_VIEW_ALWAYSONTOP);
 	if (NppKwinAbove::waylandSession())
@@ -4798,18 +4827,42 @@ void PreviewWindow::postItToggle()
 		// keeping its own style bit.
 		if (NppKwinAbove::waylandSession())
 		{
-			_special.alwaysOnTopWas = _alwaysOnTopConfirmed || _alwaysOnTopDesired;
-			// The cache is only the best knowledge so far — a fresh read-only
-			// query refines the capture asynchronously, long before any real
-			// user can reach the exit of the mode.
-			QPointer<PreviewWindow> guard(this);
-			NppKwinAbove::query(this, [this, guard](bool ok, bool above) {
-				if (!guard || !ok)
+			// The snapshot of the ORIGINAL compositor state must be complete
+			// before a single flag or the surface itself is touched: an answer
+			// arriving after the re-creation would describe the NEW unpinned
+			// window and overwrite the capture with exactly the wrong truth.
+			// The entry therefore performs inside the query callback and the
+			// captured value stays immutable for the whole transition.
+			if (!_postItSnapshotArmed)
+			{
+				if (_postItSnapshotPending)
+				{
+					// A second toggle while the snapshot is still in flight
+					// cancels the not-yet-started entry instead of vanishing.
+					_postItCancelEntry = !_postItCancelEntry;
 					return;
-				_alwaysOnTopConfirmed = above;
-				if (_special.postIt)
-					_special.alwaysOnTopWas = above;
-			});
+				}
+				_postItSnapshotPending = true;
+				_postItCancelEntry = false;
+				QPointer<PreviewWindow> guard(this);
+				NppKwinAbove::query(this, [this, guard](bool ok, bool above) {
+					if (!guard)
+						return;
+					_postItSnapshotPending = false;
+					if (_postItCancelEntry)
+					{
+						_postItCancelEntry = false;
+						return; // the user changed their mind before anything moved
+					}
+					if (ok)
+						_alwaysOnTopConfirmed = above;
+					_special.alwaysOnTopWas = _alwaysOnTopConfirmed || _alwaysOnTopDesired;
+					_postItSnapshotArmed = true;
+					postItToggle();
+				});
+				return;
+			}
+			_postItSnapshotArmed = false; // consumed: exactly one entry per snapshot
 		}
 		else
 		{
@@ -4845,10 +4898,17 @@ void PreviewWindow::postItToggle()
 		_special.framelessWas = (windowFlags() & Qt::FramelessWindowHint) != 0;
 		if (!_special.framelessWas)
 		{
-			_special.postItGeometry = saveGeometry();
+			// The geometry blob carries the window STATE bits with it. Inside
+			// a composition with fullscreen the capture would freeze exactly
+			// the fullscreen state into the blob, and restoring it on the way
+			// out would re-enter fullscreen behind the back of the mode exit —
+			// so the snapshot exists only when the window is genuinely normal.
+			if (!_special.fullScreen)
+				_special.postItGeometry = saveGeometry();
 			setWindowFlag(Qt::FramelessWindowHint, true);
 			show();
 		}
+		++_pinCommandGeneration;
 		setAlwaysOnTop(true);
 		_special.postIt = true;
 	}
@@ -4887,20 +4947,25 @@ void PreviewWindow::postItToggle()
 		// target itself is already recorded, the delayed call only applies it.
 		// Both platforms re-create the native window together with the
 		// frameless flag, and the keep-above state of the old window dies with
-		// it. A restore applied right here can meet the swap mid-flight — the
-		// X11 atom read of a half-created window is unreliable, the Wayland
-		// query can still see the OLD pinned window — either way the comparison
-		// against that stale truth skips or mistargets exactly the intent that
-		// rebuilds the pin. The absolute restore therefore runs once the
-		// compositor had the time to settle the new window; the target itself
-		// is already recorded, the delayed call only applies it.
+		// it. The restore is bound to the command generation and to the live
+		// surface: each attempt captures the generation of THIS exit, and a
+		// newer pin command of any kind (menu toggle, re-entering a mode)
+		// discards the attempt before it can overwrite newer truth. Two
+		// converging attempts cover the re-creation settling without blocking
+		// anything; every attempt is absolute-driven through a fresh query of
+		// the current window, so a duplicate in the same direction is free.
 		{
+			++_pinCommandGeneration;
 			QPointer<PreviewWindow> guard(this);
 			const bool pinTarget = _special.alwaysOnTopWas;
-			QTimer::singleShot(600, this, [this, guard, pinTarget] {
-				if (guard)
-					setAlwaysOnTop(pinTarget);
-			});
+			const int generation = _pinCommandGeneration;
+			applyPinTarget(pinTarget);
+			for (const int delay : {250, 1200, 2500})
+				QTimer::singleShot(delay, this, [this, guard, pinTarget, generation, delay] {
+					if (!guard || generation != _pinCommandGeneration)
+						return; // superseded by a newer command — the late call dies here
+					applyPinTarget(pinTarget);
+				});
 		}
 		_special.postIt = false;
 	}
@@ -4990,8 +5055,13 @@ void PreviewWindow::distractionFreeToggle()
 				stored.page->send(SCI_SETMARGINRIGHT, 0, stored.right);
 			}
 		_special.marginsWas.clear();
-		postItToggle();
+		// Fullscreen leaves BEFORE the post-it frame is re-created: while the
+		// window is fullscreen the toolkit re-applies that state to the new
+		// shell surface of the re-created window, and a late configure can
+		// resurrect fullscreen behind the back of the exit — the normal state
+		// must already be in effect when the surface is replaced.
 		fullScreenToggle();
+		postItToggle();
 		if (_special.secondViewWasOn)
 		{
 			_splitter->showViews(true, true);

@@ -10,6 +10,7 @@
 #include <QMenu>
 #include <QProcessEnvironment>
 #include <QTimer>
+#include <QFile>
 #include <functional>
 #include <QWindow>
 #include <cstdio>
@@ -94,6 +95,53 @@ void run()
 		std::fflush(stdout);
 		return;
 	}
+	if (stage == "settle" || stage == "rapid")
+	{
+		// Mode transition sequences driven exactly like the user acceptance:
+		// every step of "settle" is fully settled (>=1.8s apart, matching the
+		// external F11/F12/distraction-free round trip), while "rapid" enters
+		// distraction-free immediately after the post-it exit — the window
+		// manager truth is measured outside, the probe only performs commands.
+		QAction *full = nullptr, *post = nullptr, *dfree = nullptr;
+		for (auto *act : window->findChildren<QAction *>())
+		{
+			const int cmd = act->data().toInt();
+			if (cmd == IDM_VIEW_FULLSCREENTOGGLE) full = act;
+			else if (cmd == IDM_VIEW_POSTIT) post = act;
+			else if (cmd == IDM_VIEW_DISTRACTIONFREE) dfree = act;
+		}
+		if (!full || !post || !dfree)
+			qFatal("vm-compositor: mode actions missing");
+		if (stage == "settle")
+		{
+			QTimer::singleShot(300, window, [full]() { full->trigger(); });
+			QTimer::singleShot(2100, window, [full]() { full->trigger(); });
+			QTimer::singleShot(3900, window, [post]() { post->trigger(); });
+			QTimer::singleShot(5700, window, [post]() { post->trigger(); });
+			QTimer::singleShot(7500, window, [dfree]() { dfree->trigger(); });
+			QTimer::singleShot(9300, window, [dfree]() { dfree->trigger(); });
+			QTimer::singleShot(11300, window, []() {
+				std::printf("STAGE settle DONE\n");
+				std::fflush(stdout);
+			});
+		}
+		else
+		{
+			QTimer::singleShot(300, window, [post]() { post->trigger(); });
+			QTimer::singleShot(1300, window, [post]() { post->trigger(); });
+			// distraction-free immediately after the post-it exit: the stale
+			// deferred pin work of the exit must never overwrite this entry.
+			QTimer::singleShot(1600, window, [dfree]() { dfree->trigger(); });
+			QTimer::singleShot(6600, window, [dfree]() { dfree->trigger(); });
+			QTimer::singleShot(9200, window, []() {
+				std::printf("STAGE rapid DONE\n");
+				std::fflush(stdout);
+			});
+		}
+		std::printf("STAGE %s ACTIVE\n", stage.constData());
+		std::fflush(stdout);
+		return;
+	}
 	int id = 0;
 	if (stage == "fullscreen") id = IDM_VIEW_FULLSCREENTOGGLE;
 	else if (stage == "postit") id = IDM_VIEW_POSTIT;
@@ -156,6 +204,8 @@ void run()
 					if (auto *menu = qobject_cast<QMenu *>(a->parent()))
 					{
 						menu->popup(window->rect().center());
+						std::printf("STAGE reflect MENU-OPEN attempt=%d\n", *attempts);
+						std::fflush(stdout);
 						QTimer::singleShot(900, window, [window, menu, a, attempts, step]() {
 							const bool checked = a->isChecked();
 							menu->close();
@@ -217,8 +267,27 @@ void run()
 			{
 				// The driver pins the window externally first; the mode is
 				// entered and left while the compositor measures that the
-				// external pin survives the whole cycle.
-				QTimer::singleShot(3000, window, [a, window]() {
+				// external pin survives the whole cycle. The entry itself is
+				// gated on the driver's READY/ACK handshake: the compositor
+				// script confirms the external pin FIRST and only then drops
+				// the ack file — a fixed pause would either race the pin or
+				// waste the proof. The fallback timeout keeps a broken driver
+				// from hanging the stage forever.
+				std::printf("STAGE pinmode WINID=%lx\n", (unsigned long)window->winId());
+				std::printf("STAGE pinmode READY\n");
+				std::fflush(stdout);
+				const QString ackPath = QString::fromUtf8(qgetenv("PREVIEW_VM_ACK"));
+				auto *gate = new QTimer(window);
+				gate->setInterval(150);
+				auto *elapsed = new int(0);
+				QObject::connect(gate, &QTimer::timeout, window, [gate, ackPath, elapsed, a, window]() {
+					*elapsed += 150;
+					const bool acked = !ackPath.isEmpty() && QFile::exists(ackPath);
+					if (!acked && *elapsed < 9000)
+						return;
+					gate->stop();
+					gate->deleteLater();
+					delete elapsed;
 					a->trigger();
 					std::printf("STAGE pinmode ENTERED\n");
 					std::fflush(stdout);
@@ -226,12 +295,17 @@ void run()
 						std::printf("STAGE pinmode INSIDE\n");
 						std::fflush(stdout);
 					});
-					QTimer::singleShot(8000, window, [a]() {
+					QTimer::singleShot(8000, window, [a, window]() {
 						a->trigger();
 						std::printf("STAGE pinmode EXITED\n");
 						std::fflush(stdout);
+						QTimer::singleShot(3500, window, [window]() {
+							std::printf("STAGE pinmode WINID-AFTER=%lx\n", (unsigned long)window->winId());
+							std::fflush(stdout);
+						});
 					});
 				});
+				gate->start();
 				return;
 			}
 			a->trigger();

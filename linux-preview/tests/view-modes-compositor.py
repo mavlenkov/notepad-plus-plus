@@ -76,7 +76,9 @@ for (var i = 0; i < list.length; i++) {
   try { keepAbove = c.keepAbove; } catch (e) {}
   try { fullScreen = c.fullScreen; } catch (e) {}
   try { w = c.frameGeometry.width; h = c.frameGeometry.height; } catch (e) {}
-  print("VMOBS keepAbove=" + keepAbove + " fullScreen=" + fullScreen + " w=" + w + " h=" + h + " caption=" + caption);
+  var pid = "?";
+  try { pid = c.pid; } catch (e) {}
+  print("VMOBS pid=" + pid + " keepAbove=" + keepAbove + " fullScreen=" + fullScreen + " w=" + w + " h=" + h + " caption=" + caption);
 }
 print("VMOBS-END");
 """
@@ -98,14 +100,18 @@ def run_editor(env, stage, root, probe):
     home = root / f"home-{stage}"
     for sub in ("config", "data", "cache"):
         (home / f"xdg-{sub}").mkdir(parents=True, exist_ok=True)
+    ack = root / f"ack-{stage}-{'wl' if env.get('QT_QPA_PLATFORM') == 'wayland' else 'x11'}"
+    if ack.exists():
+        ack.unlink()
     env = dict(env, LD_PRELOAD=probe.name, LD_LIBRARY_PATH=str(root), PREVIEW_VM_STAGE=stage, NPP_UI_LANGUAGE="english",
-               NPP_VM_DEBUG="1",
+               PREVIEW_VM_ACK=str(ack),
                HOME=str(home), XDG_CONFIG_HOME=str(home / "xdg-config"),
                XDG_DATA_HOME=str(home / "xdg-data"), XDG_CACHE_HOME=str(home / "xdg-cache"))
     import shutil as _shutil
     logdir = os.environ.get("VM_LOGDIR")
     if os.environ.get("VM_LOGDIR"):
-        log = open(os.path.join(os.environ["VM_LOGDIR"], f"editor-{stage}.log"), "wb")
+        platform_tag = "wl" if env.get("QT_QPA_PLATFORM") == "wayland" else "x11"
+        log = open(os.path.join(os.environ["VM_LOGDIR"], f"editor-{platform_tag}-{stage}.log"), "wb")
     else:
         log = (root / f"editor-{stage}.log").open("wb")
     return subprocess.Popen([str(preview / "work/npp-linux-preview"), "-nosession"],
@@ -209,6 +215,74 @@ def activate_editor(env, needle="vm-"):
     subprocess.run(["xdotool", "windowactivate", "--sync", found[-1]], env=env, capture_output=True, timeout=5)
     time.sleep(0.4)
     return True
+
+
+def window_ids_for_pid(env, pid, name=None):
+    # xdotool --pid alone returns EVERY window of the process — override-redirect
+    # menus, tooltips, invisible helpers — and the first id is not necessarily
+    # the editor window. Pinning or measuring that helper proves nothing: the
+    # caption filter keeps exactly the real top-level editor window.
+    args = ["xdotool", "search", "--pid", str(pid)]
+    if name:
+        # xdotool --name is a REGEX search: the bracketed stage tags are
+        # character classes unescaped, so the literal tag must be escaped.
+        args += ["--name", re.escape(name)]
+    out = subprocess.run(args, env=env, capture_output=True, text=True, timeout=5).stdout.split()
+    if not out and name:
+        out = subprocess.run(["xdotool", "search", "--pid", str(pid)], env=env,
+                             capture_output=True, text=True, timeout=5).stdout.split()
+    return out
+
+
+def xprop_state_for(env, wid):
+    # State of exactly this window — never the focus lottery of the active
+    # window. Re-created surfaces are found again through the pid each time.
+    if not wid:
+        return None
+    out = subprocess.run(["xprop", "-id", str(wid), "_NET_WM_STATE"], env=env,
+                         capture_output=True, text=True, timeout=5).stdout
+    return out if "_NET_WM_STATE" in out else None
+
+
+def xprop_state_pid(env, pid, name=None):
+    ids = window_ids_for_pid(env, pid, name)
+    if not ids:
+        return None
+    return xprop_state_for(env, ids[0])
+
+
+def geometry_pid(env, pid):
+    ids = window_ids_for_pid(env, pid)
+    if not ids:
+        return None
+    out = subprocess.run(["xdotool", "getwindowgeometry", ids[0]], env=env,
+                         capture_output=True, text=True, timeout=5).stdout
+    m = re.search(r"Geometry: (\d+)x(\d+)", out)
+    return (int(m.group(1)), int(m.group(2))) if m else None
+
+
+
+def kwin_pin_script(root, tag):
+    # The compositor pins the window itself — exactly what its own system menu
+    # does, immune to the focus/activation lottery of foreign client messages.
+    # New windows are covered by the windowAdded hook: a one-shot scan fired
+    # before the window exists would silently pin nothing.
+    js = ("(function(){function pin(c){try{if(c.caption.indexOf('[" + tag + "]')>=0){c.keepAbove=true;"
+          "print('VMPIN pinned '+c.caption);}}catch(e){}}"
+          "function scan(){var cs=workspace.clientList?workspace.clientList():workspace.windowList();"
+          "for(var i=0;i<cs.length;i++)pin(cs[i]);}"
+          "scan();"
+          "if(workspace.windowAdded)workspace.windowAdded.connect(pin);})();\n")
+    path = root / ("vm-pin-%s.js" % tag)
+    path.write_text(js)
+    return path
+
+
+def kwin_pin_apply(env, script_path, name):
+    subprocess.run(["qdbus", "org.kde.KWin", "/Scripting", "org.kde.kwin.Scripting.loadScript",
+                    str(script_path), name], env=env, capture_output=True, timeout=8)
+    subprocess.run(["qdbus", "org.kde.KWin", "/Scripting", "org.kde.kwin.Scripting.start"],
+                   env=env, capture_output=True, timeout=8)
 
 
 def xprop_state(env):
@@ -418,33 +492,60 @@ def scenario_x11(root, env, probe, pinbin):
         editor, elog = run_editor(env, "pinmode", root, probe)
         editors.append(editor)
         time.sleep(1.0)
-        active = subprocess.run(["xprop", "-root", "_NET_ACTIVE_WINDOW"], env=env,
-                                capture_output=True, text=True, timeout=5).stdout
-        m = re.search(r"window id # (0x[0-9a-fA-F]+)", active)
+        # The window is identified by the editor PID, never by the focus-based
+        # active window: re-created surfaces are found again, the measurement
+        # always hits exactly the window under test.
         pre = inside = after = ""
-        if m and m.group(1) != "0x0":
-            wid = m.group(1)
-            subprocess.run(["xdotool", "windowactivate", str(int(wid, 16))], env=env, capture_output=True, timeout=5)
-            deadline = time.monotonic() + 3
+        # The window id is re-looked-up inside the retry loop: at a fixed
+        # moment after the process start the window may not be mapped yet,
+        # and a one-shot empty lookup would silently skip the whole pin.
+        pinscript = kwin_pin_script(root, "vm-pinmode")
+        deadline = time.monotonic() + 10
+        ack_path = root / f"ack-pinmode-x11"
+        attempts = 0
+        while time.monotonic() < deadline:
+            attempts += 1
+            kwin_pin_apply(env, pinscript, "vmpinmode%d" % attempts)
+            time.sleep(1.0)
+            pre = xprop_state_pid(env, editor.pid, "vm-pinmode") or ""
+            if "_NET_WM_STATE_ABOVE" in pre:
+                break
+        # READY/ACK: the probe holds its entry until the pin is confirmed —
+        # the ack file is the single synchronization point, no fixed pauses.
+        if "_NET_WM_STATE_ABOVE" in pre:
+            ack_path.write_text("pinned")
+        def wait_line(path, needle, timeout):
+            deadline = time.monotonic() + timeout
             while time.monotonic() < deadline:
-                subprocess.run([str(pinbin), wid], env=env, capture_output=True, timeout=5)
-                time.sleep(0.5)
-                pre = xprop_state(env) or ""
-                if "_NET_WM_STATE_ABOVE" in pre:
-                    break
-        time.sleep(4.5)  # probe enters the mode at ~4s of its own clock
-        inside = xprop_state(env) or ""
-        time.sleep(9.5)  # probe leaves the mode at ~12s
-        after = xprop_state(env) or ""
+                try:
+                    if needle in open(path, encoding="utf-8", errors="replace").read():
+                        return True
+                except OSError:
+                    pass
+                time.sleep(0.3)
+            return False
+        entered = wait_line(elog.name, "pinmode ENTERED", 12)
+        time.sleep(2.0)  # mid-mode measurement point
+        inside = xprop_state_pid(env, editor.pid, "vm-pinmode") or ""
+        exited = wait_line(elog.name, "pinmode EXITED", 14)
+        time.sleep(3.5)  # the restore convergence runs its course
+        after = xprop_state_pid(env, editor.pid, "vm-pinmode") or ""
         editor.terminate()
         try:
             editor.wait(4)
         except subprocess.TimeoutExpired:
             editor.kill()
             editor.wait()
+        after_none = after is None or after == ""
+        try:
+            winid_lines = [x for x in open(elog.name, encoding="utf-8", errors="replace").read().splitlines()
+                           if "WINID" in x]
+        except OSError:
+            winid_lines = []
         check("x11 pinmode: external pin true before / inside / after post-it",
-              "_NET_WM_STATE_ABOVE" in pre and "_NET_WM_STATE_ABOVE" in inside and "_NET_WM_STATE_ABOVE" in after,
-              f"pre={'ABOVE' in pre} inside={'ABOVE' in inside} after={'ABOVE' in after}")
+              entered and exited and "_NET_WM_STATE_ABOVE" in pre and "_NET_WM_STATE_ABOVE" in inside and "_NET_WM_STATE_ABOVE" in after,
+              f"entered={entered} exited={exited} pre={'ABOVE' in pre} inside={'ABOVE' in inside} after={'ABOVE' in after} "
+              f"afterread={'none' if after_none else 'ok'} winid={winid_lines} afterraw={(after or 'EMPTY')[:70]}")
 
         # --- distraction-free margins measured at the real Scintilla ---
         editor, elog = run_editor(env, "margins", root, probe)
@@ -468,6 +569,101 @@ def scenario_x11(root, env, probe, pinbin):
         exact = base_m and rest_m and base_m[0] == rest_m[0] and base_m[1] == rest_m[1]
         check("x11 margins: distraction padding near width/4 both sides, restored exactly",
               bool(wide) and bool(exact), f"baseline={base_m} inside={in_m} restored={rest_m}")
+
+        # --- settled and rapid mode round trips on the real compositor ---
+        # settle: fully settled F11/F12/distraction-free round trip, every step
+        # >=1.8s like the external acceptance; rapid: distraction-free entered
+        # immediately after the post-it exit. The compositor state and the real
+        # window geometry decide, never the probe's own belief.
+        editor, elog = run_editor(env, "settle", root, probe)
+        editors.append(editor)
+        # The reference geometry is the FIRST successful reading, taken before
+        # the probe's own clock fires the first mode command — a fixed sleep
+        # would race the exposure of the window and could freeze the already
+        # fullscreen size as the false reference.
+        geo_initial = None
+        ref_deadline = time.monotonic() + 3
+        while time.monotonic() < ref_deadline:
+            out = xprop_state_pid(env, editor.pid) or ""
+            geo = geometry_pid(env, editor.pid)
+            if geo and "_NET_WM_STATE_FULLSCREEN" not in out:
+                geo_initial = geo
+                break
+            time.sleep(0.15)
+        st, s_full = await_state(lambda: xprop_state_pid(env, editor.pid), "_NET_WM_STATE_FULLSCREEN")
+        st, s_norm = await_state(lambda: xprop_state_pid(env, editor.pid), None, timeout=10)
+        # wait until fullscreen cleared again
+        deadline = time.monotonic() + 12
+        cleared = False
+        while time.monotonic() < deadline:
+            out = xprop_state_pid(env, editor.pid) or ""
+            if "_NET_WM_STATE" in out and "_NET_WM_STATE_FULLSCREEN" not in out:
+                cleared = True
+                break
+            time.sleep(0.4)
+        st, s_pin = await_state(lambda: xprop_state_pid(env, editor.pid), "_NET_WM_STATE_ABOVE", timeout=12)
+        time.sleep(9.0)  # remainder of the post-it exit and the DF round trip
+        deadline = time.monotonic() + 16
+        final_state = ""
+        while time.monotonic() < deadline:
+            probe_done = False
+            try:
+                probe_done = "settle DONE" in open(elog.name, encoding="utf-8", errors="replace").read()
+            except OSError:
+                pass
+            out = xprop_state_pid(env, editor.pid) or ""
+            if probe_done and "_NET_WM_STATE" in out and "_NET_WM_STATE_FULLSCREEN" not in out \
+                    and "_NET_WM_STATE_ABOVE" not in out:
+                final_state = out
+                break
+            time.sleep(0.5)
+        geo_final = geometry_pid(env, editor.pid)
+        editor.terminate()
+        try:
+            editor.wait(4)
+        except subprocess.TimeoutExpired:
+            editor.kill()
+            editor.wait()
+        geo_same = geo_initial is not None and geo_final is not None and \
+            abs(geo_initial[0] - geo_final[0]) <= 4 and abs(geo_initial[1] - geo_final[1]) <= 4
+        check("x11 settle: fullscreen/post-it/DF round trip ends windowed, unpinned, geometry restored",
+              s_full and cleared and s_pin and bool(final_state) and geo_same,
+              f"full={s_full} cleared={cleared} pin={s_pin} final={'yes' if final_state else 'no'} geo {geo_initial}->{geo_final}")
+
+        editor, elog = run_editor(env, "rapid", root, probe)
+        editors.append(editor)
+        # inside the rapidly entered distraction-free BOTH flags must hold even
+        # though the post-it exit landed a blink earlier
+        deadline = time.monotonic() + 9
+        both = False
+        while time.monotonic() < deadline:
+            out = xprop_state_pid(env, editor.pid) or ""
+            if "_NET_WM_STATE_FULLSCREEN" in out and "_NET_WM_STATE_ABOVE" in out:
+                both = True
+                break
+            time.sleep(0.4)
+        deadline = time.monotonic() + 14
+        clean = ""
+        while time.monotonic() < deadline:
+            probe_done = False
+            try:
+                probe_done = "rapid DONE" in open(elog.name, encoding="utf-8", errors="replace").read()
+            except OSError:
+                pass
+            out = xprop_state_pid(env, editor.pid) or ""
+            if probe_done and "_NET_WM_STATE" in out and "_NET_WM_STATE_FULLSCREEN" not in out \
+                    and "_NET_WM_STATE_ABOVE" not in out:
+                clean = out
+                break
+            time.sleep(0.5)
+        editor.terminate()
+        try:
+            editor.wait(4)
+        except subprocess.TimeoutExpired:
+            editor.kill()
+            editor.wait()
+        check("x11 rapid: distraction-free right after post-it keeps both flags inside, clean windowed exit",
+              both and bool(clean), f"both={both} clean={'yes' if clean else 'no'}")
     finally:
         # X11 reflection runs while the compositor is still alive: pinned
         # externally through the EWMH client message — exactly what the window
@@ -479,32 +675,33 @@ def scenario_x11(root, env, probe, pinbin):
         # The probe opens the menu on its own in-editor clock, so the external
         # pin must land well before that: start early and keep retrying.
         time.sleep(1.2)
-        active = subprocess.run(["xprop", "-root", "_NET_ACTIVE_WINDOW"], env=env,
-                                capture_output=True, text=True, timeout=5).stdout
-        m = re.search(r"window id # (0x[0-9a-fA-F]+)", active)
         pinned = ""
-        if m and m.group(1) != "0x0":
-            wid = m.group(1)
-            # KWin honors the external client message reliably only once the
-            # window has been genuinely activated in its focus chain — exactly
-            # what a user clicking the window manager's own menu causes. The
-            # activation plus repeated attempts mirror that real interaction.
-            subprocess.run(["xdotool", "windowactivate", str(int(wid, 16))], env=env,
-                           capture_output=True, timeout=5)
-            pin_deadline = time.monotonic() + 8
-            while time.monotonic() < pin_deadline:
-                subprocess.run([str(pinbin), wid], env=env, capture_output=True, timeout=5)
-                time.sleep(0.6)
-                state = xprop_state(env) or ""
-                if "_NET_WM_STATE_ABOVE" in state:
-                    pinned = state
-                    break
-        # the probe then opens the menu, reads CHECKED and clicks once
+        # The compositor pins the window itself through its stock scripting —
+        # the same backend as the window manager's own menu, immune to the
+        # activation lottery of foreign EWMH client messages.
+        pinscript = kwin_pin_script(root, "vm-reflect")
+        pin_deadline = time.monotonic() + 10
+        attempts = 0
+        while time.monotonic() < pin_deadline:
+            attempts += 1
+            kwin_pin_apply(env, pinscript, "vmpinreflect%d" % attempts)
+            time.sleep(1.0)
+            state = xprop_state_pid(env, editor.pid, "vm-reflect") or ""
+            if "_NET_WM_STATE_ABOVE" in state:
+                pinned = state
+                break
+        # the probe then opens the menu, reads CHECKED and clicks once — the
+        # unpin is measured on the pid-bound window, never before the probe's
+        # own CHECKED ack line exists in its log
         deadline = time.monotonic() + 18
         unpinned = ""
         while time.monotonic() < deadline:
-            state = xprop_state(env) or ""
-            if pinned and "_NET_WM_STATE_ABOVE" not in state:
+            try:
+                acked = "CHECKED=1" in open(elog.name, encoding="utf-8", errors="replace").read()
+            except OSError:
+                acked = False
+            state = xprop_state_pid(env, editor.pid, "vm-reflect") or ""
+            if pinned and acked and "_NET_WM_STATE_ABOVE" not in state:
                 unpinned = state
                 break
             time.sleep(0.6)
@@ -573,18 +770,21 @@ def scenario_wayland(root, env, probe):
     def drain():
         pass
 
-    def poll(stage=None):
+    def poll(stage=None, pid=None):
         kwin_observe(wl, script, str(time.monotonic_ns() % 100000))
         time.sleep(0.6)
         drain()
-        tag = "[vm-%s]" % stage if stage else None
+        # Windows are told apart by the PID of the editor process — immune to
+        # surface re-creation, byte-identical captions of twin stages and any
+        # title rewriting; a caption tag would prove the wrong window.
+        needle = "pid=%d " % pid if pid else None
         for line in reversed(observer_output):
             # KWin script print() arrives prefixed (qml/js debug category).
             marker = line.find("VMOBS ")
             if marker < 0:
                 continue
-            if tag is not None and tag not in line:
-                continue  # stale measurement of the previous stage's window
+            if needle is not None and needle not in line:
+                continue  # a different editor of this same private session
             return line[marker:]
         return None
 
@@ -614,7 +814,7 @@ def scenario_wayland(root, env, probe):
         # or a settings write. X11 keeps the native _NET_WM_STATE_ABOVE path.
         editor, elog = run_editor(wle, "baseline", root, probe)
         editors.append(editor)
-        state, matched = await_state(lambda: poll("baseline"), "VMOBS")
+        state, matched = await_state(lambda: poll("baseline", editor.pid), "VMOBS")
         editor.terminate()
         try:
             editor.wait(4)
@@ -630,7 +830,13 @@ def scenario_wayland(root, env, probe):
                               ("distractionfree", "fullScreen=true")):
             editor, elog = run_editor(wle, stage, root, probe)
             editors.append(editor)
-            state, matched = await_state(lambda: poll(stage), needle)
+            state, matched = await_state(lambda: poll(stage, editor.pid), needle)
+            pin_inside = False
+            if stage == "distractionfree":
+                # Fullscreen matches first — the pin arrives on the compositor
+                # a moment later through the serialized driver, so it needs
+                # its own wait instead of reusing the fullscreen-matched line.
+                _st2, pin_inside = await_state(lambda: poll(stage, editor.pid), "keepAbove=true", timeout=10)
             editor.terminate()
             try:
                 editor.wait(4)
@@ -647,16 +853,16 @@ def scenario_wayland(root, env, probe):
                 drain()
                 tail = "".join(observer_output[-8:])[:400]
                 print("  compositor output tail:", tail, flush=True)
-            if stage == "distractionfree" and state is not None:
+            if stage == "distractionfree":
                 check("wayland distractionfree: keep-above through the KWin runner integration",
-                      "keepAbove=true" in state)
+                      pin_inside)
 
         # One user click pins, the repeated click removes the pin again.
         editor, elog = run_editor(wle, "alwaystoggle", root, probe)
         editors.append(editor)
-        state, matched = await_state(lambda: poll("alwaystoggle"), "keepAbove=true")
+        state, matched = await_state(lambda: poll("alwaystoggle", editor.pid), "keepAbove=true")
         mid = matched
-        state2, matched2 = await_state(lambda: poll("alwaystoggle"), "keepAbove=false", timeout=18)
+        state2, matched2 = await_state(lambda: poll("alwaystoggle", editor.pid), "keepAbove=false", timeout=18)
         editor.terminate()
         try:
             editor.wait(4)
@@ -678,8 +884,8 @@ def scenario_wayland(root, env, probe):
             env=wl, capture_output=True, text=True, timeout=8)
         subprocess.run(["qdbus", "org.kde.KWin", "/Scripting", "org.kde.kwin.Scripting.start"],
                        env=wl, capture_output=True, text=True, timeout=8)
-        state, matched = await_state(lambda: poll("reflect"), "keepAbove=true")
-        state2, matched2 = await_state(lambda: poll("reflect"), "keepAbove=false", timeout=20)
+        state, matched = await_state(lambda: poll("reflect", editor.pid), "keepAbove=true")
+        state2, matched2 = await_state(lambda: poll("reflect", editor.pid), "keepAbove=false", timeout=20)
         editor.terminate()
         try:
             editor.wait(4)
@@ -700,9 +906,9 @@ def scenario_wayland(root, env, probe):
         editor, elog = run_editor(wle, "pinpair", root, probe)
         editors.append(editor)
         time.sleep(4)   # the pair fires inside the probe at ~1s of its clock
-        state, pair_off = await_state(lambda: poll("pinpair"), "keepAbove=false")
+        state, pair_off = await_state(lambda: poll("pinpair", editor.pid), "keepAbove=false")
         time.sleep(5.5) # the third single click at +5s
-        state, third_on = await_state(lambda: poll("pinpair"), "keepAbove=true", timeout=16)
+        state, third_on = await_state(lambda: poll("pinpair", editor.pid), "keepAbove=true", timeout=16)
         editor.terminate()
         try:
             editor.wait(4)
@@ -716,23 +922,42 @@ def scenario_wayland(root, env, probe):
         # pinned by the compositor itself before the mode, still pinned inside
         # and after leaving — the restoration is an absolute target, never a
         # blind toggle and never the Qt flag.
-        pinscript = root / "vm-pinmode.js"
-        pinscript.write_text(
-            "(function(){var cs=workspace.clientList?workspace.clientList():workspace.windowList();"
-            "for(var i=0;i<cs.length;i++){var c=cs[i];"
-            "if(c.caption.indexOf('[vm-pinmode]')>=0){c.keepAbove=true;print('VMPIN pinned '+c.caption);}}})();\n")
+        pinscript = kwin_pin_script(root, "vm-pinmode")
         editor, elog = run_editor(wle, "pinmode", root, probe)
         editors.append(editor)
         time.sleep(1.2)
-        subprocess.run(["qdbus", "org.kde.KWin", "/Scripting", "org.kde.kwin.Scripting.loadScript",
-                        str(pinscript), "vmpinmode"], env=wl, capture_output=True, timeout=8)
-        subprocess.run(["qdbus", "org.kde.KWin", "/Scripting", "org.kde.kwin.Scripting.start"],
-                       env=wl, capture_output=True, timeout=8)
-        state, pre = await_state(lambda: poll("pinmode"), "keepAbove=true")
-        time.sleep(3.5)  # probe enters post-it at ~4s of its clock
-        state, inside = await_state(lambda: poll("pinmode"), "keepAbove=true")
-        time.sleep(9)    # probe leaves it again at ~12s
-        state, after = await_state(lambda: poll("pinmode"), "keepAbove=true", timeout=14)
+        # The one-shot pin script is re-armed until the compositor truth shows
+        # the pin: fired before the window exists it would pin nothing at all.
+        pre = False
+        pin_deadline = time.monotonic() + 10
+        while time.monotonic() < pin_deadline:
+            subprocess.run(["qdbus", "org.kde.KWin", "/Scripting", "org.kde.kwin.Scripting.loadScript",
+                            str(pinscript), "vmpinmode%d" % int(time.monotonic() * 10)], env=wl, capture_output=True, timeout=8)
+            subprocess.run(["qdbus", "org.kde.KWin", "/Scripting", "org.kde.kwin.Scripting.start"],
+                           env=wl, capture_output=True, timeout=8)
+            state, pre = await_state(lambda: poll("pinmode", editor.pid), "keepAbove=true", timeout=3)
+            if pre:
+                break
+            time.sleep(0.8)
+        # READY/ACK: the probe holds its entry until the confirmed pin.
+        if pre:
+            (root / "ack-pinmode-wl").write_text("pinned")
+        def wait_line(path, needle, timeout):
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                try:
+                    if needle in open(path, encoding="utf-8", errors="replace").read():
+                        return True
+                except OSError:
+                    pass
+                time.sleep(0.3)
+            return False
+        entered = wait_line(elog.name, "pinmode ENTERED", 14)
+        time.sleep(2.0)
+        state, inside = await_state(lambda: poll("pinmode", editor.pid), "keepAbove=true", timeout=6)
+        exited = wait_line(elog.name, "pinmode EXITED", 16)
+        time.sleep(3.5)  # the restore convergence runs its course
+        state, after = await_state(lambda: poll("pinmode", editor.pid), "keepAbove=true", timeout=6)
         editor.terminate()
         try:
             editor.wait(4)
@@ -740,7 +965,8 @@ def scenario_wayland(root, env, probe):
             editor.kill()
             editor.wait()
         check("wayland pinmode: external pin true before / inside / after post-it",
-              pre and inside and after, f"pre={pre} inside={inside} after={after}")
+              entered and exited and pre and inside and after,
+              f"entered={entered} exited={exited} pre={pre} inside={inside} after={after}")
 
         # Distraction-free margins at the real Scintilla of the active view.
         editor, elog = run_editor(wle, "margins", root, probe)
@@ -764,6 +990,82 @@ def scenario_wayland(root, env, probe):
         exact = base_m and rest_m and base_m[0] == rest_m[0] and base_m[1] == rest_m[1]
         check("wayland margins: distraction padding near width/4 both sides, restored exactly",
               bool(wide) and bool(exact), f"baseline={base_m} inside={in_m} restored={rest_m}")
+
+        # --- settled and rapid round trips, measured in the compositor truth ---
+        editor, elog = run_editor(wle, "settle", root, probe)
+        editors.append(editor)
+        geo_initial = None
+        ref_deadline = time.monotonic() + 3
+        while time.monotonic() < ref_deadline:
+            line = poll("settle", editor.pid) or ""
+            m_geo = re.search(r"w=(\d+) h=(\d+)", line)
+            if m_geo and "fullScreen=false" in line:
+                geo_initial = (int(m_geo.group(1)), int(m_geo.group(2)))
+                break
+            time.sleep(0.3)
+        st, s_full = await_state(lambda: poll("settle", editor.pid), "fullScreen=true", timeout=14)
+        st, s_norm = await_state(lambda: poll("settle", editor.pid), "fullScreen=false", timeout=14)
+        st, s_pin = await_state(lambda: poll("settle", editor.pid), "keepAbove=true", timeout=14)
+        deadline = time.monotonic() + 22
+        final_line = ""
+        while time.monotonic() < deadline:
+            probe_done = False
+            try:
+                probe_done = "settle DONE" in open(elog.name, encoding="utf-8", errors="replace").read()
+            except OSError:
+                pass
+            line = poll("settle", editor.pid) or ""
+            if probe_done and "fullScreen=false" in line and "keepAbove=false" in line:
+                final_line = line
+                break
+            time.sleep(0.5)
+        geo_final = None
+        m_geo = re.search(r"w=(\d+) h=(\d+)", final_line)
+        if m_geo:
+            geo_final = (int(m_geo.group(1)), int(m_geo.group(2)))
+        editor.terminate()
+        try:
+            editor.wait(4)
+        except subprocess.TimeoutExpired:
+            editor.kill()
+            editor.wait()
+        geo_same = geo_initial is not None and geo_final is not None and \
+            abs(geo_initial[0] - geo_final[0]) <= 4 and abs(geo_initial[1] - geo_final[1]) <= 4
+        check("wayland settle: fullscreen/post-it/DF round trip ends windowed, unpinned, geometry restored",
+              s_full and s_norm and s_pin and bool(final_line) and geo_same,
+              f"full={s_full} norm={s_norm} pin={s_pin} final={'yes' if final_line else 'no'} geo {geo_initial}->{geo_final}")
+
+        editor, elog = run_editor(wle, "rapid", root, probe)
+        editors.append(editor)
+        deadline = time.monotonic() + 10
+        both = False
+        while time.monotonic() < deadline:
+            line = poll("rapid", editor.pid) or ""
+            if "fullScreen=true" in line and "keepAbove=true" in line:
+                both = True
+                break
+            time.sleep(0.4)
+        deadline = time.monotonic() + 16
+        clean = ""
+        while time.monotonic() < deadline:
+            probe_done = False
+            try:
+                probe_done = "rapid DONE" in open(elog.name, encoding="utf-8", errors="replace").read()
+            except OSError:
+                pass
+            line = poll("rapid", editor.pid) or ""
+            if probe_done and "fullScreen=false" in line and "keepAbove=false" in line:
+                clean = line
+                break
+            time.sleep(0.5)
+        editor.terminate()
+        try:
+            editor.wait(4)
+        except subprocess.TimeoutExpired:
+            editor.kill()
+            editor.wait()
+        check("wayland rapid: distraction-free right after post-it keeps both flags inside, clean windowed exit",
+              both and bool(clean), f"both={both} clean={'yes' if clean else 'no'}")
 
         # No session bus at all: the click must not leave a misleading checked
         # menu item — without the backend nothing can be pinned and the visual
@@ -845,15 +1147,15 @@ def scenario_wayland_nested(root, env, probe):
         reader_thread = threading.Thread(target=reader, daemon=True)
         reader_thread.start()
 
-        def poll(stage=None):
+        def poll(stage=None, pid=None):
             kwin_observe(wl, script, str(time.monotonic_ns() % 100000))
             time.sleep(0.6)
-            tag = "[vm-%s]" % stage if stage else None
+            needle = "pid=%d " % pid if pid else None
             for line in reversed(observer_output):
                 marker = line.find("VMOBS ")
                 if marker < 0:
                     continue
-                if tag is not None and tag not in line:
+                if needle is not None and needle not in line:
                     continue
                 return line[marker:]
             return None
@@ -875,19 +1177,19 @@ def scenario_wayland_nested(root, env, probe):
         activate_editor(host, "KWin")
         time.sleep(0.5)
         xtst_press(disp, "F11")
-        state, entered = await_state(lambda: poll("physical"), "fullScreen=true", timeout=14)
+        state, entered = await_state(lambda: poll("physical", editor.pid), "fullScreen=true", timeout=14)
         check("wayland physical F11: fullscreen entered through real key input", entered,
               (state or "no observer line")[:110])
         xtst_press(disp, "F11")
-        state, exited = await_state(lambda: poll("physical"), "fullScreen=false", timeout=14)
+        state, exited = await_state(lambda: poll("physical", editor.pid), "fullScreen=false", timeout=14)
         check("wayland physical F11 again: fullscreen exited with the menu hidden", exited,
               (state or "no observer line")[:110])
         xtst_press(disp, "F12")
-        state, pinned = await_state(lambda: poll("physical"), "keepAbove=true", timeout=14)
+        state, pinned = await_state(lambda: poll("physical", editor.pid), "keepAbove=true", timeout=14)
         check("wayland physical F12: post-it entered and pinned through real key input", pinned,
               (state or "no observer line")[:110])
         xtst_press(disp, "F12")
-        state, unpinned = await_state(lambda: poll("physical"), "keepAbove=false", timeout=16)
+        state, unpinned = await_state(lambda: poll("physical", editor.pid), "keepAbove=false", timeout=16)
         check("wayland physical F12 again: post-it left and pin restored", unpinned,
               (state or "no observer line")[:110])
         editor.terminate()
@@ -963,11 +1265,9 @@ def main():
         pinbin = root / "vm-x11-pin"
         subprocess.run(["c++", "-std=c++17", "-O2", "-o", str(pinbin),
                         str(preview / "tests/vm-x11-pin.c"), "-lxcb"], env=env, check=True)
-        if not os.environ.get("VM_ONLY_WAYLAND"):
-            scenario_x11(root, env, probe, pinbin)
-        if not os.environ.get("VM_ONLY_X11"):
-            scenario_wayland(root, env, probe)
-            scenario_wayland_nested(root, env, probe)
+        scenario_x11(root, env, probe, pinbin)
+        scenario_wayland(root, env, probe)
+        scenario_wayland_nested(root, env, probe)
     if failures:
         print("FAIL view-modes-compositor:", failures, flush=True)
         return 1
