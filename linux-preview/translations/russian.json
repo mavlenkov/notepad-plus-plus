@@ -122,5 +122,6 @@
   "project.confirm-overwrite-message": "%1 уже существует.\nЗаменить его?",
   "project.confirm-overwrite-overwrite": "Перезаписать",
   "project.confirm-overwrite-cancel": "Отмена",
+  "view.instance-launch-failed": "Не удалось запустить новый экземпляр редактора.",
   "viewmodes.restore-tooltip": "Восстановить обычный вид"
 }

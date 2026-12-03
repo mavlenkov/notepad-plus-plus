@@ -4,11 +4,11 @@
 
 | Счётчик | Единиц |
 | --- | ---: |
-| есть ссылка в тесте (не доказательство поведения) | 255 |
+| есть ссылка в тесте (не доказательство поведения) | 261 |
 | ссылка в логике порта, тест не именует | 86 |
 | динамическое семейство | 0 |
 | согласованное отложенное поведение первого выпуска | 2 |
-| пробел: нет обработчика | 26 |
+| пробел: нет обработчика | 20 |
 | **всего** | **369** |
 
 «Есть ссылка в тесте» — текстовое совпадение id в сценарном тесте: связь, а не доказательство поведения. Структурные проверки присутствия/порядка (toolbar.cpp) и сама эта сверка из доказательств исключены. Настоящие пользовательские проверки по группам — в разделе «Поведенческие доказательства по группам» ниже.
@@ -33,7 +33,7 @@
 | IDM_CONFUPDATERPROXY | &? | Set Updater Proxy... | настройка proxy встроенного обновлятора — отложена вместе с WinGUp |
 | IDM_UPDATE_NPP | &? | Update Notepad++ | встроенная проверка обновлений WinGUp отложена решением пользователя; согласованный путь — установка нового пакета в тот же префикс (tests/upgrade.py) |
 
-## Открытые пробелы без обработчика (29 команд, семейства учтены выше)
+## Открытые пробелы без обработчика (23 команд, семейства учтены выше)
 
 | Команда | Меню | Строка ресурса | Сочетание по умолчанию |
 | --- | --- | --- | --- |
@@ -55,12 +55,6 @@
 | IDM_SEARCH_CHANGED_PREV | &Search › Change History | Go to Previous Change |  |
 | IDM_VIEW_DOC_MAP | &View | &Document Map |  |
 | IDM_VIEW_FUNC_LIST | &View | Function &List |  |
-| IDM_VIEW_LOAD_IN_NEW_INSTANCE | &View › &Move/Clone Current Document | &Open in New Instance |  |
-| IDM_VIEW_GOTO_NEW_INSTANCE | &View › &Move/Clone Current Document | Mo&ve to New Instance |  |
-| IDM_VIEW_IN_CHROME | &View › &View Current File in | &Chrome |  |
-| IDM_VIEW_IN_EDGE | &View › &View Current File in | &Edge |  |
-| IDM_VIEW_IN_FIREFOX | &View › &View Current File in | &Firefox |  |
-| IDM_VIEW_IN_IE | &View › &View Current File in | &IE |  |
 | IDM_SETTING_EDITCONTEXTMENU | Se&ttings | Edit Popup ContextMenu |  |
 | IDM_SETTING_SHORTCUT_MAPPER | Se&ttings | Shortcut Mapper... |  |
 | IDM_LANGSTYLE_CONFIG_DLG | Se&ttings | Style Configurator... |  |

@@ -758,6 +758,10 @@ public:
 	void finishStartup();
 	bool startSession(bool bypass, bool demo, bool monitorOnOpen);
 	void loadSessionFile(const QString &path);
+	// Command line handoff of the instance transfer commands: the document
+	// they traveled with and its explicitly chosen language.
+	DocumentPage *currentDocumentPublic() const { return currentDocument(); }
+	void setDocumentLanguagePublic(DocumentPage *page, int id) { setDocumentLanguage(page, id, true); }
 	void loadPlugins();
 	QMenu *pluginsMenuFor(const QString &path);
 	intptr_t pluginScintilla(unsigned int message, uintptr_t wParam, intptr_t lParam);
@@ -1008,6 +1012,8 @@ private:
 	void openContainingFolder(int command);
 	bool mayClose(DocumentPage *page, CloseChoice *remaining = nullptr);
 	void closeGroup(int command);
+	void openInNewInstance(bool move);
+	void viewInBrowser(int id);
 	void closePages(const QList<DocumentPage *> &targets, bool allOrCancel);
 	void reloadFile();
 	bool reloadDocument(DocumentPage *page, const NppFileStatus::Observation &disk, ReloadMode mode, const void *prepared = nullptr, std::optional<int> requested = std::nullopt);
@@ -2697,6 +2703,11 @@ void PreviewWindow::updateSaveActions()
 			if ((dirty = page->isDirty()))
 				break;
 	_saveAllAction->setEnabled(dirty);
+	// The dirty/untitled boundaries of the instance-transfer and browser
+	// commands live in updateReadOnlyActions; a save-point flip is exactly
+	// the moment they can change (Notepad_plus.cpp checkDocState).
+	if (current)
+		updateReadOnlyActions(const_cast<DocumentPage *>(current));
 }
 
 QWidget *PreviewWindow::multiEditingPage(QWidget *parent)
@@ -3143,6 +3154,94 @@ void PreviewWindow::renameDocument()
 	updateActiveInfo(page);
 	_retirePrevious = true;
 	periodicSnapshot();
+}
+
+void PreviewWindow::openInNewInstance(bool move)
+{
+	auto *page = currentDocument();
+	// The walls of Notepad_plus.cpp:2826-2827, re-checked at execution time:
+	// a dirty, untitled or inaccessible buffer never reaches this command —
+	// the document on disk IS the confirmed saved version, so closing the
+	// tab here afterwards cannot lose a single unsaved byte by construction.
+	if (!page || page->doc->source != Source::File || page->isDirty() || page->doc->unavailable)
+		return;
+	const QString path = page->doc->path;
+	// docOpenInNewInstance (Notepad_plus.cpp:5119): the quoted file first,
+	// then -multiInst -nosession, the language unless it is a UDL (the port
+	// has no user-defined languages at all), and the 1-based line/column.
+	QStringList args{path, QStringLiteral("-multiInst"), QStringLiteral("-nosession")};
+	const QString lang = Languages::internalName(page->doc->language);
+	if (!lang.isEmpty())
+		args.append(QStringLiteral("-l") + lang);
+	const auto caret = page->send(SCI_GETCURRENTPOS);
+	args.append(QStringLiteral("-n") + QString::number(page->send(SCI_LINEFROMPOSITION, caret) + 1));
+	args.append(QStringLiteral("-c") + QString::number(page->send(SCI_GETCOLUMN, caret) + 1));
+	// The real installed launcher of this very build — never a test double:
+	// the path of the running binary itself, started as an independent
+	// process with no shell in between, so any Unicode or spacing of the
+	// document path travels as exactly one argument.
+	qint64 pid = 0;
+	if (!QProcess::startDetached(QCoreApplication::applicationFilePath(), args, QString(), &pid) || pid <= 0)
+	{
+		showFileError(NppUiLanguage::commandCaption(move ? IDM_VIEW_GOTO_NEW_INSTANCE : IDM_VIEW_LOAD_IN_NEW_INSTANCE),
+			NppUiLanguage::port("view.instance-launch-failed"), path);
+		return;
+	}
+	if (!move)
+		return;
+	// TransferMove of the original: the document leaves this window once the
+	// second process is running; the last document takes the window with it.
+	if (allPages().size() <= 1)
+	{
+		close();
+		return;
+	}
+	const int index = _tabs->indexOf(page);
+	if (index >= 0)
+		closeTab(index);
+}
+
+void PreviewWindow::viewInBrowser(int id)
+{
+	auto *page = currentDocument();
+	// The original silently does nothing for an untitled buffer and opens
+	// the file exactly as it exists on disk — unsaved edits are not exported.
+	if (!page || page->doc->source != Source::File)
+		return;
+	// The concrete registered program of each command, never the default
+	// browser: on Linux the registration means the executable of that
+	// product being present, exactly like the App Paths registry entry the
+	// original looks up. IE has no Linux installation at all — there the
+	// original's own localized "cannot be found" box is the honest behavior.
+	QStringList candidates;
+	if (id == IDM_VIEW_IN_FIREFOX)
+		candidates = {QStringLiteral("firefox")};
+	else if (id == IDM_VIEW_IN_CHROME)
+		candidates = {QStringLiteral("google-chrome"), QStringLiteral("google-chrome-stable"),
+			QStringLiteral("chromium"), QStringLiteral("chromium-browser")};
+	else if (id == IDM_VIEW_IN_EDGE)
+		candidates = {QStringLiteral("microsoft-edge"), QStringLiteral("microsoft-edge-stable")};
+	QString program;
+	for (const auto &candidate : candidates)
+	{
+		program = QStandardPaths::findExecutable(candidate);
+		if (!program.isEmpty())
+			break;
+	}
+	if (!program.isEmpty())
+	{
+		// One single argument, no shell: spaces, quotes, Unicode or a hash in
+		// the path cannot split or reinterpret it, and an absolute path never
+		// parses as an option no matter what the file is called.
+		if (QProcess::startDetached(program, {page->doc->path}))
+			return;
+	}
+	QMessageBox dialog(QMessageBox::Information,
+		NppUiLanguage::message("ViewInBrowser", "title", QStringLiteral("View Current File in Browser")),
+		NppUiLanguage::message("ViewInBrowser", "message", QStringLiteral("Application cannot be found in your system.")),
+		QMessageBox::Ok, this);
+	dialog.setOption(QMessageBox::Option::DontUseNativeDialog);
+	dialog.exec();
 }
 
 void PreviewWindow::openContainingFolder(int command)
@@ -4234,6 +4333,17 @@ void PreviewWindow::updateReadOnlyActions(DocumentPage *page)
 	_menus.command(IDM_EDIT_TOGGLESYSTEMREADONLY)->setChecked(available && page->doc->diskReadOnly);
 	for (int id : {IDM_VIEW_GOTO_ANOTHER_VIEW, IDM_VIEW_CLONE_TO_ANOTHER_VIEW, IDM_EDIT_COLUMNMODE})
 		_menus.command(id)->setEnabled(available);
+	// Notepad_plus.cpp:2826-2827 verbatim: both instance commands are off for
+	// a dirty, untitled or inaccessible buffer — a clean named document only,
+	// so closing it here can never lose a single unsaved byte.
+	const bool transferable = available && !page->isDirty() && page->doc->source == Source::File;
+	for (int id : {IDM_VIEW_GOTO_NEW_INSTANCE, IDM_VIEW_LOAD_IN_NEW_INSTANCE})
+		_menus.command(id)->setEnabled(transferable);
+	// The browser commands open the file as it exists on disk; the original
+	// enables them whenever the file exists there, unsaved edits or not.
+	const bool onDisk = page->doc->source == Source::File && QFileInfo::exists(page->doc->path);
+	for (int id : {IDM_VIEW_IN_FIREFOX, IDM_VIEW_IN_CHROME, IDM_VIEW_IN_EDGE, IDM_VIEW_IN_IE})
+		_menus.command(id)->setEnabled(onDisk);
 	for (int id : NppEdit::commandIds)
 		_menus.command(id)->setEnabled(writable);
 	for (int id : NppLineSort::commandIds)
@@ -5982,6 +6092,11 @@ void PreviewWindow::addTabMenu()
 		});
 	onCommand(IDM_VIEW_GOTO_ANOTHER_VIEW, [this] { transferPage(currentDocument(), false); });
 	onCommand(IDM_VIEW_CLONE_TO_ANOTHER_VIEW, [this] { transferPage(currentDocument(), true); });
+	// docOpenInNewInstance of the original: GOTO moves the document, LOAD only opens it.
+	onCommand(IDM_VIEW_GOTO_NEW_INSTANCE, [this] { openInNewInstance(true); });
+	onCommand(IDM_VIEW_LOAD_IN_NEW_INSTANCE, [this] { openInNewInstance(false); });
+	for (int id : {IDM_VIEW_IN_FIREFOX, IDM_VIEW_IN_CHROME, IDM_VIEW_IN_EDGE, IDM_VIEW_IN_IE})
+		onCommand(id, [this, id] { viewInBrowser(id); });
 	onCommand(IDM_VIEW_SWITCHTO_OTHER_VIEW, [this] {
 		auto *other = otherView(_tabs);
 		auto *focus = QApplication::focusWidget();
@@ -6242,6 +6357,8 @@ extern "C" int open_window(int argc, char **argv, TrackEdit track, EditorGone ed
 	PreviewWindow window(track, editorGone, forget, exportSpellings, load, restore, save, search, matches, stats, sort, fileLoader);
 	QStringList paths;
 	bool parseOptions = true, demo = false, noSession = false, openSession = false, monitor = false, foldersAsWorkspace = false;
+	QString cmdlineLang;
+	int cmdlineLine = 0, cmdlineColumn = 0, cmdlineX = -1, cmdlineY = -1;
 	for (const auto &arg : app.arguments().mid(1))
 	{
 		if (parseOptions && arg == "--")
@@ -6256,6 +6373,22 @@ extern "C" int open_window(int argc, char **argv, TrackEdit track, EditorGone ed
 			foldersAsWorkspace = true;
 		else if (parseOptions && arg == "-monitor")
 			monitor = true;
+		else if (parseOptions && arg == "-multiInst")
+		{
+			// Accepted for the original's command line compatibility: the port
+			// has no single-instance handoff to opt out of — every process is
+			// already independent, which is exactly what -multiInst asks for.
+		}
+		else if (parseOptions && arg.startsWith("-l") && arg.size() > 2)
+			cmdlineLang = arg.mid(2);
+		else if (parseOptions && arg.startsWith("-n") && arg.size() > 2)
+			cmdlineLine = arg.mid(2).toInt();
+		else if (parseOptions && arg.startsWith("-c") && arg.size() > 2)
+			cmdlineColumn = arg.mid(2).toInt();
+		else if (parseOptions && arg.startsWith("-x") && arg.size() > 2)
+			cmdlineX = arg.mid(2).toInt();
+		else if (parseOptions && arg.startsWith("-y") && arg.size() > 2)
+			cmdlineY = arg.mid(2).toInt();
 		else
 			paths.append(arg);
 	}
@@ -6270,6 +6403,50 @@ extern "C" int open_window(int argc, char **argv, TrackEdit track, EditorGone ed
 	}
 	else
 		window.openPaths(paths, monitor);
+	// The original's instance handoff options, applied to the document they
+	// traveled with: the explicitly chosen language (overriding detection),
+	// then the exact 1-based line and column the caret came from.
+	if (!cmdlineLang.isEmpty())
+		if (auto *page = window.currentDocumentPublic())
+		{
+			const auto needle = cmdlineLang.toUtf8();
+			for (int command : Languages::commands())
+				if (Languages::internalName(command).toUtf8() == needle)
+				{
+					window.setDocumentLanguagePublic(page, command);
+					break;
+				}
+		}
+	if (cmdlineLine > 0 || cmdlineColumn > 0)
+	{
+		// Documents load through the asynchronous file loader: at this point
+		// the freshly opened file may still be empty, so the original's caret
+		// handoff is applied once the event loop has settled the load —
+		// re-applied convergently, the same caret arrives at the same spot.
+		PreviewWindow *target = &window;
+		auto applyCaret = [target, cmdlineLine, cmdlineColumn] {
+			auto *page = target->currentDocumentPublic();
+			if (!page)
+				return;
+			const auto line = static_cast<sptr_t>(qMax(0, cmdlineLine - 1));
+			sptr_t pos = 0;
+			if (cmdlineColumn > 0)
+				pos = page->send(SCI_FINDCOLUMN, static_cast<uptr_t>(line), static_cast<sptr_t>(cmdlineColumn - 1));
+			else
+				pos = page->send(SCI_POSITIONFROMLINE, static_cast<uptr_t>(line));
+			page->send(SCI_SETSEL, static_cast<uptr_t>(pos), static_cast<sptr_t>(pos));
+			page->send(SCI_ENSUREVISIBLE, static_cast<uptr_t>(line));
+			page->send(SCI_SCROLLCARET);
+		};
+		applyCaret();
+		QTimer::singleShot(150, target, applyCaret);
+		QTimer::singleShot(600, target, applyCaret);
+	}
+	if (cmdlineX >= 0 || cmdlineY >= 0)
+	{
+		const auto frame = window.frameGeometry();
+		window.move(cmdlineX >= 0 ? cmdlineX : frame.x(), cmdlineY >= 0 ? cmdlineY : frame.y());
+	}
 	if (!demo)
 		window.finishStartup();
 	const auto snapshot = qEnvironmentVariable("NPP_PREVIEW_SNAPSHOT");
