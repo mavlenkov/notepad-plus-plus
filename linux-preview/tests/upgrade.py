@@ -49,10 +49,19 @@ def sha256(data):
 
 
 def verify_pair(tarball):
+    """Strict verification for artifacts the caller explicitly chose: a missing
+    sidecar means the publication never completed (or is still in flight) and a
+    checksum mismatch means corrupted bytes — both reject the path with the
+    reason spelled out instead of silently falling back to another artifact."""
     checksum = Path(str(tarball) + ".sha256")
-    assert checksum.exists(), f"checksum file next to {tarball.name}"
-    subprocess.run(["sha256sum", "-c", checksum.name], cwd=checksum.parent,
-                   check=True, stdout=subprocess.DEVNULL)
+    assert checksum.exists(), \
+        f"no checksum next to {tarball.name}: the publication of this artifact was interrupted " \
+        f"or is still in progress — it is not a deliverable pair; finish or remove it first"
+    result = subprocess.run(["sha256sum", "-c", checksum.name], cwd=checksum.parent,
+                            capture_output=True)
+    assert result.returncode == 0, \
+        f"checksum mismatch for explicitly selected {tarball.name}: " \
+        f"{result.stderr.decode(errors='replace').strip()}"
 
 
 def delivered(tarball):

@@ -39,6 +39,14 @@ def verify_pair(tarball):
     return digest
 
 
+def delivered(tarball):
+    """A published artifact is the complete pair: the archive is hard-linked into
+    its final name only when fully written and the checksum strictly after it,
+    so an archive without its checksum is a build still in progress (or an
+    interrupted one) — not yet delivered. See packaging/publish-package.sh."""
+    return tarball.exists() and Path(str(tarball) + ".sha256").exists()
+
+
 def describe_head():
     out = subprocess.run(["git", "describe", "--tags", "--always"],
                          cwd=preview.parent, check=True, capture_output=True, text=True)
@@ -57,10 +65,18 @@ def build_package():
         return tarball
     packages = work / "packages"
     describe, dirty = describe_head()
-    expected = packages / f"notepad-plus-plus-linux-x86_64-{describe}.tar.xz"
-    # Reuse is allowed only for a clean tree whose exact-revision artifact exists;
-    # a dirty worktree always rebuilds because uncommitted content is otherwise untested.
-    if expected.exists() and not dirty and not os.environ.get("NPP_REBUILD_PACKAGE"):
+    # The exact artifact this build produces — the same name build-package.sh
+    # derives from git describe --dirty. Never "the newest by mtime": a concurrent
+    # publisher may be delivering another version into the same directory.
+    artifact = describe + ("-dirty" if dirty and not describe.endswith("-dirty") else "")
+    expected = packages / f"notepad-plus-plus-linux-x86_64-{artifact}.tar.xz"
+    # Reuse is allowed only for a clean tree whose exact-revision artifact is a
+    # complete delivered pair; a dirty worktree always rebuilds because uncommitted
+    # content is otherwise untested. An archive without its checksum is an
+    # interrupted publication, not corruption: fall through to the builder, whose
+    # serialized protocol adopts the validated bytes and heals the checksum (or
+    # quarantines partial debris) instead of failing the run.
+    if delivered(expected) and not dirty and not os.environ.get("NPP_REBUILD_PACKAGE"):
         digest = verify_pair(expected)
         print(f"reusing {expected.name} (matches HEAD {describe}), sha256 verified", flush=True)
         return expected
@@ -69,11 +85,9 @@ def build_package():
     log = work / "package-build.log"
     subprocess.run([preview / "packaging/build-package.sh"], check=True,
                    stdout=log.open("w"), stderr=subprocess.STDOUT)
-    tarballs = sorted(packages.glob("notepad-plus-plus-linux-x86_64-*.tar.xz"),
-                      key=lambda p: p.stat().st_mtime)
-    tarball = tarballs[-1]
-    assert describe.split("-dirty")[0] in tarball.name or dirty, \
-        f"tarball {tarball.name} names the built revision"
+    tarball = expected
+    assert delivered(tarball), \
+        f"builder did not deliver the expected pair for {tarball.name} — see work/package-build.log"
     digest = verify_pair(tarball)
     # The checksum must be relocatable: copy the pair and re-verify elsewhere.
     elsewhere = work / "checksum-copy"
