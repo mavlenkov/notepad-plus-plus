@@ -133,6 +133,11 @@ void makeChanges(QMainWindow &window, QTabWidget &tabs)
 	auto &untitled = pageAt(tabs, 2);
 	append(untitled, draft);
 	untitled.send(SCI_SETSEL, 5, 1);
+	// Per-buffer direction is session state like the original File@RTL: the
+	// draft goes RTL here and must come back RTL after the restart, while the
+	// other documents keep the default LTR.
+	tabs.setCurrentIndex(2);
+	command(window, IDM_EDIT_RTL);
 	tabs.setCurrentIndex(1);
 	// Finish pending tab-switch snapshots before making the last in-place edit.
 	QCoreApplication::processEvents();
@@ -156,6 +161,10 @@ void verifyRestored(QMainWindow &window, QTabWidget &tabs)
 	require(clean.send(SCI_GETANCHOR) == 1 && clean.send(SCI_GETCURRENTPOS) == 5, "selection on clean file");
 	require(edited.send(SCI_GETANCHOR) == 9 && edited.send(SCI_GETCURRENTPOS) == 2, "backward selection on active file");
 	require(untitled.send(SCI_GETANCHOR) == 5 && untitled.send(SCI_GETCURRENTPOS) == 1, "backward selection on draft");
+	require(untitled.viewport() && untitled.viewport()->property("nppRTL").toBool(), "restored draft kept its per-buffer RTL direction");
+	require(!clean.viewport()->property("nppRTL").toBool() && !edited.viewport()->property("nppRTL").toBool(),
+		"other restored documents keep default LTR");
+	require(const_cast<ScintillaEditBase &>(untitled).layoutDirection() == Qt::RightToLeft, "restored RTL chrome direction");
 }
 
 void divergenceStage(QMainWindow &window, QTabWidget &tabs, bool restart)

@@ -18,6 +18,10 @@
 #include <QToolButton>
 #include <QDockWidget>
 #include <QTimer>
+#include <QKeyEvent>
+#include <QMouseEvent>
+#include <QImage>
+#include <QPixmap>
 #include <cstdio>
 
 namespace {
@@ -61,6 +65,43 @@ ScintillaEditBase *editor(QMainWindow &window)
 QByteArray contents(ScintillaEditBase &page)
 {
 	return {reinterpret_cast<const char *>(page.send(SCI_GETCHARACTERPOINTER)), page.send(SCI_GETLENGTH)};
+}
+
+// Ink bounding box of the first text line inside the widget grab — the same
+// pixel-level evidence the independent acceptance measures. Margins are
+// switched off by the probe so the ink is pure document text.
+void inkBBox(ScintillaEditBase &page, int *minX, int *maxX)
+{
+	const auto pixmap = page.viewport()->grab();
+	const auto img = pixmap.toImage().convertToFormat(QImage::Format_Grayscale8);
+	const int lineHeight = static_cast<int>(page.send(SCI_TEXTHEIGHT, 0));
+	const int rows = qMin(lineHeight + 2, img.height());
+	int lo = img.width(), hi = -1;
+	for (int y = 0; y < rows; ++y)
+		for (int x = 0; x < img.width(); ++x) // the viewport holds no scrollbars
+			if (img.pixelColor(x, y).value() < 128)
+			{
+				lo = qMin(lo, x);
+				hi = qMax(hi, x);
+			}
+	*minX = lo;
+	*maxX = hi;
+}
+
+void key(ScintillaEditBase &page, int qtKey, Qt::KeyboardModifiers modifiers = Qt::NoModifier)
+{
+	QKeyEvent press(QEvent::KeyPress, qtKey, modifiers);
+	QApplication::sendEvent(&page, &press);
+	QCoreApplication::processEvents();
+}
+
+void click(ScintillaEditBase &page, const QPoint &pos)
+{
+	QMouseEvent press(QEvent::MouseButtonPress, pos, page.mapToGlobal(pos), Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+	QApplication::sendEvent(&page, &press);
+	QMouseEvent release(QEvent::MouseButtonRelease, pos, page.mapToGlobal(pos), Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+	QApplication::sendEvent(&page, &release);
+	QCoreApplication::processEvents();
 }
 
 void run()
@@ -117,29 +158,128 @@ void run()
 	check(page->send(SCI_GETLINEVISIBLE, 0) == 1, "hide lines: first line cannot hide");
 	check(page->send(SCI_GETLINEVISIBLE, page->send(SCI_GETLINECOUNT) - 1) == 1, "hide lines: last line cannot hide");
 
-	// --- Text direction: per-document, re-selecting is a no-op ---
-	// Real bidirectional fixture: Hebrew letters with embedded digits and
-	// Latin — direction switching is a display property, never a text rewrite.
+	// --- Text direction: the real mirrored editing surface ---
+	// Pixel evidence first: a simple string must actually move to the right
+	// side, with glyphs staying readable — not a flipped QWidget property.
 	page->send(SCI_CLEARALL);
-	const QByteArray rtlFixture = QString::fromUtf8("שלום 123 עולם abc\n").toUtf8();
-	page->sends(SCI_ADDTEXT, rtlFixture.size(), rtlFixture.constData());
+	for (int margin = 0; margin < 5; ++margin)
+		page->send(SCI_SETMARGINWIDTHN, margin, 0);
+	const QByteArray simple = "abcde\n";
+	page->sends(SCI_ADDTEXT, simple.size(), simple.constData());
 	page->send(SCI_EMPTYUNDOBUFFER);
 	page->send(SCI_SETSEL, 0, 0);
+	QCoreApplication::processEvents();
+	int loL = 0, hiL = 0;
+	inkBBox(*page, &loL, &hiL);
+	const int width = page->viewport()->width();
+	check(loL >= 0 && hiL > loL && hiL < width / 2, "RTL pixels: simple string starts on the left in LTR");
 	command(win, IDM_EDIT_RTL);
 	check(page->layoutDirection() == Qt::RightToLeft, "RTL: editor widget direction flipped");
 	check(action(win, IDM_EDIT_RTL).isChecked() && !action(win, IDM_EDIT_LTR).isChecked(), "RTL: checkmarks");
+	QCoreApplication::processEvents();
+	QCoreApplication::processEvents();
+	int loR = 0, hiR = 0;
+	inkBBox(*page, &loR, &hiR);
+	check(hiR > width / 2, "RTL pixels: simple string moved to the right half");
+	// Exact mirror like the original: the right edge after mirroring matches
+	// width minus the left edge before, within a few pixels of rounding.
+	check(qAbs(hiR - (width - loL)) <= 4, "RTL pixels: mirrored edge matches the exact mirror axis");
+	check(qAbs((hiR - loR) - (hiL - loL)) <= 4, "RTL pixels: string width preserved — glyphs not distorted");
+	std::printf("INFO rtl pixels: LTR %d..%d RTL %d..%d width %d\n", loL, hiL, loR, hiR, width);
+
+	// Physical keyboard: the exact command remapping of the original
+	// changeTextDirection — in RTL the Right key performs CHARLEFT.
+	page->send(SCI_SETSEL, 4, 4);
+	key(*page, Qt::Key_Right);
+	check(page->send(SCI_GETCURRENTPOS) == 3, "RTL keys: Right performs CHARLEFT");
+	key(*page, Qt::Key_Left);
+	check(page->send(SCI_GETCURRENTPOS) == 4, "RTL keys: Left performs CHARRIGHT");
+
+	// Unicode fixture: Hebrew letters with embedded digits and Latin. Caret
+	// positions are byte positions — never confuse UTF-8 lengths with columns.
+	page->send(SCI_CLEARALL);
+	const QByteArray rtlFixture = QString::fromUtf8("שניים 123 abc\n").toUtf8();
+	page->sends(SCI_ADDTEXT, rtlFixture.size(), rtlFixture.constData());
+	page->send(SCI_EMPTYUNDOBUFFER);
+	page->send(SCI_SETSEL, 0, 0);
+	key(*page, Qt::Key_Left); // CHARRIGHT in RTL — forward one Hebrew char (2 bytes)
+	check(page->send(SCI_GETCURRENTPOS) == 2, "RTL keys: Left advances one Hebrew character, not one byte");
+	key(*page, Qt::Key_Right); // CHARLEFT — back to the start
+	check(page->send(SCI_GETCURRENTPOS) == 0, "RTL keys: Right retreats one Hebrew character");
+	// Ctrl+Right is WORDLEFT in RTL per the original assignment.
+	page->send(SCI_SETSEL, 8, 8);
+	key(*page, Qt::Key_Right, Qt::ControlModifier);
+	check(page->send(SCI_GETCURRENTPOS) < 8, "RTL keys: Ctrl+Right performs WORDLEFT");
+	// Shift+Left extends the selection forward (CHARRIGHTEXTEND).
+	page->send(SCI_SETSEL, 0, 0);
+	key(*page, Qt::Key_Left, Qt::ShiftModifier);
+	check(page->send(SCI_GETSELECTIONEND) == 2 && page->send(SCI_GETSELECTIONSTART) == 0,
+		"RTL keys: Shift+Left extends over one Hebrew character");
+
+	// Mouse: clicking the visible glyph must hit exactly that character.
+	// The visual position is the mirror of the logical one; the probe computes
+	// it through the Scintilla-reported logical x of the character span.
+	page->send(SCI_SETSEL, 0, 0);
+	const auto posFirst = 0; // first Hebrew char, bytes 0-1
+	const auto posSecond = 2;
+	const int x0 = page->send(SCI_POINTXFROMPOSITION, 0, posFirst);
+	const int x2 = page->send(SCI_POINTXFROMPOSITION, 0, posSecond);
+	const int y = page->send(SCI_POINTYFROMPOSITION, 0, posFirst) + 3;
+	// Mirror of the logical span [x0, x2] is [W - x2, W - x0]; click its middle.
+	const int visualX = width - (x0 + x2) / 2;
+	click(*page, QPoint(visualX, y));
+	const auto hit = page->send(SCI_GETCURRENTPOS);
+	check(hit >= posFirst && hit <= posSecond, "RTL mouse: click on the visible first glyph hits it");
+	std::printf("INFO rtl mouse: visualX %d hit %ld (expect 0..2)\n", visualX, static_cast<long>(hit));
+
+	// Editing still works on the mirrored surface; bytes and undo stay exact.
+	key(*page, Qt::Key_Delete);
+	check(contents(*page) == rtlFixture.mid(2), "RTL edit: Delete removes the mirrored-target character bytes");
+	page->send(SCI_UNDO);
+	check(contents(*page) == rtlFixture, "RTL edit: undo restores the exact bytes");
+
 	// a second tab is independent
 	command(win, IDM_FILE_NEW);
 	QCoreApplication::processEvents();
 	auto *page2 = editor(win);
 	check(page2 && page2 != page, "RTL: second tab created");
 	check(page2->layoutDirection() == Qt::LeftToRight, "RTL: second tab unaffected");
+	check(page2->viewport()->property("nppRTL").toBool() == false, "RTL: second tab surface not mirrored");
+	// a real clone in the other view inherits the mirrored surface of the
+	// shared document, exactly like the original per-buffer direction.
 	command(win, IDM_FILE_CLOSE);
 	QCoreApplication::processEvents();
+	command(win, IDM_VIEW_CLONE_TO_ANOTHER_VIEW);
+	QCoreApplication::processEvents();
+	bool cloneMirrored = false, cloneKeys = false;
+	for (auto *tabs2 : win.findChildren<QTabWidget *>())
+		for (int i = 0; i < tabs2->count(); ++i)
+		{
+			auto *candidate = static_cast<ScintillaEditBase *>(tabs2->widget(i));
+			if (candidate && candidate != page && candidate->send(SCI_GETDOCPOINTER) == page->send(SCI_GETDOCPOINTER))
+			{
+				cloneMirrored = candidate->viewport()->property("nppRTL").toBool();
+				candidate->send(SCI_SETSEL, 4, 4);
+				key(*candidate, Qt::Key_Right);
+				// the Hebrew fixture: byte position 4 is a character boundary,
+				// so CHARLEFT lands on the previous boundary at 2, never mid-char
+				cloneKeys = candidate->send(SCI_GETCURRENTPOS) == 2;
+			}
+		}
+	check(cloneMirrored, "RTL clone: other-view copy surface mirrored");
+	check(cloneKeys, "RTL clone: other-view copy has the remapped keys");
 	check(contents(*page) == rtlFixture, "RTL: bytes unchanged by direction switch");
 	command(win, IDM_EDIT_LTR);
 	check(page->layoutDirection() == Qt::LeftToRight, "LTR: direction restored");
 	check(contents(*page) == rtlFixture, "RTL: bytes unchanged after round-trip");
+	QCoreApplication::processEvents();
+	int loB = 0, hiB = 0;
+	inkBBox(*page, &loB, &hiB);
+	check(hiB < width / 2, "LTR pixels: string back on the left after toggling back");
+	// keys restored: Right moves forward again.
+	page->send(SCI_SETSEL, 0, 0);
+	key(*page, Qt::Key_Right);
+	check(page->send(SCI_GETCURRENTPOS) == 2, "LTR keys: Right moves forward again after restore");
 
 	// --- window modes: exact hide/restore bookkeeping ---
 	auto *menuBar = win.menuBar();

@@ -43,7 +43,7 @@ int main(int argc, char **argv)
     <File firstVisibleLine="42" xOffset="19" scrollWidth="314" startPos="5000000000" endPos="7"
           selMode="1" offset="3" wrapCount="4" lang="C++" encoding="1251" userReadOnly="yes"
           filename="C:\Users\Тест\A &amp; Б.cpp" backupFilePath="Z:\NoMount\backup"
-          mapFirstVisibleDisplayLine="12" tabPinned="yes" tabColourId="4" wordWrap="yes" linuxCustom="данные">
+          mapFirstVisibleDisplayLine="12" tabPinned="yes" tabColourId="4" wordWrap="yes" RTL="yes" linuxCustom="данные">
       <Mark line="0"/><Fold line="3"/><Mark line="8"/><Fold line="11"/>
       <Mark line="-1"/><Fold line="overflow"/><Future><Mark line="99"/></Future>
     </File>
@@ -64,8 +64,8 @@ int main(int argc, char **argv)
 	require(file.filename == QStringLiteral(R"(C:\Users\Тест\A & Б.cpp)") && file.lang == "C++"
 		&& file.firstVisibleLine == 42 && file.startPos == 5000000000LL && file.endPos == 7
 		&& file.xOffset == 19 && file.scrollWidth == 314 && file.offset == 3 && file.wrapCount == 4
-		&& file.selMode == 1 && file.wordWrap && file.userReadOnly && file.encoding == 1251,
-		"UTF-8, reverse selection, 64-bit offsets, Windows codepage and view state");
+		&& file.selMode == 1 && file.wordWrap && file.userReadOnly && file.encoding == 1251 && file.rtl,
+		"UTF-8, reverse selection, 64-bit offsets, Windows codepage, per-buffer RTL and view state");
 	require(file.marks == QList<qint64>{0, 8} && file.folds == QList<qint64>{3, 11},
 		"zero-based marks/folds, ignored invalid lines and unknown subtrees");
 	require(file.extraAttributes.value("backupFilePath") == QStringLiteral(R"(Z:\NoMount\backup)")
@@ -74,7 +74,7 @@ int main(int argc, char **argv)
 		"preserve inert upstream and Linux-specific attributes");
 	const auto &second = doc.mainView.files[1];
 	require(second.filename == doc.subView.files.first().filename && second.scrollWidth == 1 && second.encoding == -1
-		&& !second.wordWrap && !second.userReadOnly && !second.tabPinned && second.tabColourId == -1
+		&& !second.wordWrap && !second.userReadOnly && !second.tabPinned && second.tabColourId == -1 && !second.rtl
 		&& !second.endPos && doc.subView.files.first().endPos == 16,
 		"clones have independent view positions, omitted optional fields have native defaults");
 	require(doc.fileBrowser && doc.fileBrowser->selected == QStringLiteral(R"(C:\Каталог\src)")
@@ -93,6 +93,7 @@ int main(int argc, char **argv)
 		"UTF-8 declaration, literal Unicode and XML escaping");
 	require(initial.contains("tabPinned=\"yes\"") && initial.contains("tabPinned=\"no\"") &&
 		initial.contains("tabColourId=\"4\"") && initial.contains("tabColourId=\"-1\""), "write native pin and colour attributes");
+	require(initial.contains("RTL=\"yes\"") && initial.contains("RTL=\"no\""), "round-trip per-buffer RTL like Parameters.cpp of the original");
 
 	for (int id = -2; id <= 5; ++id)
 	{

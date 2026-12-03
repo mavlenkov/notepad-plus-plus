@@ -535,7 +535,11 @@ protected:
 		if (mouse)
 		{
 			// Let Scintilla keep selections under the pointer, including rectangular selections.
-			QContextMenuEvent hit(event->reason(), event->pos() * scale, position, event->modifiers());
+			auto point = event->pos() * scale;
+			// The mirrored RTL surface receives mirrored input like every other mouse path.
+			if (rtlSurface())
+				point.setX(NppTextDirection::mirrorX(point.x(), viewport()->width()));
+			QContextMenuEvent hit(event->reason(), point, position, event->modifiers());
 			ScintillaEditBase::contextMenuEvent(&hit);
 		}
 		else
@@ -596,6 +600,55 @@ protected:
 			}
 		}
 		return ScintillaEditBase::event(event);
+	}
+
+	// Mirrored mouse input for the RTL surface: the painting mirror flips
+	// every coordinate across the viewport width exactly like the OS does for
+	// the original WS_EX_LAYOUTRTL window, so the input must arrive mirrored
+	// as well — clicking the visible glyph then hits exactly that character.
+	// Scintilla itself never learns about the transformation.
+	bool rtlSurface() const
+	{
+		return viewport() && viewport()->property("nppRTL").toBool();
+	}
+
+	QMouseEvent mirroredMouseEvent(QMouseEvent *event) const
+	{
+		const QPointF mirrored(NppTextDirection::mirrorX(event->position().x(), viewport()->width()), event->position().y());
+		return QMouseEvent(event->type(), mirrored, event->scenePosition(), event->globalPosition(),
+			event->button(), event->buttons(), event->modifiers(), event->source());
+	}
+
+	void mousePressEvent(QMouseEvent *event) override
+	{
+		if (!rtlSurface())
+			return ScintillaEditBase::mousePressEvent(event);
+		auto mirrored = mirroredMouseEvent(event);
+		ScintillaEditBase::mousePressEvent(&mirrored);
+	}
+
+	void mouseReleaseEvent(QMouseEvent *event) override
+	{
+		if (!rtlSurface())
+			return ScintillaEditBase::mouseReleaseEvent(event);
+		auto mirrored = mirroredMouseEvent(event);
+		ScintillaEditBase::mouseReleaseEvent(&mirrored);
+	}
+
+	void mouseDoubleClickEvent(QMouseEvent *event) override
+	{
+		if (!rtlSurface())
+			return ScintillaEditBase::mouseDoubleClickEvent(event);
+		auto mirrored = mirroredMouseEvent(event);
+		ScintillaEditBase::mouseDoubleClickEvent(&mirrored);
+	}
+
+	void mouseMoveEvent(QMouseEvent *event) override
+	{
+		if (!rtlSurface())
+			return ScintillaEditBase::mouseMoveEvent(event);
+		auto mirrored = mirroredMouseEvent(event);
+		ScintillaEditBase::mouseMoveEvent(&mirrored);
 	}
 
 	void keyPressEvent(QKeyEvent *key) override
@@ -1310,6 +1363,7 @@ NppSession::File PreviewWindow::sessionFileInfo(DocumentPage *page) const
 	else
 		SessionView::capture(*page, file);
 	file.wordWrap = page->send(SCI_GETWRAPMODE) != SC_WRAP_NONE;
+	file.rtl = NppTextDirection::isRTL(*page);
 	file.filename = page->doc->source == Source::File ? page->doc->path : page->name();
 	file.lang = Languages::label(page->doc->language);
 	const int encoding = static_cast<int>(page->doc->info.encoding);
@@ -1336,6 +1390,10 @@ void PreviewWindow::applySessionFile(DocumentPage *page, const NppSession::File 
 		setUserReadOnly(page, file.userReadOnly);
 	}
 	setDocumentWrap(page, file.wordWrap);
+	// Per-buffer direction like the original File@RTL: absent means LTR, so
+	// old sessions open unchanged. Clones share the document direction.
+	if (NppTextDirection::isRTL(*page) != file.rtl)
+		NppTextDirection::apply(*page, file.rtl);
 	updateCaption(page, page->isDirty());
 	setTabColour(page, file.tabColourId);
 	if (page == currentDocument())

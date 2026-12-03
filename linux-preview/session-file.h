@@ -32,7 +32,7 @@ struct File
 	QString filename, lang;
 	qint64 firstVisibleLine = 0, startPos = 0, endPos = 0, xOffset = 0, scrollWidth = 1, offset = 0, wrapCount = 0;
 	int selMode = 0, encoding = -1, tabColourId = -1;
-	bool userReadOnly = false, wordWrap = false, tabPinned = false;
+	bool userReadOnly = false, wordWrap = false, tabPinned = false, rtl = false;
 	QList<qint64> marks, folds;
 	QMap<QString, QString> extraAttributes;
 };
@@ -130,6 +130,7 @@ inline bool readFile(QXmlStreamReader &xml, File &output)
 	file.userReadOnly = attrs.take("userReadOnly") == QLatin1String("yes");
 	file.wordWrap = attrs.take("wordWrap") == QLatin1String("yes");
 	file.tabPinned = attrs.take("tabPinned") == QLatin1String("yes");
+	file.rtl = attrs.take("RTL") == QLatin1String("yes");
 	while (xml.readNextStartElement())
 	{
 		const auto name = xml.qualifiedName();
@@ -166,6 +167,7 @@ inline void writeFile(QXmlStreamWriter &xml, const File &file)
 	attrs.insert("userReadOnly", file.userReadOnly ? "yes" : "no");
 	attrs.insert("wordWrap", file.wordWrap ? "yes" : "no");
 	attrs.insert("tabPinned", file.tabPinned ? "yes" : "no");
+	attrs.insert("RTL", file.rtl ? "yes" : "no");
 	for (auto attr = attrs.cbegin(); attr != attrs.cend(); ++attr)
 		xml.writeAttribute(attr.key(), attr.value());
 	const auto writeLines = [&](const QString &name, const QList<qint64> &lines) {

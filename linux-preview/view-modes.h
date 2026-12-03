@@ -15,6 +15,7 @@
 #include <QEvent>
 #include <QObject>
 #include <QMenu>
+#include <QAbstractScrollArea>
 #include <QWidget>
 
 #include "ScintillaEditBase.h"
@@ -226,15 +227,67 @@ inline bool isRTL(QObject &page)
 	return page.property(property).toBool();
 }
 
-// Apply the direction to the visible editor widget. Qt/Scintilla mirrors the
-// editing surface chrome (margins and scrollbars follow the layout direction);
-// the shaping residual of the cross-platform Scintilla layout engine is
-// measured in tests/view-modes and documented in PORTING.md.
+// Mirror a horizontal mouse coordinate the same way the painting mirror does:
+// the axis is the viewport width, exactly like the OS mirroring the original
+// relies on. Input transformation lives in the DocumentPage overrides.
+inline int mirrorX(int x, int viewportWidth)
+{
+	return viewportWidth - x;
+}
+
+// Apply the direction to the visible editor widget. Three real mechanisms,
+// faithful to the original Windows implementation:
+//  - the painting mirror: the patched Qt backend reads the nppRTL property of
+//    the viewport and mirrors every coordinate while keeping glyph shapes
+//    correct — the exact equivalent of WS_EX_LAYOUTRTL;
+//  - keyboard remapping: the exact Scintilla command assignments the original
+//    performs in changeTextDirection — Right becomes CHARLEFT and vice versa,
+//    including the Shift/Ctrl/Alt variants;
+//  - chrome layout direction: the outer scrollbars follow the layout direction
+//    like the mirrored window frame of the original.
 inline void apply(QWidget &page, bool rtl)
 {
 	page.setLayoutDirection(rtl ? Qt::RightToLeft : Qt::LeftToRight);
 	page.setProperty(property, rtl);
+	if (auto *area = qobject_cast<QAbstractScrollArea *>(&page))
+		if (auto *vp = area->viewport())
+			vp->setProperty("nppRTL", rtl);
 	for (auto *child : page.findChildren<QWidget *>())
 		child->setLayoutDirection(rtl ? Qt::RightToLeft : Qt::LeftToRight);
+
+	auto *editor = dynamic_cast<ScintillaEditBase *>(&page);
+	if (!editor)
+		return;
+	// The exact assignments of ScintillaEditView::changeTextDirection. The
+	// command-key map belongs to the widget, so clones get their own.
+	const auto assign = [editor](int keyWithModifiers, int command) {
+		editor->send(SCI_ASSIGNCMDKEY, keyWithModifiers, command);
+	};
+	if (rtl)
+	{
+		assign(SCK_RIGHT, SCI_CHARLEFT);
+		assign(SCK_RIGHT + (SCMOD_SHIFT << 16), SCI_CHARLEFTEXTEND);
+		assign(SCK_RIGHT + ((SCMOD_SHIFT + SCMOD_ALT) << 16), SCI_CHARLEFTRECTEXTEND);
+		assign(SCK_RIGHT + (SCMOD_CTRL << 16), SCI_WORDLEFT);
+		assign(SCK_RIGHT + ((SCMOD_SHIFT + SCMOD_CTRL) << 16), SCI_WORDLEFTEXTEND);
+		assign(SCK_LEFT, SCI_CHARRIGHT);
+		assign(SCK_LEFT + (SCMOD_SHIFT << 16), SCI_CHARRIGHTEXTEND);
+		assign(SCK_LEFT + ((SCMOD_SHIFT + SCMOD_ALT) << 16), SCI_CHARRIGHTRECTEXTEND);
+		assign(SCK_LEFT + (SCMOD_CTRL << 16), SCI_WORDRIGHT);
+		assign(SCK_LEFT + ((SCMOD_SHIFT + SCMOD_CTRL) << 16), SCI_WORDRIGHTEXTEND);
+	}
+	else
+	{
+		assign(SCK_RIGHT, SCI_CHARRIGHT);
+		assign(SCK_RIGHT + (SCMOD_SHIFT << 16), SCI_CHARRIGHTEXTEND);
+		assign(SCK_RIGHT + ((SCMOD_SHIFT + SCMOD_ALT) << 16), SCI_CHARRIGHTRECTEXTEND);
+		assign(SCK_RIGHT + (SCMOD_CTRL << 16), SCI_WORDRIGHT);
+		assign(SCK_RIGHT + ((SCMOD_SHIFT + SCMOD_CTRL) << 16), SCI_WORDRIGHTEXTEND);
+		assign(SCK_LEFT, SCI_CHARLEFT);
+		assign(SCK_LEFT + (SCMOD_SHIFT << 16), SCI_CHARLEFTEXTEND);
+		assign(SCK_LEFT + ((SCMOD_SHIFT + SCMOD_ALT) << 16), SCI_CHARLEFTRECTEXTEND);
+		assign(SCK_LEFT + (SCMOD_CTRL << 16), SCI_WORDLEFT);
+		assign(SCK_LEFT + ((SCMOD_SHIFT + SCMOD_CTRL) << 16), SCI_WORDLEFTEXTEND);
+	}
 }
 }
