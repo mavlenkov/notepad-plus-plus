@@ -10,8 +10,13 @@ case_dir=$(mktemp -d -- "$preview/work/documents.XXXXXX")
 # otherwise cupsd is still writing its spool while rm walks the tree.
 # `wait` after an intentional TERM reports the death we asked for, so its
 # status is not an error to propagate; the termination itself is what matters.
+# Returns nonzero when the supervisor did not finish cleanly: a nonzero exit
+# of the supervisor itself means the private queue died unexpectedly mid-test
+# and the print evidence is not trustworthy, and a supervisor still alive past
+# the bounded watch means the directory cleanup would race cupsd writes.
 stop_scheduler() {
     [[ -n ${scheduler_pid:-} ]] || return 0
+    local rc=0
     if kill -0 "$scheduler_pid" 2>/dev/null; then
         kill "$scheduler_pid" 2>/dev/null
     fi
@@ -21,16 +26,21 @@ stop_scheduler() {
     # a bounded reactive watch covers the gap. The watch ends as soon as the
     # process is gone or a zombie (zombies still answer kill -0), never after a
     # fixed delay.
-    wait "$scheduler_pid" 2>/dev/null || true
+    wait "$scheduler_pid" 2>/dev/null || rc=$?
     for _ in $(seq 1 200); do
         stat=$(cat "/proc/$scheduler_pid/stat" 2>/dev/null) || break
         rest=${stat##*) }
         [[ ${rest:0:1} == Z ]] && break
         sleep 0.05
     done
+    if stat=$(cat "/proc/$scheduler_pid/stat" 2>/dev/null); then
+        rest=${stat##*) }
+        [[ ${rest:0:1} != Z ]] && rc=1
+    fi
     scheduler_pid=
+    return $rc
 }
-trap 'stop_scheduler; rm -rf -- "$case_dir"' EXIT
+trap 'stop_scheduler || true; rm -rf -- "$case_dir"' EXIT
 export TMPDIR="$case_dir" XDG_RUNTIME_DIR="$case_dir" XDG_CONFIG_HOME="$case_dir"
 export QT_QPA_PLATFORM=offscreen QT_QPA_PLATFORMTHEME=generic
 unset DISPLAY WAYLAND_DISPLAY SESSION_MANAGER DBUS_SESSION_BUS_ADDRESS NPP_PREVIEW_SNAPSHOT
@@ -247,7 +257,8 @@ if [[ $probe == print ]]; then
                 stop_scheduler; exit 1; }
         done
     done
-    stop_scheduler
+    stop_scheduler || {
+        echo "FAIL private cups scheduler did not terminate cleanly" >&2; exit 1; }
     exit 0
 fi
 if [[ $probe == hash-tools ]]; then

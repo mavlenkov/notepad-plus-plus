@@ -88,18 +88,32 @@ def start(base: Path, cupsd: str) -> tuple:
     env['CUPS_USER'] = user
     proc = subprocess.Popen([cupsd, '-f', '-c', str(config), '-s', str(base / 'etc/cups-files.conf')],
                             stdout=output, stderr=subprocess.STDOUT, env=env)
-    # The SIGTERM handler is armed as soon as the child exists, so a signal
-    # during the startup wait cannot orphan cupsd either.
-    signal.signal(signal.SIGTERM, _shutdown)
+    return proc, socket, capture
+
+
+def await_ready(proc: subprocess.Popen, socket: Path, base: Path) -> bool:
+    """Wait for the private socket; False when a stop was requested first."""
     cutoff = time.monotonic() + 8
     while not socket.is_socket():
-        if _stop_requested or time.monotonic() > cutoff or proc.poll() is not None:
-            stop_child(proc)
-            if _stop_requested:
-                sys.exit(0)
+        if _stop_requested:
+            return False
+        if time.monotonic() > cutoff or proc.poll() is not None:
             raise RuntimeError('private cupsd did not start; see ' + str(base / 'log'))
         time.sleep(0.09)
-    return proc, socket, capture
+    return True
+
+
+def supervise(proc: subprocess.Popen) -> int:
+    """0 when the stop was requested; nonzero when the queue died on its own —
+    an unexpected death of the test queue must fail the test, not pass silently.
+    """
+    while not _stop_requested:
+        try:
+            child_rc = proc.wait(timeout=0.2)
+        except subprocess.TimeoutExpired:
+            continue
+        return child_rc if child_rc and child_rc > 0 else 1
+    return 0
 
 
 if __name__ == '__main__':
@@ -113,16 +127,25 @@ if __name__ == '__main__':
             sys.exit(0)  # parent already gone before prctl was armed
     except (AttributeError, OSError):
         pass  # prctl unavailable: the shell-side wait still covers normal exits
-    proc, socket, capture = start(Path(sys.argv[1]), os.environ['NPP_PRINT_TEST_CUPSD'])
-    print(socket, flush=True)
-    # Reactive supervision: the wait quantum only bounds how fast a stop
-    # request is noticed; the child itself is awaited without any fixed delay.
-    while not _stop_requested:
-        try:
-            proc.wait(timeout=0.2)
-            break
-        except subprocess.TimeoutExpired:
-            continue
-        except KeyboardInterrupt:
-            break
-    stop_child(proc)
+    # Stop signals are registered before the child exists: every one of them —
+    # including SIGHUP from a closing terminal — is a clean shutdown request,
+    # never a bare death that would orphan cupsd. The handler only records the
+    # request because waiting on the child inside it would deadlock on the
+    # Popen internal lock already held by the waiting main thread.
+    for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(signum, _shutdown)
+    # One finally guards the child for every path after the spawn: requested
+    # stop, unexpected queue death, startup failure or any error in between.
+    proc = None
+    status = 1
+    try:
+        proc, socket, capture = start(Path(sys.argv[1]), os.environ['NPP_PRINT_TEST_CUPSD'])
+        if await_ready(proc, socket, Path(sys.argv[1])):
+            print(socket, flush=True)
+            status = supervise(proc)
+        else:
+            status = 0  # stop requested before the scheduler became ready
+    finally:
+        if proc is not None:
+            stop_child(proc)
+    sys.exit(status)
