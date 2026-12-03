@@ -98,10 +98,14 @@ mkdir -p -- "$work/tmp"
         # An edit during compilation must still be newer than the published output.
         touch -- "$started"
         pkg-config --cflags --libs Qt6Widgets Qt6Concurrent Qt6DBus Qt6PrintSupport xcb > "$work/qt-widgets.flags"
-        if ! pkg-config --exists gio-2.0 && [[ -d "$work/pkgconfig" ]]; then
+        # g_desktop_app_info_new is a gio-unix-2.0 API: that module — not the
+        # plain gio-2.0 — owns gdesktopappinfo.h in a properly separated
+        # pkg-config layout (gio-unix-2.0.pc Requires gio-2.0, so one query
+        # covers both include sets and the link line).
+        if ! pkg-config --exists gio-unix-2.0 && [[ -d "$work/pkgconfig" ]]; then
             export PKG_CONFIG_PATH="${PKG_CONFIG_PATH:+$PKG_CONFIG_PATH:}$work/pkgconfig"
         fi
-        pkg-config --cflags --libs gio-2.0 > "$work/gio.flags"
+        pkg-config --cflags --libs gio-unix-2.0 > "$work/gio.flags"
         upstream=$(sed -nE 's/^#define VERSION_PRODUCT_VALUE L"([0-9.]+).*/\1/p' "$repo/PowerEditor/src/resource.h")
         describe=$(git -C "$repo" describe --tags --always --dirty 2>/dev/null || echo unknown)
         sciver=$(sed -E 's/^([0-9])([0-9])([0-9]).*/\1.\2.\3/' "$repo/scintilla/version.txt")

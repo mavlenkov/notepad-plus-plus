@@ -33,7 +33,7 @@ notepad-plus-plus-linux-x86_64-<версия>/
 
 Зависимости сборки из чистого дерева перечислены в заголовке `build-package.sh`
 (сверено с метаданными apt: qt6-base-devel даёт qmake-qt6 и rcc,
-pkgconfig(Qt6Core5Compat) — в qt6-5compat-devel, pkgconfig(gio-2.0) — в
+pkgconfig(Qt6Core5Compat) — в qt6-5compat-devel, pkgconfig(gio-unix-2.0) — в
 libgio-devel; без devel-пакетов — документированные переменные SDK).
 
 ## Установка

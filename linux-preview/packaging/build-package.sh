@@ -7,7 +7,7 @@
 #   git python3 bash gcc-c++ rustc make cmake pkg-config
 #   qt6-base-devel        provides qmake-qt6 and the rcc resource compiler
 #   qt6-5compat-devel     provides pkgconfig(Qt6Core5Compat) + qmake module
-#   libgio-devel          provides pkgconfig(gio-2.0)
+#   libgio-devel          provides pkgconfig(gio-unix-2.0) (which Requires gio-2.0)
 # plus the test-only tools (Xvfb, kwin_wayland) when running tests/packaging.py.
 # When the Qt6Core5Compat development headers are not installed system-wide,
 # point NPP_QT_CORE5COMPAT_INCLUDE at a directory containing the module headers

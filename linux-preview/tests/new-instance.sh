@@ -39,11 +39,23 @@ PROG
     chmod +x "$1"
 }
 make_logger "$case_dir/programs/firefox-real" firefox.log
+# Desktop-entry quoting of the Exec argument: the specification requires
+# double quotes around any argument containing whitespace, with the four
+# special characters backslash-escaped inside them — otherwise a checkout or
+# scratch path with a space silently misparses the registered command line.
+desktop_quote() {
+    local s="$1"
+    s=${s//\\/\\\\}
+    s=${s//\"/\\\"}
+    s=${s//\`/\\\`}
+    s=${s//\$/\\$}
+    printf '"%s"' "$s"
+}
 cat > "$XDG_DATA_HOME/applications/org.mozilla.firefox.desktop" <<DESKTOP
 [Desktop Entry]
 Type=Application
 Name=Firefox Test Double
-Exec=$case_dir/programs/firefox-real @@u %u @@
+Exec=$(desktop_quote "$case_dir/programs/firefox-real") @@u %u @@
 DESKTOP
 make_logger "$case_dir/bin/google-chrome" chrome.log
 export PATH="$case_dir/bin:/usr/bin:/bin"
@@ -72,7 +84,7 @@ run_probe() {
     printf 'keep\n' > "$doc2"
     rm -f "$doc2.moved-away"
     QT_QPA_PLATFORM="${NPP_TEST_QPA:-offscreen}" timeout 90s env \
-        LD_LIBRARY_PATH="$case_dir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" LD_PRELOAD="$case_dir/test.so" \
+        LD_LIBRARY_PATH="$case_dir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" LD_PRELOAD=test.so \
         NPP_TEST_CHILD_REPORT="$case_dir/child-report-$language.txt" \
         NPP_UI_LANGUAGE="$language" "$preview/work/npp-linux-preview" -nosession "$doc" "$doc2" >"$case_dir/out-$language.log" 2>&1 || rc=$?
     cat "$case_dir/out-$language.log"
@@ -114,7 +126,7 @@ rm -f "$case_dir/browserlog"/*.log "$case_dir/child2-report.txt" 2>/dev/null || 
 printf 'alpha\nbeta\ngamma\n' > "$doc"
 rc=0
 QT_QPA_PLATFORM="${NPP_TEST_QPA:-offscreen}" timeout 30s env \
-    LD_LIBRARY_PATH="$case_dir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" LD_PRELOAD="$case_dir/test.so" \
+    LD_LIBRARY_PATH="$case_dir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" LD_PRELOAD=test.so \
     NPP_TEST_MOVEONLY=1 NPP_TEST_DIR="$case_dir" NPP_TEST_DOC="$doc" NPP_TEST_DOC2="$doc2" \
     NPP_TEST_CHILD_REPORT="$case_dir/child2-report.txt" NPP_TEST_BROWSERLOG="$case_dir/browserlog" \
     NPP_UI_LANGUAGE=english "$preview/work/npp-linux-preview" -nosession "$doc" >"$case_dir/out-moveonly.log" 2>&1 &

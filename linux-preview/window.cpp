@@ -1,3 +1,4 @@
+#define _GNU_SOURCE 1 // struct ucred of SO_PEERCRED
 #include <algorithm>
 #include <array>
 #include <cstring>
@@ -3276,7 +3277,7 @@ void PreviewWindow::openInNewInstance(bool move)
 	timer->setInterval(200);
 	const qint64 deadline = QDateTime::currentMSecsSinceEpoch() + 30000;
 	connect(timer, &QTimer::timeout, this,
-		[this, timer, target, expected, originalPath, docIdentity, ackFd, state, pending, deadline] {
+		[this, timer, target, expected, originalPath, docIdentity, ackFd, state, pending, deadline, pid] {
 		if (*state == 0)
 		{
 			// The accepted connection survives across polls through the state
@@ -3289,7 +3290,21 @@ void PreviewWindow::openInNewInstance(bool move)
 			{
 				const int connection = ::accept4(ackFd, nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK);
 				if (connection >= 0)
-					pending->fd = connection;
+				{
+					// Only the very instance this transfer launched may confirm
+					// it: the peer credentials of the connection are the kernel's
+					// own record, not anything the sender claims. A foreign or
+					// unrelated client is dropped and the wait continues — the
+					// honest receiver still has until the deadline to connect.
+					ucred cred{};
+					socklen_t credLength = sizeof(cred);
+					if (::getsockopt(connection, SOL_SOCKET, SO_PEERCRED, &cred, &credLength) == 0
+						&& credLength == sizeof(cred)
+						&& cred.pid == static_cast<pid_t>(pid) && cred.uid == ::getuid())
+						pending->fd = connection;
+					else
+						::close(connection);
+				}
 			}
 			if (pending->fd >= 0)
 			{
