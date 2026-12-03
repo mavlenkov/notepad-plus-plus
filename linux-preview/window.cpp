@@ -826,8 +826,23 @@ private:
 		bool secondViewWasOn = false;
 		QList<QPointer<QDockWidget>> visibleDocks;
 		QList<QPointer<QToolBar>> visibleToolbars;
-		QByteArray normalGeometry;
-		QByteArray postItGeometry;
+		struct GeoSnapshot {
+			// The frame rect and the maximized state live separately: a blob
+			// captured from a maximized window stores the MAXIMIZED rect, and
+			// re-applying it would overwrite the compositor's own memory of
+			// the normal rect — the very corruption an unmaximize afterwards
+			// shows. For a normal window the frame position and the client
+			// size are kept apart: move() positions the frame, resize() the
+			// client, and mixing the two shifts the window by the decoration.
+			bool valid = false;
+			bool maximized = false;
+			QRect normalRect;
+			QPoint framePos;
+			QSize clientSize;
+			void clear() { *this = GeoSnapshot(); }
+		};
+		GeoSnapshot normalSnapshot;
+		GeoSnapshot postItSnapshot;
 	};
 	SpecialView _special;
 	// Last compositor-verified always-on-top state, the intent target every
@@ -860,6 +875,8 @@ private:
 	void resizeEvent(QResizeEvent *event) override;
 	void setAlwaysOnTop(bool enabled);
 	void applyPinTarget(bool enabled);
+	void captureWindowSnapshot(decltype(_special.normalSnapshot) &snap);
+	void restoreWindowSnapshot(decltype(_special.normalSnapshot) &snap);
 	void applyWaylandPinTarget();
 	void updateRestoreButton();
 	void exitSpecialModes();
@@ -4771,11 +4788,79 @@ void PreviewWindow::exitSpecialModes()
 	}
 }
 
+void PreviewWindow::captureWindowSnapshot(decltype(_special.normalSnapshot) &snap)
+{
+	// The maximized state is captured apart from the rect: re-applying any
+	// rect of a maximized window would overwrite the compositor's own memory
+	// of the pre-maximize normal rect, and the next ordinary unmaximize would
+	// land on the wrong geometry. A maximized window therefore contributes
+	// only its state bit — the compositor itself keeps the normal rect it
+	// already knows, exactly like in the plain unmaximize round trip that
+	// never involves a display mode.
+	snap.maximized = (windowState() & Qt::WindowMaximized) != 0;
+	// normalGeometry() is tracked by Qt itself even while maximized — it is
+	// the client rect the window had before the maximization, verified on the
+	// live compositor. For a normal window it simply is the current geometry.
+	snap.normalRect = normalGeometry();
+	if (!snap.maximized)
+	{
+		snap.framePos = frameGeometry().topLeft();
+		snap.clientSize = geometry().size();
+	}
+	snap.valid = true;
+}
+
+void PreviewWindow::restoreWindowSnapshot(decltype(_special.normalSnapshot) &snap)
+{
+	if (!snap.valid)
+	{
+		showNormal();
+		return;
+	}
+	if (snap.maximized)
+	{
+		// State only — never a rect. The frameless round trip is skipped in
+		// the fullscreen composition exactly so this window is never destroyed
+		// mid-flight, the compositor's own memory of the normal rect is never
+		// overwritten by the garbage geometries of a re-created window, and an
+		// ordinary unmaximize afterwards returns exactly where the user
+		// started — verified against the live compositor both ways.
+		// Re-asserted through the full transition: after the fullscreen round
+		// trip the toolkit can still believe the window already is maximized
+		// and silently drop a bare showMaximized, so the state is explicitly
+		// re-established out of the normal state.
+		showNormal();
+		showMaximized();
+		return;
+	}
+	showNormal();
+	// move() positions the FRAME of the window and resize() the client area —
+	// measured on the live compositor. Applying one through the other is the
+	// exact off-by-decoration shift the re-created window used to show.
+	// The frame itself re-appears asynchronously after the frameless round
+	// trip, so the placement converges through several late passes instead of
+	// trusting the first instant; every pass is absolute, a misplacement of
+	// an earlier pass is simply corrected by the next one.
+	const QRect normalRect = snap.normalRect;
+	resize(normalRect.size());
+	QPointer<PreviewWindow> guard(this);
+	for (const int delay : {80, 400, 1000, 1800})
+		QTimer::singleShot(delay, this, [this, guard, normalRect] {
+			if (!guard)
+				return;
+			if ((windowState() & (Qt::WindowFullScreen | Qt::WindowMaximized)) != 0)
+				return; // transition in flight or the compositor moved on — leave it
+			const QPoint borders = geometry().topLeft() - frameGeometry().topLeft();
+			resize(normalRect.size());
+			move(normalRect.topLeft() - borders);
+		});
+}
+
 void PreviewWindow::fullScreenToggle()
 {
 	if (!_special.fullScreen)
 	{
-		_special.normalGeometry = saveGeometry();
+		captureWindowSnapshot(_special.normalSnapshot);
 		if (!_special.postIt)
 		{
 			// Hide the menu and the toolbars, remembering what was visible.
@@ -4795,9 +4880,7 @@ void PreviewWindow::fullScreenToggle()
 	}
 	else
 	{
-		showNormal();
-		if (!_special.normalGeometry.isEmpty())
-			restoreGeometry(_special.normalGeometry);
+		restoreWindowSnapshot(_special.normalSnapshot);
 		if (!_special.postIt)
 		{
 			if (_special.menuWasVisible)
@@ -4855,8 +4938,23 @@ void PreviewWindow::postItToggle()
 						return; // the user changed their mind before anything moved
 					}
 					if (ok)
+					{
+						// A fresh truthful answer outweighs the stale wish:
+						// the user may have removed the pin through the window
+						// manager itself, and the compositor false then belongs
+						// to the same weight class as true. Only a genuinely
+						// unfinished command (the driver still serialized)
+						// keeps its target as the capture — that intent is
+						// still in flight and must not be silently dropped.
+						// With no operation in flight the fresh truth replaces
+						// BOTH caches: the world changed underneath the wish.
 						_alwaysOnTopConfirmed = above;
-					_special.alwaysOnTopWas = _alwaysOnTopConfirmed || _alwaysOnTopDesired;
+						if (!_alwaysOnTopPinBusy)
+							_alwaysOnTopDesired = above;
+					}
+					_special.alwaysOnTopWas = _alwaysOnTopPinBusy
+						? _alwaysOnTopDesired   // the outstanding command's target
+						: _alwaysOnTopConfirmed; // the settled compositor truth
 					_postItSnapshotArmed = true;
 					postItToggle();
 				});
@@ -4896,7 +4994,7 @@ void PreviewWindow::postItToggle()
 		// Toggling the flag re-creates the native window, so the geometry is
 		// captured first and restored exactly on the way out.
 		_special.framelessWas = (windowFlags() & Qt::FramelessWindowHint) != 0;
-		if (!_special.framelessWas)
+		if (!_special.framelessWas && !_special.fullScreen)
 		{
 			// The geometry blob carries the window STATE bits with it. Inside
 			// a composition with fullscreen the capture would freeze exactly
@@ -4904,7 +5002,7 @@ void PreviewWindow::postItToggle()
 			// out would re-enter fullscreen behind the back of the mode exit —
 			// so the snapshot exists only when the window is genuinely normal.
 			if (!_special.fullScreen)
-				_special.postItGeometry = saveGeometry();
+				captureWindowSnapshot(_special.postItSnapshot);
 			setWindowFlag(Qt::FramelessWindowHint, true);
 			show();
 		}
@@ -4931,12 +5029,15 @@ void PreviewWindow::postItToggle()
 		// frameless flag re-creates the native window, and the compositor
 		// drops the keep-above state of the old window with it — a pin
 		// restored earlier would be lost again immediately.
-		setWindowFlag(Qt::FramelessWindowHint, _special.framelessWas);
-		show();
-		if (!_special.postItGeometry.isEmpty() && !_special.fullScreen)
+		if ((windowFlags() & Qt::FramelessWindowHint) != _special.framelessWas)
 		{
-			restoreGeometry(_special.postItGeometry);
-			_special.postItGeometry.clear();
+			setWindowFlag(Qt::FramelessWindowHint, _special.framelessWas);
+			show();
+		}
+		if (_special.postItSnapshot.valid && !_special.fullScreen)
+		{
+			restoreWindowSnapshot(_special.postItSnapshot);
+			_special.postItSnapshot.clear();
 		}
 		// Wayland re-creates the shell surface together with the frameless
 		// flag, and the keep-above state of the old window dies with it. A

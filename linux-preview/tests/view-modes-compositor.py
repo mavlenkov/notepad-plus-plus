@@ -7,6 +7,7 @@ interface exactly like the external acceptance observer (test-only, no
 scripts are ever installed into the product or the user session). System KWin
 and user settings are untouched: private server, private dbus, private
 runtime dir."""
+import json
 import os
 from pathlib import Path
 import re
@@ -75,10 +76,11 @@ for (var i = 0; i < list.length; i++) {
   var keepAbove = "?", fullScreen = "?", w = "?", h = "?";
   try { keepAbove = c.keepAbove; } catch (e) {}
   try { fullScreen = c.fullScreen; } catch (e) {}
-  try { w = c.frameGeometry.width; h = c.frameGeometry.height; } catch (e) {}
+  var x = "?", y = "?";
+  try { w = c.frameGeometry.width; h = c.frameGeometry.height; x = c.frameGeometry.x; y = c.frameGeometry.y; } catch (e) {}
   var pid = "?";
   try { pid = c.pid; } catch (e) {}
-  print("VMOBS pid=" + pid + " keepAbove=" + keepAbove + " fullScreen=" + fullScreen + " w=" + w + " h=" + h + " caption=" + caption);
+  print("VMOBS pid=" + pid + " keepAbove=" + keepAbove + " fullScreen=" + fullScreen + " x=" + x + " y=" + y + " w=" + w + " h=" + h + " caption=" + caption);
 }
 print("VMOBS-END");
 """
@@ -104,7 +106,8 @@ def run_editor(env, stage, root, probe):
     if ack.exists():
         ack.unlink()
     env = dict(env, LD_PRELOAD=probe.name, LD_LIBRARY_PATH=str(root), PREVIEW_VM_STAGE=stage, NPP_UI_LANGUAGE="english",
-               PREVIEW_VM_ACK=str(ack),
+               PREVIEW_VM_ACK=str(ack), PREVIEW_VM_ROOT=str(root),
+               PREVIEW_VM_BUTTON="auto" if env.get("QT_QPA_PLATFORM") == "wayland" else "physical",
                HOME=str(home), XDG_CONFIG_HOME=str(home / "xdg-config"),
                XDG_DATA_HOME=str(home / "xdg-data"), XDG_CACHE_HOME=str(home / "xdg-cache"))
     import shutil as _shutil
@@ -260,6 +263,49 @@ def geometry_pid(env, pid):
     m = re.search(r"Geometry: (\d+)x(\d+)", out)
     return (int(m.group(1)), int(m.group(2))) if m else None
 
+
+
+def frame_rect_x11(env, pid):
+    # The honest frame rect of the window: xdotool reports the client area
+    # position/size, xprop _NET_FRAME_EXTENTS the decoration thickness —
+    # together they reconstruct the frame the user actually sees. Reading
+    # only the drawable size hides the off-by-decoration shift entirely.
+    ids = window_ids_for_pid(env, pid)
+    if not ids:
+        return None
+    out = subprocess.run(["xdotool", "getwindowgeometry", ids[0]], env=env,
+                         capture_output=True, text=True, timeout=5).stdout
+    pos = re.search(r"Position: (-?\d+),(-?\d+)", out)
+    size = re.search(r"Geometry: (\d+)x(\d+)", out)
+    if not pos or not size:
+        return None
+    cx, cy, cw, ch = int(pos.group(1)), int(pos.group(2)), int(size.group(1)), int(size.group(2))
+    left = right = top = bottom = 0
+    ext = subprocess.run(["xprop", "-id", ids[0], "_NET_FRAME_EXTENTS"], env=env,
+                         capture_output=True, text=True, timeout=5).stdout
+    m = re.search(r"_NET_FRAME_EXTENTS\(CARDINAL\) = (\d+), (\d+), (\d+), (\d+)", ext)
+    if m:
+        left, right, top, bottom = (int(m.group(i)) for i in (1, 2, 3, 4))
+    return {"frame": (cx - left, cy - top, cw + left + right, ch + top + bottom),
+            "client": (cx, cy, cw, ch)}
+
+
+def kwin_unload(env, names):
+    for name in names:
+        subprocess.run(["qdbus", "org.kde.KWin", "/Scripting", "org.kde.kwin.Scripting.unloadScript",
+                        name], env=env, capture_output=True, timeout=8)
+
+
+def kwin_unpin_script(root, tag):
+    # One-shot absolute UNPIN by the compositor itself — the exact counterpart
+    # of the system menu removing the pin. No windowAdded hook: the pin must
+    # NOT come back by itself on a re-created surface.
+    js = ("(function(){var cs=workspace.clientList?workspace.clientList():workspace.windowList();"
+          "for(var i=0;i<cs.length;i++){var c=cs[i];"
+          "if(c.caption.indexOf('[" + tag + "]')>=0){c.keepAbove=false;print('VMUNPIN '+c.caption);}}})();\n")
+    path = root / ("vm-unpin-%s.js" % tag)
+    path.write_text(js)
+    return path
 
 
 def kwin_pin_script(root, tag):
@@ -503,13 +549,21 @@ def scenario_x11(root, env, probe, pinbin):
         deadline = time.monotonic() + 10
         ack_path = root / f"ack-pinmode-x11"
         attempts = 0
+        loaded = []
+        pre = ""
         while time.monotonic() < deadline:
             attempts += 1
-            kwin_pin_apply(env, pinscript, "vmpinmode%d" % attempts)
+            name = "vmpinmode%d" % attempts
+            kwin_pin_apply(env, pinscript, name)
+            loaded.append(name)
             time.sleep(1.0)
             pre = xprop_state_pid(env, editor.pid, "vm-pinmode") or ""
             if "_NET_WM_STATE_ABOVE" in pre:
                 break
+        # The pinning helper is unloaded BEFORE the mode entry: otherwise its
+        # windowAdded hook would itself re-pin the re-created surface and the
+        # proof that the PRODUCT carries the pin through the mode is vacuous.
+        kwin_unload(env, loaded)
         # READY/ACK: the probe holds its entry until the pin is confirmed —
         # the ack file is the single synchronization point, no fixed pauses.
         if "_NET_WM_STATE_ABOVE" in pre:
@@ -546,6 +600,152 @@ def scenario_x11(root, env, probe, pinbin):
               entered and exited and "_NET_WM_STATE_ABOVE" in pre and "_NET_WM_STATE_ABOVE" in inside and "_NET_WM_STATE_ABOVE" in after,
               f"entered={entered} exited={exited} pre={'ABOVE' in pre} inside={'ABOVE' in inside} after={'ABOVE' in after} "
               f"afterread={'none' if after_none else 'ok'} winid={winid_lines} afterraw={(after or 'EMPTY')[:70]}")
+
+        # --- pinrelease: externally UNPINNED before the post-it round trip ---
+        # The user pinned the window from the editor, then removed the pin
+        # through the window manager itself: the capture must honor the fresh
+        # compositor false, never the stale wish. The pin helper is unloaded
+        # before the entry so nothing re-pins the re-created surface secretly.
+        editor, elog = run_editor(env, "pinrelease", root, probe)
+        editors.append(editor)
+        time.sleep(1.2)
+        pinscript = kwin_pin_script(root, "vm-pinrelease")
+        pin_deadline = time.monotonic() + 10
+        loaded = []
+        pinned = ""
+        attempts = 0
+        while time.monotonic() < pin_deadline:
+            attempts += 1
+            name = "vmpinrel%d" % attempts
+            kwin_pin_apply(env, pinscript, name)
+            loaded.append(name)
+            time.sleep(1.0)
+            state = xprop_state_pid(env, editor.pid, "vm-pinrelease") or ""
+            if "_NET_WM_STATE_ABOVE" in state:
+                pinned = state
+                break
+        kwin_unload(env, loaded)
+        released = False
+        if pinned:
+            unpscript = kwin_unpin_script(root, "vm-pinrelease")
+            kwin_pin_apply(env, unpscript, "vmunpinrel")
+            unpin_deadline = time.monotonic() + 8
+            while time.monotonic() < unpin_deadline:
+                state = xprop_state_pid(env, editor.pid, "vm-pinrelease") or ""
+                if "_NET_WM_STATE" in state and "_NET_WM_STATE_ABOVE" not in state:
+                    released = True
+                    break
+                time.sleep(0.5)
+        if released:
+            (root / "ack-pinrelease-x11").write_text("unpinned")
+        entered = wait_line(elog.name, "pinrelease ENTERED", 14)
+        time.sleep(2.0)
+        inside = xprop_state_pid(env, editor.pid, "vm-pinrelease") or ""
+        exited = wait_line(elog.name, "pinrelease EXITED", 16)
+        time.sleep(3.5)
+        after = xprop_state_pid(env, editor.pid, "vm-pinrelease") or ""
+        editor.terminate()
+        try:
+            editor.wait(4)
+        except subprocess.TimeoutExpired:
+            editor.kill()
+            editor.wait()
+        check("x11 pinrelease: external unpin before post-it keeps unpinned after exit",
+              bool(pinned) and released and entered and exited
+              and "_NET_WM_STATE_ABOVE" in inside and "_NET_WM_STATE" in after and "_NET_WM_STATE_ABOVE" not in after,
+              f"pinned={'yes' if pinned else 'no'} released={released} entered={entered} exited={exited} "
+              f"inside={'ABOVE' in inside} after_clear={'yes' if '_NET_WM_STATE_ABOVE' not in after else 'STILL-PINNED'}")
+
+        # --- maxrestore: maximized by a physical titlebar double click, DF,
+        # out through the REAL floating button, unmaximized physically ---
+        editor, elog = run_editor(env, "maxrestore", root, probe)
+        editors.append(editor)
+        # The normal frame rect is the reference: measured once the window is
+        # fully settled in its normal state, before anything happens.
+        normal = None
+        ref_deadline = time.monotonic() + 6
+        while time.monotonic() < ref_deadline:
+            rect = frame_rect_x11(env, editor.pid)
+            state = xprop_state_pid(env, editor.pid) or ""
+            if rect and "_NET_WM_STATE" in state and "MAXIMIZED" not in state:
+                normal = rect
+                break
+            time.sleep(0.25)
+        maximized = None
+        if normal:
+            fx, fy, fw, fh = normal["frame"]
+            subprocess.run(["xdotool", "mousemove", str(int(fx + fw * 0.4)), str(fy + 12),
+                            "click", "--repeat", "2", "--delay", "95", "1"],
+                           env=env, capture_output=True, timeout=8)
+            max_deadline = time.monotonic() + 6
+            while time.monotonic() < max_deadline:
+                state = xprop_state_pid(env, editor.pid) or ""
+                if "_NET_WM_STATE_MAXIMIZED_VERT" in state and "_NET_WM_STATE_MAXIMIZED_HORZ" in state:
+                    maximized = frame_rect_x11(env, editor.pid)
+                    break
+                time.sleep(0.3)
+        if maximized:
+            (root / "ack-maxrestore-x11").write_text("maximized")
+        entered = wait_line(elog.name, "maxrestore ENTERED", 15)
+        # The probe publishes the floating button position client-relative;
+        # the click lands at the real screen position of that button.
+        clicked = False
+        point_deadline = time.monotonic() + 12
+        while time.monotonic() < point_deadline and not clicked:
+            point_file = root / "restore-point.json"
+            rect = frame_rect_x11(env, editor.pid)
+            if point_file.exists() and rect:
+                try:
+                    point = json.loads(point_file.read_text())
+                    cx, cy = rect["client"][:2]
+                    subprocess.run(["xdotool", "mousemove", str(int(cx + point["x"])), str(int(cy + point["y"])),
+                                    "click", "1"], env=env, capture_output=True, timeout=8)
+                    clicked = True
+                except (ValueError, KeyError, OSError):
+                    pass
+            if not clicked:
+                time.sleep(0.4)
+        # Back to maximized: the mode exit must restore the maximized state,
+        # and the frame rect must be the maximized one — not a client-shifted copy.
+        back = None
+        back_deadline = time.monotonic() + 10
+        while time.monotonic() < back_deadline:
+            state = xprop_state_pid(env, editor.pid) or ""
+            if "_NET_WM_STATE_MAXIMIZED_VERT" in state and "_NET_WM_STATE_FULLSCREEN" not in state:
+                back = frame_rect_x11(env, editor.pid)
+                break
+            time.sleep(0.4)
+        # Unmaximize physically again: the compositor's own memory of the
+        # normal rect must be intact — the original position AND size.
+        unmax = None
+        if back:
+            fx, fy, fw, fh = back["frame"]
+            time.sleep(0.6)
+            subprocess.run(["xdotool", "mousemove", str(int(fx + fw * 0.4)), str(fy + 12),
+                            "click", "--repeat", "2", "--delay", "95", "1"],
+                           env=env, capture_output=True, timeout=8)
+            unmax_deadline = time.monotonic() + 8
+            while time.monotonic() < unmax_deadline:
+                state = xprop_state_pid(env, editor.pid) or ""
+                if "_NET_WM_STATE" in state and "MAXIMIZED" not in state:
+                    rect = frame_rect_x11(env, editor.pid)
+                    if rect:
+                        unmax = rect
+                        break
+                time.sleep(0.4)
+        editor.terminate()
+        try:
+            editor.wait(4)
+        except subprocess.TimeoutExpired:
+            editor.kill()
+            editor.wait()
+        def close_rect(a, b):
+            return a and b and all(abs(x - y) <= 2 for x, y in zip(a["frame"], b["frame"]))
+        check("x11 maxrestore: maximized DF cycle keeps maximized back, unmaximize returns the exact normal frame rect",
+              bool(normal) and bool(maximized) and entered and clicked and bool(back) and bool(unmax)
+              and close_rect(maximized, back) and close_rect(normal, unmax),
+              f"normal={normal['frame'] if normal else None} max={'yes' if maximized else 'no'} entered={entered} "
+              f"clicked={clicked} back={back['frame'] if back else None} unmax={unmax['frame'] if unmax else None}")
 
         # --- distraction-free margins measured at the real Scintilla ---
         editor, elog = run_editor(env, "margins", root, probe)
@@ -930,15 +1130,21 @@ def scenario_wayland(root, env, probe):
         # the pin: fired before the window exists it would pin nothing at all.
         pre = False
         pin_deadline = time.monotonic() + 10
+        loaded = []
         while time.monotonic() < pin_deadline:
+            name = "vmpinmode%d" % int(time.monotonic() * 1000)
             subprocess.run(["qdbus", "org.kde.KWin", "/Scripting", "org.kde.kwin.Scripting.loadScript",
-                            str(pinscript), "vmpinmode%d" % int(time.monotonic() * 10)], env=wl, capture_output=True, timeout=8)
+                            str(pinscript), name], env=wl, capture_output=True, timeout=8)
             subprocess.run(["qdbus", "org.kde.KWin", "/Scripting", "org.kde.kwin.Scripting.start"],
                            env=wl, capture_output=True, timeout=8)
+            loaded.append(name)
             state, pre = await_state(lambda: poll("pinmode", editor.pid), "keepAbove=true", timeout=3)
             if pre:
                 break
             time.sleep(0.8)
+        # Unloaded before the entry — the hook must not re-pin the re-created
+        # surface itself, the proof belongs to the product alone.
+        kwin_unload(env, loaded)
         # READY/ACK: the probe holds its entry until the confirmed pin.
         if pre:
             (root / "ack-pinmode-wl").write_text("pinned")
@@ -967,6 +1173,139 @@ def scenario_wayland(root, env, probe):
         check("wayland pinmode: external pin true before / inside / after post-it",
               entered and exited and pre and inside and after,
               f"entered={entered} exited={exited} pre={pre} inside={inside} after={after}")
+
+        # --- pinrelease: external unpin honored before the post-it round trip ---
+        editor, elog = run_editor(wle, "pinrelease", root, probe)
+        editors.append(editor)
+        time.sleep(1.2)
+        pinscript = kwin_pin_script(root, "vm-pinrelease")
+        loaded = []
+        pinned = False
+        pin_deadline = time.monotonic() + 10
+        while time.monotonic() < pin_deadline:
+            name = "vmpinrel%d" % int(time.monotonic() * 1000)
+            kwin_pin_apply(wl, pinscript, name)
+            loaded.append(name)
+            state, pinned = await_state(lambda: poll("pinrelease", editor.pid), "keepAbove=true", timeout=3)
+            if pinned:
+                break
+        kwin_unload(wl, loaded)
+        released = False
+        if pinned:
+            unpscript = kwin_unpin_script(root, "vm-pinrelease")
+            kwin_pin_apply(wl, unpscript, "vmunpinrel")
+            state, released = await_state(lambda: poll("pinrelease", editor.pid), "keepAbove=false", timeout=8)
+        if released:
+            (root / "ack-pinrelease-wl").write_text("unpinned")
+        entered = wait_line(elog.name, "pinrelease ENTERED", 14)
+        time.sleep(2.0)
+        state, inside = await_state(lambda: poll("pinrelease", editor.pid), "keepAbove=true", timeout=6)
+        exited = wait_line(elog.name, "pinrelease EXITED", 16)
+        time.sleep(3.5)
+        deadline = time.monotonic() + 8
+        after_clear = False
+        last_line = ""
+        while time.monotonic() < deadline:
+            line = poll("pinrelease", editor.pid) or ""
+            if line:
+                last_line = line
+                if "keepAbove=false" in line:
+                    after_clear = True
+                    break
+            time.sleep(0.5)
+        editor.terminate()
+        try:
+            editor.wait(4)
+        except subprocess.TimeoutExpired:
+            editor.kill()
+            editor.wait()
+        check("wayland pinrelease: external unpin before post-it keeps unpinned after exit",
+              pinned and released and entered and exited and inside and after_clear,
+              f"pinned={pinned} released={released} entered={entered} exited={exited} inside={inside} after_clear={after_clear}")
+
+        # --- maxrestore on Wayland: maximized DF cycle keeps the normal rect ---
+        # The compositor itself maximizes/unmaximizes through its scripting —
+        # headless KWin has no physical pointer; the geometry contract under
+        # test (normal rect surviving the mode) is input-independent. The mode
+        # exit still goes through the REAL floating button, pressed by the probe.
+        editor, elog = run_editor(wle, "maxrestore", root, probe)
+        editors.append(editor)
+        normal = None
+        ref_deadline = time.monotonic() + 6
+        while time.monotonic() < ref_deadline:
+            line = poll("maxrestore", editor.pid) or ""
+            m = re.search(r"x=(-?[\d.]+) y=(-?[\d.]+) w=([\d.]+) h=([\d.]+)", line)
+            if m and "fullScreen=false" in line:
+                normal = tuple(float(m.group(i)) for i in (1, 2, 3, 4))
+                break
+            time.sleep(0.3)
+        # The probe itself maximizes the window by the client request before
+        # the entry — the harness only confirms the real compositor state.
+        maximized = False
+        if normal:
+            max_deadline = time.monotonic() + 8
+            while time.monotonic() < max_deadline:
+                line = poll("maxrestore", editor.pid) or ""
+                mm = re.search(r"w=([\d.]+) h=([\d.]+)", line)
+                if mm and normal and float(mm.group(1)) > normal[2] + 40:
+                    maximized = True
+                    break
+                time.sleep(0.4)
+        if maximized:
+            (root / "ack-maxrestore-wl").write_text("maximized")
+        entered = wait_line(elog.name, "maxrestore ENTERED", 15)
+        # The probe presses the real floating button itself (headless: no
+        # pointer); wait for the return to the maximized windowed state.
+        back = None
+        back_deadline = time.monotonic() + 16
+        while time.monotonic() < back_deadline:
+            line = poll("maxrestore", editor.pid) or ""
+            if "fullScreen=false" in line:
+                m = re.search(r"x=(-?[\d.]+) y=(-?[\d.]+) w=([\d.]+) h=([\d.]+)", line)
+                if m:
+                    wv, hv = float(m.group(3)), float(m.group(4))
+                    if normal and wv > normal[2] + 40:
+                        back = (float(m.group(1)), float(m.group(2)), wv, hv)
+                        break
+            time.sleep(0.5)
+        # Unmaximize through the compositor: the normal rect must come back —
+        # the memory belongs to KWin, the product just must not overwrite it.
+        unmax = None
+        if back:
+            unmaxjs = root / "vm-unmaximize.js"
+            unmaxjs.write_text(
+                "(function(){var cs=workspace.clientList?workspace.clientList():workspace.windowList();"
+                "for(var i=0;i<cs.length;i++){var c=cs[i];"
+                "if(c.caption.indexOf('[vm-maxrestore]')>=0){"
+                "c.setMaximize(false,false);print('VMUNMAX '+c.caption);}}})();\n")
+            kwin_pin_apply(wl, unmaxjs, "vmunmax")
+            un_deadline = time.monotonic() + 10
+            while time.monotonic() < un_deadline:
+                line = poll("maxrestore", editor.pid) or ""
+                m = re.search(r"x=(-?[\d.]+) y=(-?[\d.]+) w=([\d.]+) h=([\d.]+)", line)
+                if m and "fullScreen=false" in line:
+                    wv = float(m.group(3))
+                    if normal and abs(wv - normal[2]) < 40:
+                        unmax = (float(m.group(1)), float(m.group(2)), wv, float(m.group(4)))
+                        break
+                time.sleep(0.5)
+        editor.terminate()
+        try:
+            editor.wait(4)
+        except subprocess.TimeoutExpired:
+            editor.kill()
+            editor.wait()
+        def close4(a, b, tol=8.0):
+            return a and b and all(abs(x - y) <= tol for x, y in zip(a, b))
+        tail_lines = []
+        for line in observer_output:
+            marker = line.find("VMOBS ")
+            if marker >= 0 and ("pid=%d " % editor.pid) in line:
+                tail_lines.append(line[marker:].strip()[:120])
+        check("wayland maxrestore: maximized DF cycle keeps maximized back, unmaximize returns the normal rect",
+              bool(normal) and maximized and entered and bool(back) and bool(unmax)
+              and close4(normal, unmax),
+              f"normal={normal} max={maximized} entered={entered} back={back} unmax={unmax} tail={tail_lines[-6:]}")
 
         # Distraction-free margins at the real Scintilla of the active view.
         editor, elog = run_editor(wle, "margins", root, probe)

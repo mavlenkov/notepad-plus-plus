@@ -10,6 +10,7 @@
 #include <QMenu>
 #include <QProcessEnvironment>
 #include <QTimer>
+#include <QToolButton>
 #include <QFile>
 #include <functional>
 #include <QWindow>
@@ -148,7 +149,8 @@ void run()
 	else if (stage == "alwaysontop" || stage == "alwaystoggle" || stage == "reflect" || stage == "absent") id = IDM_VIEW_ALWAYSONTOP;
 	else if (stage == "distractionfree" || stage == "margins") id = IDM_VIEW_DISTRACTIONFREE;
 	else if (stage == "pinpair") id = IDM_VIEW_ALWAYSONTOP;
-	else if (stage == "pinmode") id = IDM_VIEW_POSTIT;
+	else if (stage == "pinmode" || stage == "pinrelease") id = IDM_VIEW_POSTIT;
+	else if (stage == "maxrestore") id = IDM_VIEW_DISTRACTIONFREE;
 	else qFatal("vm-compositor: unknown stage");
 	for (auto *a : window->findChildren<QAction *>())
 		if (a->data().toInt() == id)
@@ -263,7 +265,23 @@ void run()
 				});
 				return;
 			}
-			if (stage == "pinmode")
+			if (stage == "pinrelease")
+			{
+				// The exact user sequence: the window is pinned FROM THE
+				// EDITOR first (the wish cache inside the product goes true),
+				// and only afterwards the driver removes the pin through the
+				// window manager itself. The capture at the mode entry must
+				// then honor the fresh compositor false, not the stale wish.
+				for (auto *pin : window->findChildren<QAction *>())
+					if (pin->data().toInt() == IDM_VIEW_ALWAYSONTOP)
+					{
+						pin->trigger();
+						break;
+					}
+				std::printf("STAGE pinrelease PINNED-FROM-EDITOR\n");
+				std::fflush(stdout);
+			}
+			if (stage == "pinmode" || stage == "pinrelease")
 			{
 				// The driver pins the window externally first; the mode is
 				// entered and left while the compositor measures that the
@@ -273,14 +291,14 @@ void run()
 				// the ack file — a fixed pause would either race the pin or
 				// waste the proof. The fallback timeout keeps a broken driver
 				// from hanging the stage forever.
-				std::printf("STAGE pinmode WINID=%lx\n", (unsigned long)window->winId());
-				std::printf("STAGE pinmode READY\n");
+				std::printf("STAGE %s WINID=%lx\n", stage.constData(), (unsigned long)window->winId());
+				std::printf("STAGE %s READY\n", stage.constData());
 				std::fflush(stdout);
 				const QString ackPath = QString::fromUtf8(qgetenv("PREVIEW_VM_ACK"));
 				auto *gate = new QTimer(window);
 				gate->setInterval(150);
 				auto *elapsed = new int(0);
-				QObject::connect(gate, &QTimer::timeout, window, [gate, ackPath, elapsed, a, window]() {
+				QObject::connect(gate, &QTimer::timeout, window, [gate, ackPath, elapsed, a, window, stage]() {
 					*elapsed += 150;
 					const bool acked = !ackPath.isEmpty() && QFile::exists(ackPath);
 					if (!acked && *elapsed < 9000)
@@ -289,20 +307,82 @@ void run()
 					gate->deleteLater();
 					delete elapsed;
 					a->trigger();
-					std::printf("STAGE pinmode ENTERED\n");
+					std::printf("STAGE %s ENTERED\n", stage.constData());
 					std::fflush(stdout);
-					QTimer::singleShot(6000, window, []() {
-						std::printf("STAGE pinmode INSIDE\n");
+					QTimer::singleShot(6000, window, [stage]() {
+						std::printf("STAGE %s INSIDE\n", stage.constData());
 						std::fflush(stdout);
 					});
-					QTimer::singleShot(8000, window, [a, window]() {
+					QTimer::singleShot(8000, window, [a, window, stage]() {
 						a->trigger();
-						std::printf("STAGE pinmode EXITED\n");
+						std::printf("STAGE %s EXITED\n", stage.constData());
 						std::fflush(stdout);
-						QTimer::singleShot(3500, window, [window]() {
-							std::printf("STAGE pinmode WINID-AFTER=%lx\n", (unsigned long)window->winId());
+						QTimer::singleShot(3500, window, [window, stage]() {
+							std::printf("STAGE %s WINID-AFTER=%lx\n", stage.constData(), (unsigned long)window->winId());
 							std::fflush(stdout);
 						});
+					});
+				});
+				gate->start();
+				return;
+			}
+			if (stage == "maxrestore")
+			{
+				// The driver maximizes the window by a physical double click
+				// on the real titlebar first, then drops the ack: the mode is
+				// entered from the genuinely maximized state. Once inside, the
+				// probe publishes the floating restore button position so the
+				// driver can click the REAL button — the exit path a user has.
+				if (qgetenv("PREVIEW_VM_BUTTON") == "auto")
+				{
+					// Client-initiated maximization: the compositor state is the
+					// same maximized the user's titlebar double click produces,
+					// and the client side of Qt is guaranteed to know it — a
+					// scripting-driven maximize in the headless compositor does
+					// not carry that guarantee.
+					window->showMaximized();
+					std::printf("STAGE maxrestore SELFMAX state=%d\n", int(window->windowState()));
+				}
+				std::printf("STAGE maxrestore READY\n");
+				std::fflush(stdout);
+				const QString ackPath = QString::fromUtf8(qgetenv("PREVIEW_VM_ACK"));
+				const QString rootPath = QString::fromUtf8(qgetenv("PREVIEW_VM_ROOT"));
+				auto *gate = new QTimer(window);
+				gate->setInterval(150);
+				auto *elapsed = new int(0);
+				QObject::connect(gate, &QTimer::timeout, window, [gate, ackPath, rootPath, elapsed, a, window]() {
+					*elapsed += 150;
+					const bool acked = !ackPath.isEmpty() && QFile::exists(ackPath);
+					if (!acked && *elapsed < 12000)
+						return;
+					gate->stop();
+					gate->deleteLater();
+					delete elapsed;
+					std::printf("STAGE maxrestore PRESTATE state=%d\n", int(window->windowState()));
+					std::fflush(stdout);
+					a->trigger();
+					std::printf("STAGE maxrestore ENTERED\n");
+					std::fflush(stdout);
+					QTimer::singleShot(2500, window, [window, rootPath]() {
+						for (auto *button : window->findChildren<QToolButton *>())
+							if (button->isVisible() && button->parent() == window)
+							{
+								const QPoint center = button->pos() + QPoint(button->width() / 2, button->height() / 2);
+								QFile out(rootPath + "/restore-point.json");
+								if (out.open(QIODevice::WriteOnly))
+								{
+									out.write(QString("{\"x\":%1,\"y\":%2}").arg(center.x()).arg(center.y()).toUtf8());
+									out.close();
+								}
+								std::printf("STAGE maxrestore BUTTON x=%d y=%d\n", center.x(), center.y());
+								std::fflush(stdout);
+								// Headless Wayland has no pointer the driver could
+								// move: there the probe presses the REAL button
+								// itself — same button, same click handler, same
+								// exit path — while X11 is clicked physically.
+								if (qgetenv("PREVIEW_VM_BUTTON") == "auto")
+									QTimer::singleShot(3000, button, [button]() { button->click(); });
+							}
 					});
 				});
 				gate->start();
