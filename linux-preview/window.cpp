@@ -3396,6 +3396,85 @@ void PreviewWindow::addEditMenu()
 					break;
 			}
 		});
+	// Edit > Multi-select: the ten commands of the original multiSelectALL/Next
+	// submenus plus Skip/Undo, byte-for-byte the logic of NppCommands.cpp over the
+	// same Scintilla messages. The last used search flag is shared across documents
+	// exactly like the upstream _multiSelectFlag member.
+	for (int id : {IDM_EDIT_MULTISELECTALL, IDM_EDIT_MULTISELECTALLMATCHCASE, IDM_EDIT_MULTISELECTALLWHOLEWORD,
+			IDM_EDIT_MULTISELECTALLMATCHCASEWHOLEWORD, IDM_EDIT_MULTISELECTNEXT, IDM_EDIT_MULTISELECTNEXTMATCHCASE,
+			IDM_EDIT_MULTISELECTNEXTWHOLEWORD, IDM_EDIT_MULTISELECTNEXTMATCHCASEWHOLEWORD,
+			IDM_EDIT_MULTISELECTUNDO, IDM_EDIT_MULTISELECTSSKIP})
+		onCommand(id, [this, id] {
+			auto *page = currentDocument();
+			if (!page)
+				return;
+			static int multiSelectFlag = 0;
+			const auto flagOf = [](int command) -> int {
+				switch (command)
+				{
+					case IDM_EDIT_MULTISELECTALLMATCHCASE:
+					case IDM_EDIT_MULTISELECTNEXTMATCHCASE: return SCFIND_MATCHCASE;
+					case IDM_EDIT_MULTISELECTALLWHOLEWORD:
+					case IDM_EDIT_MULTISELECTNEXTWHOLEWORD: return SCFIND_WHOLEWORD;
+					case IDM_EDIT_MULTISELECTALLMATCHCASEWHOLEWORD:
+					case IDM_EDIT_MULTISELECTNEXTMATCHCASEWHOLEWORD: return SCFIND_MATCHCASE | SCFIND_WHOLEWORD;
+				}
+				return 0;
+			};
+			switch (id)
+			{
+				case IDM_EDIT_MULTISELECTALL:
+				case IDM_EDIT_MULTISELECTALLMATCHCASE:
+				case IDM_EDIT_MULTISELECTALLWHOLEWORD:
+				case IDM_EDIT_MULTISELECTALLMATCHCASEWHOLEWORD:
+				{
+					multiSelectFlag = flagOf(id);
+					// Not hasSelection(): with multi-selection active and an empty main
+					// selection MULTIPLESELECTADDEACH loops forever upstream.
+					if (page->send(SCI_GETSELECTIONSTART) == page->send(SCI_GETSELECTIONEND))
+					{
+						const qint64 caret = page->send(SCI_GETCURRENTPOS);
+						const qint64 start = page->send(SCI_WORDSTARTPOSITION, caret, 1);
+						const qint64 end = page->send(SCI_WORDENDPOSITION, caret, 1);
+						if (start != end)
+						{
+							page->send(SCI_SETSELECTIONSTART, start);
+							page->send(SCI_SETSELECTIONEND, end);
+						}
+					}
+					page->send(SCI_TARGETWHOLEDOCUMENT);
+					page->send(SCI_SETSEARCHFLAGS, multiSelectFlag);
+					page->send(SCI_MULTIPLESELECTADDEACH);
+					break;
+				}
+				case IDM_EDIT_MULTISELECTNEXT:
+				case IDM_EDIT_MULTISELECTNEXTMATCHCASE:
+				case IDM_EDIT_MULTISELECTNEXTWHOLEWORD:
+				case IDM_EDIT_MULTISELECTNEXTMATCHCASEWHOLEWORD:
+					multiSelectFlag = flagOf(id);
+					page->send(SCI_TARGETWHOLEDOCUMENT);
+					page->send(SCI_SETSEARCHFLAGS, multiSelectFlag);
+					page->send(SCI_MULTIPLESELECTADDNEXT);
+					break;
+				case IDM_EDIT_MULTISELECTUNDO:
+				{
+					const qint64 n = page->send(SCI_GETSELECTIONS);
+					if (n > 0)
+						page->send(SCI_DROPSELECTIONN, n - 1);
+					break;
+				}
+				case IDM_EDIT_MULTISELECTSSKIP:
+				{
+					page->send(SCI_TARGETWHOLEDOCUMENT);
+					page->send(SCI_SETSEARCHFLAGS, multiSelectFlag); // the last used flag, like upstream
+					page->send(SCI_MULTIPLESELECTADDNEXT);
+					const qint64 n = page->send(SCI_GETSELECTIONS);
+					if (n > 1)
+						page->send(SCI_DROPSELECTIONN, n - 2);
+					break;
+				}
+			}
+		});
 	for (int id : {IDM_TOOL_MD5_GENERATE, IDM_TOOL_SHA1_GENERATE, IDM_TOOL_SHA256_GENERATE, IDM_TOOL_SHA512_GENERATE})
 		onCommand(id, [this, id] {
 			auto algorithm = NppHash::Algorithm::Md5;

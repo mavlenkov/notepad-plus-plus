@@ -127,6 +127,13 @@ if [[ $probe == autocompletion ]]; then
     done
     exit 0
 fi
+if [[ $probe == multiselect ]]; then
+    printf '\x09\xee\xef\x09\xfa\x40\x0d\x0a' > cp932ms.txt
+    for run in "${NPP_UI_LANGUAGE:-russian}" english; do
+        timeout 60s "${probe_env[@]}" NPP_UI_LANGUAGE="$run" "$preview/work/npp-linux-preview" -nosession second.txt unicode.txt cp932ms.txt
+    done
+    exit 0
+fi
 if [[ $probe == comments ]]; then
     for run in "$NPP_UI_LANGUAGE" english; do
         printf '\x09\xee\xef\x09\xfa\x40\x0d\x0a' > cp932c.txt

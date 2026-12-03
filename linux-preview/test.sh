@@ -31,6 +31,7 @@ python3 "$preview/tests/startup.py"
 "$preview/tests/documents.sh" blank-operations
 "$preview/tests/documents.sh" comments
 "$preview/tests/documents.sh" autocompletion
+"$preview/tests/documents.sh" multiselect
 "$preview/tests/documents.sh" hash-tools
 "$preview/tests/documents.sh" about-tools
 "$preview/tests/documents.sh" print
