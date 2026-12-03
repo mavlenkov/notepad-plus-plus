@@ -1,6 +1,7 @@
 // End-to-end probe for printing: real menu commands, the real system print
 // dialog automated into private pdf files, physical output validated with poppler.
 #include <cstdio>
+#include <cmath>
 
 #include <QApplication>
 #include <QDir>
@@ -15,6 +16,11 @@
 #include <QProcess>
 #include <QSettings>
 #include <QSet>
+#include <QImage>
+#include <QPdfWriter>
+#include <QPainter>
+#include <QFontDatabase>
+#include <QPageSize>
 #include <QListWidget>
 #include <QCheckBox>
 #include <QComboBox>
@@ -123,6 +129,80 @@ QSet<QString> pdfInkColors(const QString &path)
 				colors.insert(line.mid(pos + 7).section(u'"', 0, 0).toLower());
 		}
 	return colors;
+}
+
+
+// All (x, y) positions of a needle word in physical pdf points, in reading order.
+QList<QPair<double, double>> pdfWordPositions(const QString &path, const QString &needle)
+{
+	QProcess process;
+	process.start(QStringLiteral("pdftotext"), {QStringLiteral("-bbox"), path, QStringLiteral("-")});
+	check(process.waitForFinished(15000), "pdftotext bbox positions runs");
+	const QString out = QString::fromUtf8(process.readAllStandardOutput());
+	QList<QPair<double, double>> positions;
+	for (const QString &line : out.split(u'\n'))
+		if (line.contains(QStringLiteral("<word")) && line.contains(u'>' + needle + u'<'))
+		{
+			double x = -1, y = -1;
+			for (const QString &attr : {QStringLiteral("xMin=\""), QStringLiteral("yMin=\"")})
+			{
+				const int pos = line.indexOf(attr);
+				if (pos >= 0)
+				{
+					if (attr.startsWith(QStringLiteral("x")))
+						x = line.mid(pos + attr.size()).section(u'"', 0, 0).toDouble();
+					else
+						y = line.mid(pos + attr.size()).section(u'"', 0, 0).toDouble();
+				}
+			}
+			positions.append({x, y});
+		}
+	return positions;
+}
+
+// Non-white pixel count of the first page rasterised at 100 dpi: physical ink
+// proof independent of text extraction and font encoding.
+long pdfInkPixels(const QString &path)
+{
+	QProcess process;
+	process.start(QStringLiteral("pdftoppm"), {QStringLiteral("-r"), QStringLiteral("100"), QStringLiteral("-f"), QStringLiteral("1"),
+		QStringLiteral("-l"), QStringLiteral("1"), QStringLiteral("-png"), QStringLiteral("-singlefile"), path, path + QStringLiteral(".ink")});
+	check(process.waitForFinished(15000), "pdftoppm runs");
+	QImage image(path + QStringLiteral(".ink.png"));
+	check(!image.isNull(), "rasterised page readable");
+	long dark = 0;
+	for (int yy = 0; yy < image.height(); ++yy)
+		for (int xx = 0; xx < image.width(); ++xx)
+			if (qGray(image.pixel(xx, yy)) < 128)
+				++dark;
+	QFile::remove(path + QStringLiteral(".ink.png"));
+	return dark;
+}
+
+
+// Saturated (clearly coloured, non-gray) pixel count of the first page: the
+// colour emoji face is saturated while black text and tofu outlines are not,
+// so this physically distinguishes a printed colour glyph from blank space.
+long pdfSaturatedPixels(const QString &path)
+{
+	QProcess process;
+	process.start(QStringLiteral("pdftoppm"), {QStringLiteral("-r"), QStringLiteral("100"), QStringLiteral("-f"), QStringLiteral("1"),
+		QStringLiteral("-l"), QStringLiteral("1"), QStringLiteral("-png"), QStringLiteral("-singlefile"), path, path + QStringLiteral(".sat")});
+	check(process.waitForFinished(15000), "pdftoppm saturation run");
+	QImage image(path + QStringLiteral(".sat.png"));
+	check(!image.isNull(), "saturation raster readable");
+	long coloured = 0;
+	for (int yy = 0; yy < image.height(); ++yy)
+		for (int xx = 0; xx < image.width(); ++xx)
+		{
+			const QRgb px = image.pixel(xx, yy);
+			const int hi = qMax(qMax(qRed(px), qGreen(px)), qBlue(px));
+			const int lo = qMin(qMin(qRed(px), qGreen(px)), qBlue(px));
+			if (hi - lo > 40 && hi < 250)
+				++coloured;
+		}
+	QFile::remove(path + QStringLiteral(".sat.png"));
+	return coloured;
 }
 
 int pdfPages(const QString &path)
@@ -643,6 +723,136 @@ void verify()
 		writePrintSetting(QStringLiteral("headerFontSize"), 0);
 	}
 
+
+	// 17. Tab stops of the upstream layout: at width 4 one leading tab aligns
+	// exactly with four spaces, and a mid-line tab advances to the next multiple.
+	{
+		auto *doc = editor(*window);
+		doc->send(SCI_SETTABWIDTH, 4);
+		reset(*doc, QByteArray("\tTMARK\n    TMARK\nab\tXMID\nab  XMID\n"));
+		const QString tabPdf = dir + QStringLiteral("/tabs.pdf");
+		printCurrentToPdf(*window, tabPdf);
+		const auto tmarks = pdfWordPositions(tabPdf, QStringLiteral("TMARK"));
+		check(tmarks.size() == 2, "both TMARK words physically present");
+		check(tmarks[0].first > 0 && std::abs(tmarks[0].first - tmarks[1].first) < 2.0,
+			"leading tab aligns with four spaces at width 4");
+		const auto xmids = pdfWordPositions(tabPdf, QStringLiteral("XMID"));
+		check(xmids.size() == 2, "both XMID words physically present");
+		check(std::abs(xmids[0].first - xmids[1].first) < 2.0, "mid-line tab advances to the next stop from line start");
+		// No tab glyph ink: extraction must not contain replacement/control marks.
+		const QString tabOut = pdfText(tabPdf);
+		check(!tabOut.contains(u'\u2409') && !tabOut.contains(u'\ufffd'), "tab itself leaves no visible glyph");
+	}
+
+	// 18. Tabs inside styled text and across a wrap boundary keep their geometry.
+	{
+		auto *doc = editor(*window);
+		reset(*doc, QByteArray("int\tstyled;\n"));
+		command(*window, IDM_LANG_CPP);
+		pumpEvents(120);
+		doc->send(SCI_COLOURISE, 0, -1);
+		const QString styledTabPdf = dir + QStringLiteral("/tab-styled.pdf");
+		printCurrentToPdf(*window, styledTabPdf);
+		const auto words = pdfWordPositions(styledTabPdf, QStringLiteral("styled;"));
+		check(words.size() == 1 && words[0].first > 0, "tab after a style change positions the next token measurably");
+		command(*window, IDM_LANG_TEXT);
+		pumpEvents(100);
+		QByteArray longTab = "\tDEEP";
+		for (int i = 0; i < 130; ++i)
+			longTab += "x";
+		longTab += "\tWRAPMARK tail\n";
+		reset(*doc, longTab);
+		const QString wrapTabPdf = dir + QStringLiteral("/tab-wrap.pdf");
+		printCurrentToPdf(*window, wrapTabPdf);
+		check(pdfText(wrapTabPdf).contains(QStringLiteral("WRAPMARK")), "tab in a wrapped line keeps the trailing text printable");
+		doc->send(SCI_SETTABWIDTH, 4);
+	}
+
+	// 19. Astral-plane glyphs: even where extraction drops them, the ink and the
+	// geometry prove them, measured against a plain Qt reference rendering.
+	{
+		auto *doc = editor(*window);
+		const QByteArray emoji = QByteArray::fromHex("f09f9880"); // U+1F600
+		const QByteArray mathA = QByteArray::fromHex("f09d9080"); // U+1D400
+		reset(*doc, QByteArray("A") + emoji + QByteArray("B\n"));
+		const QString astralPdf = dir + QStringLiteral("/astral.pdf");
+		printCurrentToPdf(*window, astralPdf);
+		// Reference: the same string painted by a normal minimal Qt example.
+		const QString refPdf = dir + QStringLiteral("/astral-reference.pdf");
+		{
+			QPdfWriter writer(refPdf);
+			writer.setPageSize(QPageSize(QPageSize::A4));
+			writer.setResolution(100);
+			QPainter painter(&writer);
+			QFont font = QFontDatabase::systemFont(QFontDatabase::FixedFont);
+			font.setPixelSize(24);
+			painter.setFont(font);
+			painter.drawText(QPointF(100, 200), QString::fromUtf8(QByteArray("A") + emoji + QByteArray("B")));
+			painter.end();
+		}
+		// Geometry: extraction drops the emoji in BOTH renderings, yet the
+		// sentinel B sits beyond one plain glyph width after the A — the astral
+		// glyph physically occupies width; the offsets agree with the reference.
+		const auto offsets = [](const QString &pdf) {
+			QProcess process;
+			process.start(QStringLiteral("pdftotext"), {QStringLiteral("-bbox"), pdf, QStringLiteral("-")});
+			if (!process.waitForFinished(15000))
+				qFatal("Print: bbox geometry run failed");
+			double ax = -1, aw = -1, bx = -1;
+			for (const QString &line : QString::fromUtf8(process.readAllStandardOutput()).split(u'\n'))
+			{
+				if (!line.contains(QStringLiteral("<word")))
+					continue;
+				const auto attr = [&](const QString &name) {
+					const int pos = line.indexOf(name + QStringLiteral("=\""));
+					return pos < 0 ? -1.0 : line.mid(pos + name.size() + 2).section(u'"', 0, 0).toDouble();
+				};
+				if (line.contains(QStringLiteral(">A<")) && ax < 0)
+				{
+					ax = attr(QStringLiteral("xMin"));
+					aw = attr(QStringLiteral("xMax")) - ax;
+				}
+				else if (line.contains(QStringLiteral(">B<")) && bx < 0)
+					bx = attr(QStringLiteral("xMin"));
+			}
+			return std::tuple{ax, aw, bx};
+		};
+		const auto [ax, aw, bx] = offsets(astralPdf);
+		check(ax > 0 && bx > ax, "sentinel letters extracted around the dropped astral glyph");
+		check(bx - ax > aw * 1.5, "astral glyph physically occupies width beyond one ascii cell");
+		const auto [rax, raw, rbx] = offsets(refPdf);
+		check(rax > 0 && rbx > rax && rbx - rax > raw * 1.5, "qt reference shows the same extraction dropout and width");
+		const double ratio = (bx - ax) / (rbx - rax);
+		check(ratio > 0.3 && ratio < 3.0, "printed astral geometry matches the qt reference proportion");
+		// Raster ink proof: the emoji page carries clearly more ink than the same
+		// fixture without any astral glyph, of the reference order of magnitude.
+		const long inkEmoji = pdfInkPixels(astralPdf);
+		reset(*doc, QByteArray("AB\n"));
+		const QString plainPdf = dir + QStringLiteral("/astral-plain.pdf");
+		printCurrentToPdf(*window, plainPdf);
+		const long inkPlain = pdfInkPixels(plainPdf);
+		check(inkEmoji > inkPlain + 20, "astral glyph leaves physical ink beyond the ascii baseline");
+		// The colour emoji face is saturated yellow: present in our print, absent
+		// from the plain ascii control — the physical colour-glyph proof.
+		check(pdfSaturatedPixels(astralPdf) > 50, "colour emoji physically prints as saturated colour ink");
+		check(pdfSaturatedPixels(plainPdf) < 20, "ascii control carries no saturated ink");
+		const long inkRef = pdfInkPixels(refPdf);
+		check(inkRef > 50, "qt reference rendering of the same string carries ink");
+		// Surrogate pairs are never torn at a wrap boundary: a long run of pairs
+		// followed by an ascii sentinel must keep the sentinel extractable after
+		// wrapping, and the math letter of another plane prints as ink as well.
+		QByteArray wide;
+		for (int i = 0; i < 120; ++i)
+			wide += mathA;
+		wide += "WRAPEND\n";
+		reset(*doc, wide);
+		const QString tornPdf = dir + QStringLiteral("/astral-wrap.pdf");
+		printCurrentToPdf(*window, tornPdf);
+		const QString tornOut = pdfText(tornPdf);
+		check(tornOut.contains(QStringLiteral("WRAPEND")), "ascii sentinel after wrapped astral pairs survives intact");
+		check(pdfInkPixels(tornPdf) > inkPlain, "wrapped astral pairs leave physical ink on the page");
+	}
+
 	// 16. Page setup persistence: an accepted print stores the layout in the ini.
 	check(QFile::exists(iniPath()), "isolated settings ini exists");
 	QSettings reader(iniPath(), QSettings::IniFormat);
@@ -666,7 +876,7 @@ void verify()
 	}
 	QApplication::processEvents();
 
-	printf("PASS print commands: selection default and explicit all-pages, millimetre margins proven by physical geometry, header/footer variables expanded, page range, cancel sends nothing, print now dialogless%s, lexer colours per color options, preferences gui drives ink and line numbers, form feed breaks, layout persists%s, document/undo/selection untouched\n",
+	printf("PASS print commands: selection default and explicit all-pages, millimetre margins proven by physical geometry, header/footer variables expanded, page range, cancel sends nothing, print now dialogless%s, lexer colours per color options, preferences gui drives ink and line numbers, form feed breaks, tab stops and astral planes proven physically, layout persists%s, document/undo/selection untouched\n",
 		capture.isEmpty() ? "" : " and physically spooled",
 		restartPass ? " across the restart" : "");
 	qApp->quit();

@@ -14,6 +14,7 @@
 #include <QFontDatabase>
 #include <QFontMetricsF>
 #include <QLocale>
+#include <QImage>
 #include <QPainter>
 #include <QPrintDialog>
 #include <QPrinter>
@@ -202,10 +203,20 @@ inline StyledText decodeStyled(const QByteArray &bytes, const QByteArray &styleB
 	return out;
 }
 
+// Horizontal tab advance like the upstream layout: positions are multiples of
+// the document tab width measured from the visual line start.
+inline qreal tabAdvance(qreal x, qreal tabWidthPx)
+{
+	if (tabWidthPx <= 0)
+		return 0;
+	return (std::floor(x / tabWidthPx) + 1) * tabWidthPx - x;
+}
+
 inline Layout layoutDocument(const StyledText &styled, int firstLineNumber,
 	const QList<StylePrint> &stylePrints, const QFont &marginFont,
 	const QFont &headerFont, const QFont &footerFont,
-	const Settings &settings, qreal pageWidth, qreal pageHeight, qreal mmToDevice, qreal printMargin, qreal lineHeight)
+	const Settings &settings, qreal pageWidth, qreal pageHeight, qreal mmToDevice, qreal printMargin, qreal lineHeight,
+	qreal tabWidthPx)
 {
 	Layout layout;
 	layout.lineHeight = lineHeight;
@@ -275,18 +286,35 @@ inline Layout layoutDocument(const StyledText &styled, int firstLineNumber,
 		{
 			int pieceEnd = pos;
 			qreal width = 0;
+			// Measure in whole units: a tab advances to the next stop like the
+			// upstream layout; a surrogate pair is one glyph and is never torn,
+			// neither by measurement nor by the wrap boundary.
+			const auto unitAt = [&](int at, int &unitLen) -> qreal {
+				unitLen = 1;
+				const QChar ch = styled.text.at(at);
+				if (ch == u'\t')
+					return tabAdvance(width, tabWidthPx);
+				if (ch.isHighSurrogate() && at + 1 < end && styled.text.at(at + 1).isLowSurrogate())
+					unitLen = 2;
+				const quint8 style = styled.styles.value(at);
+				const auto &sp = stylePrints.value(style, stylePrints.first());
+				return sp.metrics.horizontalAdvance(styled.text.mid(at, unitLen));
+			};
 			while (pieceEnd < end)
 			{
-				const quint8 style = styled.styles.value(pieceEnd);
-				const auto &sp = stylePrints.value(style, stylePrints.first());
-				const qreal advance = sp.metrics.horizontalAdvance(styled.text.at(pieceEnd));
+				int unitLen = 1;
+				const qreal advance = unitAt(pieceEnd, unitLen);
 				if (pieceEnd > pos && width + advance > wrapWidth)
 					break;
 				width += advance;
-				++pieceEnd;
+				pieceEnd += unitLen;
 			}
 			if (pieceEnd == pos && end > pos)
-				++pieceEnd;
+			{
+				int unitLen = 1;
+				unitAt(pieceEnd, unitLen);
+				pieceEnd += unitLen;
+			}
 			if (y + layout.lineHeight > layout.textBottom + 0.5)
 			{
 				layout.pages.append(QList<VisualLine>());
@@ -423,8 +451,11 @@ inline int printBytes(ScintillaEditBase &editor, QPrinter &printer, qint64 start
 		settings.footerFontBold, settings.footerFontItalic, font, resolution);
 	const QRectF pageRect = printer.pageRect(QPrinter::DevicePixel);
 	const int firstLine = settings.lineNumbers ? int(editor.send(SCI_LINEFROMPOSITION, startPos)) : 0;
+	// Upstream tab stops: multiples of SCI_GETTABWIDTH space widths of the document font.
+	const qreal spaceWidth = QFontMetricsF(font).horizontalAdvance(u' ');
+	const qreal tabWidthPx = qMax(1, int(editor.send(SCI_GETTABWIDTH))) * spaceWidth;
 	const Layout layout = layoutDocument(styled, firstLine, stylePrints, marginFont, headerFont, footerFont,
-		settings, pageRect.width(), pageRect.height(), resolution / 25.4, printMargin, lineHeight);
+		settings, pageRect.width(), pageRect.height(), resolution / 25.4, printMargin, lineHeight, tabWidthPx);
 
 	QPainter painter;
 	if (!painter.begin(&printer))
@@ -481,13 +512,48 @@ inline int printBytes(ScintillaEditBase &editor, QPrinter &printer, qint64 start
 				painter.drawText(QRectF(layout.textLeft - layout.numberWidth, y, layout.numberWidth - headerMetrics.horizontalAdvance(u' '), layout.lineHeight),
 					Qt::AlignRight, QString::number(line.number));
 			}
-			// Draw the text in runs of equal style with their print colours.
+			// Draw the text in runs of equal style with their print colours. Tabs
+			// are position advances of the upstream layout, never painted glyphs.
 			qreal x = layout.textLeft;
 			int pos = 0;
 			while (pos < line.text.size())
 			{
+				if (line.text.at(pos) == u'\t')
+				{
+					x += tabAdvance(x - layout.textLeft, tabWidthPx);
+					++pos;
+					continue;
+				}
+				// Astral-plane glyphs come from color bitmap fonts (CBDT), which
+				// cannot embed into a pdf as vector outlines — the Qt pdf engine
+				// silently drops them. Paint them as embedded bitmaps like the
+				// on-screen pipeline does, keeping the width already measured.
+				if (line.text.at(pos).isHighSurrogate() && pos + 1 < line.text.size() && line.text.at(pos + 1).isLowSurrogate())
+				{
+					const QString glyph = line.text.mid(pos, 2);
+					const auto &sp = stylePrints.value(line.styles.value(pos), stylePrints.first());
+					const qreal advance = sp.metrics.horizontalAdvance(glyph);
+					if (sp.back != QColor(Qt::white))
+						painter.fillRect(QRectF(x, y, advance, layout.lineHeight), sp.back);
+					const int w = qMax(1, int(std::ceil(advance)));
+					const int h = qMax(1, int(std::ceil(sp.metrics.height())));
+					QImage bitmap(w, h, QImage::Format_ARGB32);
+					bitmap.fill(Qt::transparent);
+					{
+						QPainter bitmapPainter(&bitmap);
+						bitmapPainter.setFont(sp.font);
+						bitmapPainter.setPen(sp.fore);
+						bitmapPainter.drawText(QPointF(0, sp.metrics.ascent()), glyph);
+						bitmapPainter.end();
+					}
+					painter.drawImage(QRectF(x, y, advance, sp.metrics.height()), bitmap);
+					x += advance;
+					pos += 2;
+					continue;
+				}
 				int runEnd = pos + 1;
-				while (runEnd < line.text.size() && line.styles.value(runEnd) == line.styles.value(pos))
+				while (runEnd < line.text.size() && line.styles.value(runEnd) == line.styles.value(pos) && line.text.at(runEnd) != u'\t'
+					&& !(line.text.at(runEnd).isHighSurrogate() && runEnd + 1 < line.text.size() && line.text.at(runEnd + 1).isLowSurrogate()))
 					++runEnd;
 				const QString run = line.text.mid(pos, runEnd - pos);
 				const auto &sp = stylePrints.value(line.styles.value(pos), stylePrints.first());
