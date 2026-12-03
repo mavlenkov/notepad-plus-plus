@@ -13,7 +13,7 @@ export QT_QPA_PLATFORMTHEME=generic
 unset SESSION_MANAGER DBUS_SESSION_BUS_ADDRESS NPP_PREVIEW_SNAPSHOT
 c++ -std=c++17 -fPIC -shared -Wall -Wextra -DSCINTILLA_QT=1 \
     -I"$repo/scintilla/qt/ScintillaEditBase" -I"$repo/scintilla/include" -I"$repo/scintilla/src" \
-    -I"$repo/PowerEditor/src" -I"$repo/lexilla/include" -I"$preview" -I"$preview/work" "$preview/tests/$probe.cpp" "@$preview/work/qt-widgets.flags" -o "$case_dir/test.so"
+    -I"$repo/PowerEditor/src" -I"$repo/lexilla/include" -I"$preview" -I"$preview/work" "$preview/tests/$probe.cpp" "@$preview/work/qt-widgets.flags" -I/usr/include/qt6/QtTest -lQt6Test -o "$case_dir/test.so"
 cd -- "$case_dir"
 touch fixture.txt
 QT_QPA_PLATFORM=offscreen timeout 60s env LD_LIBRARY_PATH="$case_dir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" LD_PRELOAD=test.so \

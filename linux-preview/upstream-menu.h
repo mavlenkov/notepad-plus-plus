@@ -20,6 +20,7 @@ public:
 	QMenu *documentListMenu() const { return _documentListMenu; }
 
 private:
+	QMenuBar *_bar = nullptr;
 	QHash<int, QAction *> _commands;
 	QHash<int, QList<QKeySequence>> _bindings;
 	QMenu *_windowMenu = nullptr;
@@ -27,7 +28,7 @@ private:
 	QMenu *_documentListMenu = nullptr;
 };
 
-inline UpstreamMenu::UpstreamMenu(QMenuBar *bar) : QObject(bar)
+inline UpstreamMenu::UpstreamMenu(QMenuBar *bar) : QObject(bar), _bar(bar)
 {
 	enum class Kind { Menu, Window, DropList, Command, RecentCommand, QuickCommand, Separator };
 	struct Entry
@@ -116,6 +117,12 @@ inline QAction *UpstreamMenu::activate(int id)
 	if (action)
 	{
 		action->setShortcuts(_bindings.value(id));
+		// Menu-owned shortcuts alone do not reach the shortcut map reliably
+		// (and never while the menu bar is hidden in fullscreen/post-it):
+		// the action must belong to the window widget itself. The object is
+		// shared with the menu, so nothing is duplicated or ambiguous.
+		if (_bar && _bar->parentWidget())
+			_bar->parentWidget()->addAction(action);
 		// Qt displays its primary binding automatically. Preserve the upstream
 		// legend when it spells the key differently or lists multiple bindings.
 		const auto label = action->text();

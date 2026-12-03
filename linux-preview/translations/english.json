@@ -119,5 +119,6 @@
   "project.confirm-overwrite-title": "Confirm Save As",
   "project.confirm-overwrite-message": "%1 already exists.\nDo you want to replace it?",
   "project.confirm-overwrite-overwrite": "Overwrite",
-  "project.confirm-overwrite-cancel": "Cancel"
+  "project.confirm-overwrite-cancel": "Cancel",
+  "viewmodes.restore-tooltip": "Restore the normal view"
 }

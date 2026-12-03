@@ -2,16 +2,41 @@
 // PREVIEW_VM_STAGE, prints a readiness marker and idles so the driver can
 // measure the real window state from outside (xprop / KWin scripting).
 #include "menuCmdID.h"
+#include "ScintillaEditBase.h"
+#include "Scintilla.h"
 #include <QAction>
 #include <QApplication>
 #include <QMainWindow>
 #include <QMenu>
 #include <QProcessEnvironment>
 #include <QTimer>
+#include <functional>
 #include <QWindow>
 #include <cstdio>
 
 namespace {
+ScintillaEditBase *activeEditor(QMainWindow *window)
+{
+	// The measurement must happen at the actually used editing Scintilla:
+	// the current page of the visible tab widget, never a hidden peer.
+	ScintillaEditBase *best = nullptr;
+	for (auto *page : window->findChildren<ScintillaEditBase *>())
+		if (page->isVisible() && page->hasFocus())
+			return page;
+	for (auto *page : window->findChildren<ScintillaEditBase *>())
+		if (page->isVisible() && (!best || page->width() > best->width()))
+			best = page;
+	return best;
+}
+
+void printMargins(QMainWindow *window, const char *mark)
+{
+	if (auto *page = activeEditor(window))
+		std::printf("STAGE margins %s L=%ld R=%ld W=%d\n", mark,
+		            long(page->send(SCI_GETMARGINLEFT)), long(page->send(SCI_GETMARGINRIGHT)), page->width());
+	std::fflush(stdout);
+}
+
 void run()
 {
 	QMainWindow *window = nullptr;
@@ -46,9 +71,26 @@ void run()
 			window->setWindowTitle(window->windowTitle() + tag);
 	});
 	tagger->start();
-	if (stage == "baseline" || stage == "twin")
+	if (stage == "corekeys")
 	{
-		std::printf("STAGE baseline ACTIVE\n");
+		auto *lenTimer = new QTimer(window);
+		lenTimer->setInterval(700);
+		QObject::connect(lenTimer, &QTimer::timeout, window, [window]() {
+			if (auto *page = activeEditor(window))
+				std::printf("STAGE corekeys LEN=%ld TABS=%d\n", long(page->send(SCI_GETLENGTH)),
+				            int(window->findChildren<ScintillaEditBase *>().size()));
+			std::fflush(stdout);
+		});
+		lenTimer->start();
+		std::printf("STAGE corekeys ACTIVE\n");
+		std::fflush(stdout);
+		return;
+	}
+	if (stage == "baseline" || stage == "twin" || stage == "physical")
+	{
+		// "physical" only tags: the driver itself types the real keys through
+		// the window system — QAction::trigger would not be input at all.
+		std::printf("STAGE %s ACTIVE\n", stage.constData());
 		std::fflush(stdout);
 		return;
 	}
@@ -56,7 +98,9 @@ void run()
 	if (stage == "fullscreen") id = IDM_VIEW_FULLSCREENTOGGLE;
 	else if (stage == "postit") id = IDM_VIEW_POSTIT;
 	else if (stage == "alwaysontop" || stage == "alwaystoggle" || stage == "reflect" || stage == "absent") id = IDM_VIEW_ALWAYSONTOP;
-	else if (stage == "distractionfree") id = IDM_VIEW_DISTRACTIONFREE;
+	else if (stage == "distractionfree" || stage == "margins") id = IDM_VIEW_DISTRACTIONFREE;
+	else if (stage == "pinpair") id = IDM_VIEW_ALWAYSONTOP;
+	else if (stage == "pinmode") id = IDM_VIEW_POSTIT;
 	else qFatal("vm-compositor: unknown stage");
 	for (auto *a : window->findChildren<QAction *>())
 		if (a->data().toInt() == id)
@@ -94,19 +138,99 @@ void run()
 				// View menu opened afterwards must show the command checked
 				// (like the original reading its own window style), and the
 				// first click on it must then unpin.
-				QTimer::singleShot(3500, window, [window, a]() {
+				// The external pin lands on the compositor's own clock — the
+				// menu is re-opened until it shows the real checked state
+				// (aboutToShow re-reads the atom every time), then one click
+				// must unpin. A bounded loop, never endless.
+				auto *attempts = new int(0);
+				auto *step = new std::function<void()>();
+				*step = [window, a, attempts, step]() {
+					if (++*attempts > 6)
+					{
+						std::printf("STAGE reflect CHECKED=0\n");
+						std::fflush(stdout);
+						delete step;
+						delete attempts;
+						return;
+					}
 					if (auto *menu = qobject_cast<QMenu *>(a->parent()))
 					{
 						menu->popup(window->rect().center());
-						QTimer::singleShot(1800, window, [menu, a]() {
-							std::printf("STAGE reflect CHECKED=%d\n", a->isChecked() ? 1 : 0);
-							std::fflush(stdout);
+						QTimer::singleShot(900, window, [window, menu, a, attempts, step]() {
+							const bool checked = a->isChecked();
 							menu->close();
+							if (!checked)
+							{
+								QTimer::singleShot(600, window, *step);
+								return;
+							}
+							std::printf("STAGE reflect CHECKED=1\n");
+							std::fflush(stdout);
 							a->trigger();
 							std::printf("STAGE reflect UNPINNED\n");
 							std::fflush(stdout);
+							delete step;
+							delete attempts;
 						});
 					}
+				};
+				QTimer::singleShot(3500, window, *step);
+				return;
+			}
+			if (stage == "margins")
+			{
+				// Full distraction-free cycle measured at the real Scintilla:
+				// baseline margins, entry padding near width/4 per side, exact
+				// restoration — the compositor driver measures geometry too.
+				printMargins(window, "baseline");
+				a->trigger();
+				std::printf("STAGE margins ENTERED\n");
+				std::fflush(stdout);
+				QTimer::singleShot(3000, window, [window, a]() {
+					printMargins(window, "inside");
+					a->trigger();
+					std::printf("STAGE margins EXITED\n");
+					std::fflush(stdout);
+					QTimer::singleShot(2000, window, [window]() {
+						printMargins(window, "restored");
+					});
+				});
+				return;
+			}
+			if (stage == "pinpair")
+			{
+				// Two immediate activations of the same command in one event
+				// loop turn — the asynchronous compositor must still converge
+				// to the net direction; the delayed third one then applies.
+				a->trigger();
+				a->trigger();
+				std::printf("STAGE pinpair PAIR\n");
+				std::fflush(stdout);
+				QTimer::singleShot(5000, window, [a]() {
+					a->trigger();
+					std::printf("STAGE pinpair THIRD\n");
+					std::fflush(stdout);
+				});
+				return;
+			}
+			if (stage == "pinmode")
+			{
+				// The driver pins the window externally first; the mode is
+				// entered and left while the compositor measures that the
+				// external pin survives the whole cycle.
+				QTimer::singleShot(3000, window, [a, window]() {
+					a->trigger();
+					std::printf("STAGE pinmode ENTERED\n");
+					std::fflush(stdout);
+					QTimer::singleShot(6000, window, []() {
+						std::printf("STAGE pinmode INSIDE\n");
+						std::fflush(stdout);
+					});
+					QTimer::singleShot(8000, window, [a]() {
+						a->trigger();
+						std::printf("STAGE pinmode EXITED\n");
+						std::fflush(stdout);
+					});
 				});
 				return;
 			}

@@ -817,23 +817,34 @@ private:
 		bool distractionFree = false;
 		bool menuWasVisible = true;
 		bool statusWasVisible = true;
-		bool tabWasVisible = true;
+		std::array<bool, 2> tabWasVisible{true, true};
+		bool framelessWas = false;
+		struct MarginStore { QPointer<ScintillaEditBase> page; int left = 0; int right = 0; };
+		QList<MarginStore> marginsWas;
 		bool alwaysOnTopWas = false;
 		bool secondViewWasOn = false;
 		QList<QPointer<QDockWidget>> visibleDocks;
 		QList<QPointer<QToolBar>> visibleToolbars;
 		QByteArray normalGeometry;
+		QByteArray postItGeometry;
 	};
 	SpecialView _special;
-	// Last compositor-verified always-on-top state and the generation counter
-	// that keeps late asynchronous answers from overwriting newer truth.
+	// Last compositor-verified always-on-top state, the intent target every
+	// request converges to and the serialization of the asynchronous Wayland
+	// driver; the generation counter keeps late answers from overwriting
+	// newer truth in the menu reflection.
 	bool _alwaysOnTopConfirmed = false;
+	bool _alwaysOnTopDesired = false;
+	bool _alwaysOnTopPinBusy = false;
 	int _alwaysOnTopGeneration = 0;
 	QToolButton *_restoreButton = nullptr;
 	void fullScreenToggle();
 	void postItToggle();
 	void distractionFreeToggle();
+	void applyDistractionMargins();
+	void resizeEvent(QResizeEvent *event) override;
 	void setAlwaysOnTop(bool enabled);
+	void applyWaylandPinTarget();
 	void updateRestoreButton();
 	void exitSpecialModes();
 	void setTextDirection(bool rtl);
@@ -4496,7 +4507,7 @@ void PreviewWindow::addViewMenu()
 	});
 	fullScreen->setCheckable(true);
 	fullScreen->setShortcutContext(Qt::ApplicationShortcut);
-	auto *alwaysOnTop = onCommand(IDM_VIEW_ALWAYSONTOP, [this](bool) { setAlwaysOnTop(!_alwaysOnTopConfirmed); });
+	auto *alwaysOnTop = onCommand(IDM_VIEW_ALWAYSONTOP, [this](bool) { setAlwaysOnTop(!_alwaysOnTopDesired); });
 	alwaysOnTop->setCheckable(true);
 	// The real state lives in the compositor on both platforms: a window
 	// pinned through the window manager's own menu must show as checked when
@@ -4513,6 +4524,7 @@ void PreviewWindow::addViewMenu()
 					if (ok && action && generation == _alwaysOnTopGeneration)
 					{
 						_alwaysOnTopConfirmed = above;
+						_alwaysOnTopDesired = above;
 						action->setChecked(above);
 					}
 				});
@@ -4523,6 +4535,7 @@ void PreviewWindow::addViewMenu()
 			if (readable)
 			{
 				_alwaysOnTopConfirmed = above;
+				_alwaysOnTopDesired = above;
 				alwaysOnTop->setChecked(above);
 			}
 		});
@@ -4556,55 +4569,74 @@ void PreviewWindow::setAlwaysOnTop(bool enabled)
 		// xdg-shell has no always-on-top state at all: a Wayland client cannot
 		// request keep-above, so the Qt flag would never reach the compositor.
 		// KDE ships the toggle itself through its own KRunner backend of KWin
-		// (kwin-runner-windows) — the same backend the system menu uses. The
-		// target window is verified by own pid + normal type + uuid, never by
-		// caption alone, and the checkbox follows the state verified through
-		// org.kde.KWin.getWindowInfo rather than the click. Without the runner
-		// or on any error the checkbox honestly returns to the last verified
-		// state instead of showing a wish.
-		if (enabled == _alwaysOnTopConfirmed)
-		{
-			// Absolute semantics: never toggle a state already reached.
-			action->setChecked(_alwaysOnTopConfirmed);
-			return;
-		}
+		// (kwin-runner-windows) — the same backend the system menu uses. That
+		// action is a TOGGLE, so the absolute semantics requested here is
+		// built on a freshly queried real state, never on a stale cache: the
+		// intent target is recorded, and the serialized driver below queries
+		// the actual keepAbove first, runs the toggle only when the real
+		// state differs and verifies afterwards. Rapid repeated requests in
+		// one direction collapse into the single target; requests in both
+		// directions are applied in order because a finished operation
+		// re-examines the current target.
+		_alwaysOnTopDesired = enabled;
 		// The QAction itself has already flipped visually before this handler
 		// ran — nothing about the real window has changed yet, so the checkbox
 		// is snapped back to the last confirmed state immediately rather than
 		// left showing a wish for seconds. Only a compositor-verified answer
 		// may move it again.
 		action->setChecked(_alwaysOnTopConfirmed);
-		const int generation = ++_alwaysOnTopGeneration;
-		QPointer<QAction> guard(action);
-		NppKwinAbove::toggle(this, [this, guard, generation](bool ok, bool above) {
-			if (generation != _alwaysOnTopGeneration || !guard)
-				return; // superseded by a newer request or a dead action
-			if (ok)
-				_alwaysOnTopConfirmed = above;
-			guard->setChecked(_alwaysOnTopConfirmed);
-		});
+		applyWaylandPinTarget();
 		return;
 	}
 	// X11: the truth is the _NET_WM_STATE_ABOVE atom of the real window — an
 	// external pin through the window manager is honored exactly as the
-	// original honors its own style bits. Setting and clearing go through
-	// the EWMH client message in place, without any window re-creation.
+	// original honors its own style bits. The EWMH add/remove client messages
+	// are idempotent INTENTIONS: sending one is not applying it, and the
+	// window manager itself serializes duplicates, so the logic converges
+	// through the desired target — a rapid pair of opposite requests leaves
+	// exactly one effective message of the final direction, and a repeated
+	// request in the same direction adds nothing. The actual atom is read
+	// back after the compositor had time to apply, never trusted in advance.
+	// The comparison is against the REAL atom, never against the desired
+	// cache: re-creating the window (frameless toggle) drops the compositor
+	// state while the cache still believes the old truth, and an external pin
+	// must be honored exactly as it is. Absolute idempotent add/remove intents
+	// make duplicate requests in one direction free and opposite rapid
+	// requests converge at the final direction through compositor ordering.
+	_alwaysOnTopDesired = enabled;
 	bool readable = false;
-	const bool actual = NppKwinAbove::X11::readAbove(xcb_window_t(winId()), readable);
+	const bool realNow = NppKwinAbove::X11::readAbove(xcb_window_t(winId()), readable);
 	if (readable)
 	{
-		_alwaysOnTopConfirmed = actual;
-		if (actual == enabled)
-		{
-			action->setChecked(enabled);
-			return;
-		}
-		if (NppKwinAbove::X11::requestAbove(xcb_window_t(winId()), enabled))
-		{
-			_alwaysOnTopConfirmed = enabled;
-			action->setChecked(enabled);
-			return;
-		}
+		_alwaysOnTopConfirmed = realNow;
+		// The add/remove client messages are absolute idempotent INTENTIONS,
+		// so they are sent unconditionally: skipping the send because the atom
+		// already reads as the target is wrong whenever an opposite intent is
+		// still in flight — the compositor applies messages in order, and the
+		// skipped reverse message is exactly the one that had to cancel it.
+		// Duplicates in one direction cost nothing by the same idempotence.
+		NppKwinAbove::X11::requestAbove(xcb_window_t(winId()), enabled);
+		action->setChecked(enabled);
+		QPointer<PreviewWindow> guard(this);
+		QTimer::singleShot(300, this, [this, guard, enabled] {
+			if (!guard || enabled != _alwaysOnTopDesired)
+				return; // superseded by a newer intent or a dead window
+			bool ok = false;
+			const bool now = NppKwinAbove::X11::readAbove(xcb_window_t(winId()), ok);
+			if (!ok)
+				return;
+			_alwaysOnTopConfirmed = now;
+			if (now != enabled)
+			{
+				// The compositor did not apply the intent — one idempotent
+				// repeat of the same direction, still without trusting it.
+				NppKwinAbove::X11::requestAbove(xcb_window_t(winId()), enabled);
+				return;
+			}
+			if (auto *a = _menus.command(IDM_VIEW_ALWAYSONTOP))
+				a->setChecked(now);
+		});
+		return;
 	}
 	auto flags = windowFlags();
 	const bool active = (flags & Qt::WindowStaysOnTopHint) != 0;
@@ -4618,6 +4650,53 @@ void PreviewWindow::setAlwaysOnTop(bool enabled)
 	setWindowFlag(Qt::WindowStaysOnTopHint, enabled);
 	show();
 	action->setChecked(enabled);
+}
+
+void PreviewWindow::applyWaylandPinTarget()
+{
+	if (!NppKwinAbove::waylandSession() || _alwaysOnTopPinBusy)
+		return; // the running chain re-reads the target when it finishes
+	_alwaysOnTopPinBusy = true;
+	QPointer<PreviewWindow> guard(this);
+	NppKwinAbove::query(this, [this, guard](bool ok, bool above) {
+		if (!guard)
+			return;
+		if (!ok)
+		{
+			// No honest answer — the checkbox keeps the last confirmed state
+			// and the target simply waits for the next explicit request.
+			_alwaysOnTopPinBusy = false;
+			if (auto *a = _menus.command(IDM_VIEW_ALWAYSONTOP))
+				a->setChecked(_alwaysOnTopConfirmed);
+			return;
+		}
+		_alwaysOnTopConfirmed = above;
+		if (above == _alwaysOnTopDesired)
+		{
+			// Already there — including the case of an external pin that
+			// must survive untouched: nothing is toggled at all.
+			_alwaysOnTopPinBusy = false;
+			if (auto *a = _menus.command(IDM_VIEW_ALWAYSONTOP))
+				a->setChecked(above);
+			return;
+		}
+		NppKwinAbove::toggle(this, [this, guard](bool ok2, bool after) {
+			if (!guard)
+				return;
+			_alwaysOnTopPinBusy = false;
+			if (ok2)
+				_alwaysOnTopConfirmed = after;
+			if (auto *a = _menus.command(IDM_VIEW_ALWAYSONTOP))
+				a->setChecked(_alwaysOnTopConfirmed);
+			// Convergence: while the operation ran the target may have moved
+			// again — re-examine it exactly once per finished operation, so
+			// rapid opposite requests end at the final direction and repeated
+			// same-direction requests cost nothing. A failed toggle does not
+			// loop: the next explicit request starts the chain again.
+			if (ok2 && _alwaysOnTopConfirmed != _alwaysOnTopDesired)
+				applyWaylandPinTarget();
+		});
+	});
 }
 
 void PreviewWindow::updateRestoreButton()
@@ -4634,7 +4713,9 @@ void PreviewWindow::updateRestoreButton()
 		_restoreButton = new QToolButton(this);
 		_restoreButton->setText(QStringLiteral("\u21a9"));
 		auto tooltip = NppUiLanguage::port("viewmodes.restore-tooltip");
-		_restoreButton->setToolTip(tooltip.isEmpty() ? QStringLiteral("Restore the normal view") : tooltip);
+		const QString text = tooltip.isEmpty() ? QStringLiteral("Restore the normal view") : tooltip;
+		_restoreButton->setToolTip(text);
+		_restoreButton->setAccessibleName(text);
 		_restoreButton->setAutoRaise(true);
 		_restoreButton->setCursor(Qt::ArrowCursor);
 		connect(_restoreButton, &QToolButton::clicked, this, &PreviewWindow::exitSpecialModes);
@@ -4711,8 +4792,35 @@ void PreviewWindow::postItToggle()
 	{
 		// Record and hide: always-on-top state, tab bar, status bar always;
 		// menu and toolbars only when fullscreen has not hidden them already.
-		_special.alwaysOnTopWas = (windowFlags() & Qt::WindowStaysOnTopHint) != 0;
-		_special.tabWasVisible = !_views[0]->isHidden();
+		// The captured pin is the REAL compositor state, never the Qt flag:
+		// a window pinned externally through the window manager keeps its pin
+		// inside the mode and after leaving it, exactly like the original
+		// keeping its own style bit.
+		if (NppKwinAbove::waylandSession())
+		{
+			_special.alwaysOnTopWas = _alwaysOnTopConfirmed || _alwaysOnTopDesired;
+			// The cache is only the best knowledge so far — a fresh read-only
+			// query refines the capture asynchronously, long before any real
+			// user can reach the exit of the mode.
+			QPointer<PreviewWindow> guard(this);
+			NppKwinAbove::query(this, [this, guard](bool ok, bool above) {
+				if (!guard || !ok)
+					return;
+				_alwaysOnTopConfirmed = above;
+				if (_special.postIt)
+					_special.alwaysOnTopWas = above;
+			});
+		}
+		else
+		{
+			bool readable = false;
+			const bool actual = NppKwinAbove::X11::readAbove(xcb_window_t(winId()), readable);
+			_special.alwaysOnTopWas = readable ? actual : _alwaysOnTopDesired;
+		}
+		// The bar lives inside the tab widget: its visibility is independent
+		// from the whole widget's and belongs to each view separately.
+		for (int i = 0; i < static_cast<int>(_views.size()); ++i)
+			_special.tabWasVisible[i] = _views[i]->tabBar()->isVisible();
 		_special.statusWasVisible = !statusBar()->isHidden();
 		if (_special.statusWasVisible)
 			statusBar()->hide();
@@ -4731,8 +4839,17 @@ void PreviewWindow::postItToggle()
 					bar->hide();
 				}
 		}
-		if (!_special.alwaysOnTopWas)
-			setAlwaysOnTop(true);
+		// The original turns the window into WS_POPUP: no caption, no frame.
+		// Toggling the flag re-creates the native window, so the geometry is
+		// captured first and restored exactly on the way out.
+		_special.framelessWas = (windowFlags() & Qt::FramelessWindowHint) != 0;
+		if (!_special.framelessWas)
+		{
+			_special.postItGeometry = saveGeometry();
+			setWindowFlag(Qt::FramelessWindowHint, true);
+			show();
+		}
+		setAlwaysOnTop(true);
 		_special.postIt = true;
 	}
 	else
@@ -4748,15 +4865,89 @@ void PreviewWindow::postItToggle()
 		}
 		if (_special.statusWasVisible)
 			statusBar()->show();
-		for (auto *view : _views)
-			view->tabBar()->setVisible(_special.tabWasVisible);
-		if (!_special.alwaysOnTopWas)
-			setAlwaysOnTop(false);
+		for (int i = 0; i < static_cast<int>(_views.size()); ++i)
+			_views[i]->tabBar()->setVisible(_special.tabWasVisible[i]);
+		// The frame and the geometry come back BEFORE the pin: toggling the
+		// frameless flag re-creates the native window, and the compositor
+		// drops the keep-above state of the old window with it — a pin
+		// restored earlier would be lost again immediately.
+		setWindowFlag(Qt::FramelessWindowHint, _special.framelessWas);
+		show();
+		if (!_special.postItGeometry.isEmpty() && !_special.fullScreen)
+		{
+			restoreGeometry(_special.postItGeometry);
+			_special.postItGeometry.clear();
+		}
+		// Wayland re-creates the shell surface together with the frameless
+		// flag, and the keep-above state of the old window dies with it. A
+		// restore queried right here can still meet the OLD pinned window
+		// mid-swap — the comparison against that stale truth would skip the
+		// very toggle that rebuilds the pin — so the absolute restore runs
+		// once the compositor had the time to settle the new window. The
+		// target itself is already recorded, the delayed call only applies it.
+		// Both platforms re-create the native window together with the
+		// frameless flag, and the keep-above state of the old window dies with
+		// it. A restore applied right here can meet the swap mid-flight — the
+		// X11 atom read of a half-created window is unreliable, the Wayland
+		// query can still see the OLD pinned window — either way the comparison
+		// against that stale truth skips or mistargets exactly the intent that
+		// rebuilds the pin. The absolute restore therefore runs once the
+		// compositor had the time to settle the new window; the target itself
+		// is already recorded, the delayed call only applies it.
+		{
+			QPointer<PreviewWindow> guard(this);
+			const bool pinTarget = _special.alwaysOnTopWas;
+			QTimer::singleShot(600, this, [this, guard, pinTarget] {
+				if (guard)
+					setAlwaysOnTop(pinTarget);
+			});
+		}
 		_special.postIt = false;
 	}
 	updateRestoreButton();
 	if (currentDocument())
 		currentDocument()->setFocus();
+}
+
+void PreviewWindow::resizeEvent(QResizeEvent *event)
+{
+	QMainWindow::resizeEvent(event);
+	// Fullscreen entry settles through several resizes; the padding must track
+	// the final editor width exactly like the original's docking resize does.
+	applyDistractionMargins();
+}
+
+void PreviewWindow::applyDistractionMargins()
+{
+	// Parameters.h getDistractionFreePadding: width divided by the configured
+	// part (default 4, valid 3..9 — the preview has no such preference yet, so
+	// the upstream default divisor is used).
+	if (!_special.distractionFree)
+		return;
+	// Every document of the remaining visible view receives the padding:
+	// the second view is collapsed in this mode, and switching tabs must not
+	// drop the margins — the original's single active view is the common case.
+	for (auto *view : _views)
+	{
+		if (view->isHidden())
+			continue;
+		for (int index = 0; index < view->count(); ++index)
+		{
+			auto *page = static_cast<ScintillaEditBase *>(view->widget(index));
+			if (!page)
+				continue;
+			bool recorded = false;
+			for (const auto &stored : _special.marginsWas)
+				if (stored.page == page)
+					recorded = true;
+			if (!recorded)
+				_special.marginsWas.append({page, static_cast<int>(page->send(SCI_GETMARGINLEFT)),
+				                            static_cast<int>(page->send(SCI_GETMARGINRIGHT))});
+			const int padding = qMax(1, page->width() / 4);
+			page->send(SCI_SETMARGINLEFT, 0, padding);
+			page->send(SCI_SETMARGINRIGHT, 0, padding);
+		}
+	}
 }
 
 void PreviewWindow::distractionFreeToggle()
@@ -4782,9 +4973,23 @@ void PreviewWindow::distractionFreeToggle()
 		for (const auto &dock : _special.visibleDocks)
 			if (dock)
 				dock->hide();
+		// Notepad_plus.cpp distractionFreeToggle: SCI_SETMARGINLEFT/RIGHT of
+		// editViewWidth/4 on the active view; exact original margins restored.
+		applyDistractionMargins();
 	}
 	else
 	{
+		// The flag drops BEFORE the margins are restored: leaving the mode
+		// resizes the window again, and a live flag would make the resize
+		// handler re-apply the padding over the just-restored values.
+		_special.distractionFree = false;
+		for (const auto &stored : _special.marginsWas)
+			if (stored.page)
+			{
+				stored.page->send(SCI_SETMARGINLEFT, 0, stored.left);
+				stored.page->send(SCI_SETMARGINRIGHT, 0, stored.right);
+			}
+		_special.marginsWas.clear();
 		postItToggle();
 		fullScreenToggle();
 		if (_special.secondViewWasOn)
@@ -4796,7 +5001,6 @@ void PreviewWindow::distractionFreeToggle()
 			if (dock)
 				dock->show();
 		_special.visibleDocks.clear();
-		_special.distractionFree = false;
 	}
 	updateRestoreButton();
 	if (currentDocument())

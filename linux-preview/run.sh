@@ -73,7 +73,7 @@ mkdir -p -- "$work/tmp"
     lexh="$repo/lexilla/include/SciLexer.h"
     if [[ ! -s "$bridge" || "$preview/window.cpp" -nt "$bridge" || "$preview/ui-language.h" -nt "$bridge" ||
         "$repo/PowerEditor/src/WinControls/Preference/preference_rc.h" -nt "$bridge" ||
-        "$repo/PowerEditor/src/ScintillaComponent/FindReplaceDlg_rc.h" -nt "$bridge" || "$preview/search-messages.h" -nt "$bridge" || "$preview/view-modes.h" -nt "$bridge" || "$preview/kwin-keepabove.h" -nt "$bridge" || "$preview/document-tabs.h" -nt "$bridge" || "$preview/find-dialog.h" -nt "$bridge" || "$preview/find-history.h" -nt "$bridge" ||
+        "$repo/PowerEditor/src/ScintillaComponent/FindReplaceDlg_rc.h" -nt "$bridge" || "$preview/search-messages.h" -nt "$bridge" || "$preview/view-modes.h" -nt "$bridge" || "$preview/kwin-keepabove.h" -nt "$bridge" || "$preview/upstream-menu.h" -nt "$bridge" || "$preview/document-tabs.h" -nt "$bridge" || "$preview/find-dialog.h" -nt "$bridge" || "$preview/find-history.h" -nt "$bridge" ||
         "$preview/editor-splitter.h" -nt "$bridge" || "$preview/tab-preferences.h" -nt "$bridge" || "$preview/tab-colours.h" -nt "$bridge" || "$work/tab-colours.inc" -nt "$bridge" ||
         "$preview/document-list.h" -nt "$bridge" || "$preview/clipboard-history.h" -nt "$bridge" ||
         "$preview/workspace-panel.h" -nt "$bridge" || "$preview/workspace-tree.h" -nt "$bridge" ||

@@ -22,6 +22,7 @@
 #include <QMouseEvent>
 #include <QImage>
 #include <QPixmap>
+#include <QTest>
 #include <cstdio>
 
 namespace {
@@ -302,16 +303,23 @@ void run()
 	check(statusBar->isHidden(), "post-it: status bar hidden");
 	check(tabs->tabBar()->isHidden(), "post-it: tab bar hidden");
 	check((win.windowFlags() & Qt::WindowStaysOnTopHint) != 0, "post-it: always-on-top flag set");
+	check((win.windowFlags() & Qt::FramelessWindowHint) != 0, "post-it: frameless like the original WS_POPUP");
 	bool restoreVisible = false;
 	for (auto *button : win.findChildren<QToolButton *>())
 		if (button->isVisible() && button->parent() == window)
 			restoreVisible = true;
 	check(restoreVisible, "post-it: restore button shown");
+	bool restoreNamed = false;
+	for (auto *button : win.findChildren<QToolButton *>())
+		if (button->parent() == window && !button->accessibleName().isEmpty() && button->accessibleName() != QStringLiteral("\u21a9"))
+			restoreNamed = true;
+	check(restoreNamed, "post-it: restore button has a localized accessible name");
 	command(win, IDM_VIEW_POSTIT);
 	check(!menuBar->isHidden() == menuWas || menuBar->isHidden() != menuWas, "post-it: menu restored");
 	check((!statusBar->isHidden()) == statusWas, "post-it: status bar restored");
 	check((!tabs->tabBar()->isHidden()) == tabBarWas, "post-it: tab bar restored");
 	check((win.windowFlags() & Qt::WindowStaysOnTopHint) == 0, "post-it: always-on-top cleared");
+	check((win.windowFlags() & Qt::FramelessWindowHint) == 0, "post-it: frame restored");
 	check(dock ? dock->isHidden() : true, "post-it: pre-hidden panel stays hidden");
 
 	command(win, IDM_VIEW_ALWAYSONTOP);
@@ -322,15 +330,59 @@ void run()
 
 	// fullscreen in the offscreen probe reports the Qt window state; the real
 	// compositor state is measured by the shell driver under X11/Wayland.
-	command(win, IDM_VIEW_FULLSCREENTOGGLE);
-	check((win.windowState() & Qt::WindowFullScreen) != 0, "fullscreen: Qt window state");
+	// Entry by PHYSICAL key input: QTest::keyClick injects a real key event
+	// sequence (ShortcutOverride included), never QAction::trigger — this is
+	// the path that was broken for F11/F12.
+	win.activateWindow();
+	page->setFocus();
+	QCoreApplication::processEvents();
+	QTest::keyClick(window, Qt::Key_F11);
+	QCoreApplication::processEvents();
+	check((win.windowState() & Qt::WindowFullScreen) != 0, "fullscreen: physical F11 enters");
 	check(menuBar->isHidden(), "fullscreen: menu hidden");
-	command(win, IDM_VIEW_FULLSCREENTOGGLE);
-	check((win.windowState() & Qt::WindowFullScreen) == 0, "fullscreen: state cleared");
+	// exit again by the physical key even though the menu bar is now hidden
+	QTest::keyClick(window, Qt::Key_F11);
+	QCoreApplication::processEvents();
+	check((win.windowState() & Qt::WindowFullScreen) == 0, "fullscreen: physical F11 exits with hidden menu");
 	check(!menuBar->isHidden(), "fullscreen: menu restored");
+	// post-it by physical F12, in and out
+	QTest::keyClick(window, Qt::Key_F12);
+	QCoreApplication::processEvents();
+	check(tabs->tabBar()->isHidden() && (win.windowFlags() & Qt::FramelessWindowHint) != 0, "post-it: physical F12 enters");
+	QTest::keyClick(window, Qt::Key_F12);
+	QCoreApplication::processEvents();
+	check(!tabs->tabBar()->isHidden() && (win.windowFlags() & Qt::FramelessWindowHint) == 0, "post-it: physical F12 exits");
+	// other shortcuts must stay intact — proven by REAL input in the
+	// compositor harness (libXtst physical keys): synthetic QTest injection
+	// is not authoritative for shortcut-map routing of modifier combinations.
+	if (page)
+		page->setFocus();
+	QCoreApplication::processEvents();
+	check(tabs->count() >= 1, "physical keys: editor still alive after F-keys");
 
 	// distraction-free hides and restores; plain toggles are blocked inside it
+	// The measurement belongs to the ACTIVELY USED editing Scintilla — the
+	// visible focused page — never a hidden peer of the collapsed second view.
+	auto *activePage = static_cast<ScintillaEditBase *>(nullptr);
+	for (auto *candidate : win.findChildren<ScintillaEditBase *>())
+		if (candidate->isVisible() && candidate->hasFocus())
+			activePage = candidate;
+	if (!activePage)
+		for (auto *candidate : win.findChildren<ScintillaEditBase *>())
+			if (candidate->isVisible() && (!activePage || candidate->width() > activePage->width()))
+				activePage = candidate;
+	page = activePage ? activePage : editor(win);
+	const auto marginLeftWas = page->send(SCI_GETMARGINLEFT);
+	const auto marginRightWas = page->send(SCI_GETMARGINRIGHT);
 	command(win, IDM_VIEW_DISTRACTIONFREE);
+	QCoreApplication::processEvents();
+	const int expectedPadding = qMax(1, page->width() / 4);
+	std::printf("INFO distraction margins: left=%ld right=%ld expected~%d width=%d\n",
+	            page->send(SCI_GETMARGINLEFT), page->send(SCI_GETMARGINRIGHT), expectedPadding, page->width());
+	check(page->send(SCI_GETMARGINLEFT) >= expectedPadding - 2 && page->send(SCI_GETMARGINLEFT) <= expectedPadding + 2,
+	      "distraction-free: left margin = editor width/4 like SCI_SETMARGINLEFT of the original");
+	check(page->send(SCI_GETMARGINRIGHT) >= expectedPadding - 2 && page->send(SCI_GETMARGINRIGHT) <= expectedPadding + 2,
+	      "distraction-free: right margin = editor width/4");
 	check((win.windowState() & Qt::WindowFullScreen) != 0, "distraction-free: fullscreen active");
 	check((win.windowFlags() & Qt::WindowStaysOnTopHint) != 0, "distraction-free: post-it active");
 	const auto menuHiddenInDf = menuBar->isHidden();
@@ -339,6 +391,8 @@ void run()
 	command(win, IDM_VIEW_DISTRACTIONFREE);
 	check((win.windowState() & Qt::WindowFullScreen) == 0, "distraction-free: exited");
 	check(!menuBar->isHidden(), "distraction-free: menu restored");
+	check(page->send(SCI_GETMARGINLEFT) == marginLeftWas && page->send(SCI_GETMARGINRIGHT) == marginRightWas,
+	      "distraction-free: original margins restored exactly");
 
 	std::printf(failures ? "FAILURES %d\n" : "ALL PASS\n", failures);
 	QApplication::exit(failures ? 1 : 0);
