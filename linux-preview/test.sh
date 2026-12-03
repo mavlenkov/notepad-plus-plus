@@ -33,6 +33,7 @@ python3 "$preview/tests/startup.py"
 "$preview/tests/documents.sh" autocompletion
 "$preview/tests/documents.sh" multiselect
 "$preview/tests/documents.sh" binary-clipboard
+"$preview/tests/documents.sh" binary-refusal
 "$preview/tests/documents.sh" edit-extras
 "$preview/tests/documents.sh" hash-tools
 "$preview/tests/documents.sh" about-tools

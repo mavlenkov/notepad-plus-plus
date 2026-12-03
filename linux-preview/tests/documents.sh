@@ -134,6 +134,18 @@ if [[ $probe == multiselect ]]; then
     done
     exit 0
 fi
+if [[ $probe == binary-refusal ]]; then
+    printf '\xef\xbb\xbfvalid start\n' > bomdoc.txt
+    for run in "${NPP_UI_LANGUAGE:-russian}" english; do
+        printf '\xef\xbb\xbfvalid start\n' > bomdoc.txt
+        rm -rf "cfg-$run" && mkdir -p "cfg-$run/notepad-plus-plus"
+        printf '[Backup]\nIntervalSeconds=1\n' > "cfg-$run/notepad-plus-plus/linux-preview.ini"
+        # Stage 1 hard-exits simulating a crash after the refusal proofs.
+        timeout 90s "${probe_env[@]}" XDG_CONFIG_HOME="$case_dir/cfg-$run" NPP_UI_LANGUAGE="$run"             "$preview/work/npp-linux-preview" bomdoc.txt
+        timeout 90s "${probe_env[@]}" XDG_CONFIG_HOME="$case_dir/cfg-$run" NPP_UI_LANGUAGE="$run" PREVIEW_REFUSAL_RESTART=1             "$preview/work/npp-linux-preview"
+    done
+    exit 0
+fi
 if [[ $probe == edit-extras ]]; then
     printf 'keep ab cd tail\n' > cp1251red.txt
     printf 'keep ab cd tail\n' > cp932red.txt
