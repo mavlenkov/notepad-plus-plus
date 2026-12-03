@@ -3406,9 +3406,37 @@ void PreviewWindow::addEditMenu()
 	// (ASCII decimal), so exact binary bytes — NUL and 0xff included — survive
 	// between instances on X11 and Wayland, while text/plain carries the same
 	// raw bytes for external Linux applications.
+	// The private length is ASCII decimal digits only — no sign, no whitespace:
+	// a foreign or corrupted field must not pass as a number.
+	const auto isDecimalLength = [](const QByteArray &field) {
+		return !field.isEmpty() && std::all_of(field.begin(), field.end(), [](char c) { return c >= '0' && c <= '9'; });
+	};
+	// Replace only the main selection range in one undo step, preserving the bytes
+	// of every other selection. SCI_REPLACESEL of the upstream erases or rewrites
+	// all ranges of a multi-selection; SCI_REPLACETARGET is a single UndoGroup and
+	// NUL-safe, and the document itself shifts the other selection positions.
+	// Read-only rejects the edit before anything changes.
+	const auto replaceMainRange = [](ScintillaEditBase *page, sptr_t start, sptr_t end, const QByteArray &bytes) -> bool {
+		if (page->send(SCI_GETREADONLY))
+			return false;
+		page->send(SCI_SETTARGETSTART, start, 0);
+		page->send(SCI_SETTARGETEND, end, 0);
+		page->sends(SCI_REPLACETARGET, bytes.size(), bytes.constData());
+		const sptr_t caret = start + bytes.size();
+		const sptr_t main = page->send(SCI_GETMAINSELECTION);
+		page->send(SCI_SETSELECTIONNSTART, main, caret);
+		page->send(SCI_SETSELECTIONNEND, main, caret);
+		return true;
+	};
+	const auto pasteMainRange = [&replaceMainRange](ScintillaEditBase *page, const QByteArray &bytes) {
+		const sptr_t main = page->send(SCI_GETMAINSELECTION);
+		const sptr_t start = page->send(SCI_GETSELECTIONNSTART, main);
+		const sptr_t end = page->send(SCI_GETSELECTIONNEND, main);
+		replaceMainRange(page, start, end, bytes);
+	};
 	for (int id : {IDM_EDIT_COPY_BINARY, IDM_EDIT_CUT_BINARY, IDM_EDIT_PASTE_BINARY,
 			IDM_EDIT_PASTE_AS_HTML, IDM_EDIT_PASTE_AS_RTF})
-		onCommand(id, [this, id] {
+		onCommand(id, [this, id, isDecimalLength, replaceMainRange, pasteMainRange] {
 			auto *page = currentDocument();
 			if (!page)
 				return;
@@ -3422,8 +3450,9 @@ void PreviewWindow::addEditMenu()
 					// FixSelectionForClipboard), so the original reads the main
 					// selection range straight from the document — getSelectedTextToMultiChar
 					// over getWordFromRange, exact bytes with NUL and 0xff included.
-					const sptr_t selStart = page->send(SCI_GETSELECTIONSTART);
-					const sptr_t selEnd = page->send(SCI_GETSELECTIONEND);
+					const sptr_t mainSel = page->send(SCI_GETMAINSELECTION);
+					const sptr_t selStart = page->send(SCI_GETSELECTIONNSTART, mainSel);
+					const sptr_t selEnd = page->send(SCI_GETSELECTIONNEND, mainSel);
 					if (selEnd <= selStart)
 						return;
 					const QByteArray raw = NppEdit::textRange(*page, selStart, selEnd);
@@ -3435,8 +3464,11 @@ void PreviewWindow::addEditMenu()
 					// bytes ride in a second private format that X11/Wayland carry verbatim.
 					mime->setData(QStringLiteral("application/x-npp-binarytext"), raw);
 					clipboard->setMimeData(mime);
+					// Only the copied main range leaves the document, and only after the
+					// clipboard write succeeded: the upstream REPLACESEL would erase every
+					// selection of a multi-selection, losing bytes it never copied.
 					if (id == IDM_EDIT_CUT_BINARY)
-						page->sends(SCI_REPLACESEL, 0, "");
+						replaceMainRange(page, selStart, selEnd, {});
 					break;
 				}
 				case IDM_EDIT_PASTE_BINARY:
@@ -3448,24 +3480,33 @@ void PreviewWindow::addEditMenu()
 					const QByteArray lenField = mime->data(QStringLiteral("application/x-npp-textlen"));
 					if (!lenField.isEmpty())
 					{
-						// The private length format: exact bytes, NUL and 0xff included,
-						// clamped to the buffer size like the upstream safeLen. The exact
-						// byte carrier wins over text/plain, which Qt re-encodes cross-process.
+						// The private length format: exact bytes, NUL and 0xff included.
+						// The exact byte carrier wins over text/plain, which Qt re-encodes
+						// cross-process. Everything is validated before the document changes:
+						// a malformed or negative length or empty content leaves the
+						// selection and the undo history untouched, a valid length keeps
+						// the upstream safeLen clamping to the buffer size.
+						if (!isDecimalLength(lenField))
+							return;
 						const QByteArray carrier = mime->data(QStringLiteral("application/x-npp-binarytext"));
 						if (!carrier.isEmpty())
 							bytes = carrier;
+						if (bytes.isEmpty())
+							return;
 						const qint64 declared = lenField.toLongLong();
 						const qint64 safeLen = declared <= bytes.size() ? declared : bytes.size();
-						page->sends(SCI_REPLACESEL, 0, "");
-						const QByteArray exact = bytes.left(safeLen);
-						page->sends(SCI_ADDTEXT, exact.size(), exact.constData());
+						if (!safeLen)
+							return;
+						pasteMainRange(page, bytes.left(safeLen));
 					}
 					else
 					{
 						// Foreign text without the length format: up to the first NUL,
-						// the upstream REPLACESEL cstring behavior.
+						// the upstream cstring behavior.
 						QByteArray cstr = bytes.left(qstrlen(bytes.constData()));
-						page->sends(SCI_REPLACESEL, 0, cstr.constData());
+						if (cstr.isEmpty())
+							return;
+						pasteMainRange(page, cstr);
 					}
 					break;
 				}
@@ -3487,7 +3528,7 @@ void PreviewWindow::addEditMenu()
 					}
 					if (bytes.isEmpty())
 						return;
-					page->sends(SCI_REPLACESEL, 0, bytes.constData());
+					pasteMainRange(page, bytes);
 					break;
 				}
 			}

@@ -299,6 +299,114 @@ void readOnlyAndMultiDoc(QMainWindow &window, QTabWidget &tabs)
 	progress("binary-clipboard: pasted bytes save to disk byte-for-byte");
 }
 
+
+void selectionIntegrity(QMainWindow &window, ScintillaEditBase &page)
+{
+	auto *clipboard = QGuiApplication::clipboard();
+	page.send(SCI_SETMULTIPLESELECTION, 1);
+
+	// Cut of a multi-selection copies and removes only the main range: the upstream
+	// REPLACESEL would erase every range, losing bytes it never copied.
+	reset(page, "aa pick bb another cc end\n");
+	page.send(SCI_SETSELECTION, 3, 7);      // "pick" — additional
+	page.send(SCI_ADDSELECTION, 11, 18);    // "another" — becomes main
+	check(page.send(SCI_GETSELECTIONS) == 2, "two selections armed");
+	command(window, IDM_EDIT_CUT_BINARY);
+	check(clipboard->mimeData()->data(QStringLiteral("application/x-npp-binarytext")) == "another",
+		"cut copies the main range only");
+	check(contents(page) == "aa pick bb  cc end\n", "cut removes only the copied main range");
+	page.send(SCI_UNDO);
+	check(contents(page) == "aa pick bb another cc end\n", "one undo restores the cut range");
+	progress("binary-clipboard: multi-selection cut copies and removes only the main range");
+
+	// Paste into the main range of a multi-selection preserves the other selected bytes.
+	reset(page, "aa pick bb another cc end\n");
+	page.send(SCI_SETSELECTION, 3, 7);
+	page.send(SCI_ADDSELECTION, 11, 18);
+	auto *mime = new QMimeData;
+	mime->setData(QStringLiteral("text/plain"), QByteArray("XX"));
+	mime->setData(QStringLiteral("application/x-npp-textlen"), QByteArray("2"));
+	mime->setData(QStringLiteral("application/x-npp-binarytext"), QByteArray("XX"));
+	clipboard->setMimeData(mime);
+	command(window, IDM_EDIT_PASTE_BINARY);
+	check(contents(page) == "aa pick bb XX cc end\n", "paste replaces only the main range");
+	page.send(SCI_UNDO);
+	check(contents(page) == "aa pick bb another cc end\n", "paste undo restores the main range bytes");
+	progress("binary-clipboard: multi-selection paste preserves the other selected bytes");
+
+	// HTML content paste in a multi-selection likewise touches only the main range.
+	reset(page, "aa pick bb another cc end\n");
+	page.send(SCI_SETSELECTION, 3, 7);
+	page.send(SCI_ADDSELECTION, 11, 18);
+	auto *rich = new QMimeData;
+	rich->setData(QStringLiteral("text/html"), QByteArray("<i>in</i>"));
+	clipboard->setMimeData(rich);
+	command(window, IDM_EDIT_PASTE_AS_HTML);
+	check(contents(page) == "aa pick bb <i>in</i> cc end\n", "HTML paste replaces only the main range");
+	progress("binary-clipboard: multi-selection HTML paste preserves the other ranges");
+	page.send(SCI_SETMULTIPLESELECTION, 0);
+}
+
+void pasteValidation(QMainWindow &window, ScintillaEditBase &page)
+{
+	auto *clipboard = QGuiApplication::clipboard();
+	const auto foreign = [clipboard](const QByteArray &plain, const QByteArray &length) {
+		auto *mime = new QMimeData;
+		mime->setData(QStringLiteral("text/plain"), plain);
+		if (!length.isNull())
+			mime->setData(QStringLiteral("application/x-npp-textlen"), length);
+		clipboard->setMimeData(mime);
+	};
+
+	// A malformed length field must not touch the document or the undo history.
+	for (const QByteArray bad : {QByteArray("unknown"), QByteArray("-3"), QByteArray(" 4"), QByteArray("4x")})
+	{
+		reset(page, "TARGET rest\n");
+		page.send(SCI_SETSELECTION, 0, 6);
+		foreign(QByteArray("zz"), bad);
+		command(window, IDM_EDIT_PASTE_BINARY);
+		check(contents(page) == "TARGET rest\n", "malformed length leaves the bytes untouched");
+		check(!page.send(SCI_CANUNDO), "malformed length leaves the undo history untouched");
+	}
+	progress("binary-clipboard: malformed, negative and padded length fields are rejected without edits");
+
+	// One paste over a non-empty selection is exactly one undo step.
+	reset(page, "TARGET rest\n");
+	page.send(SCI_SETSELECTION, 0, 6);
+	foreign(QByteArray("QQ"), QByteArray("2"));
+	command(window, IDM_EDIT_PASTE_BINARY);
+	check(contents(page) == "QQ rest\n", "paste replaced the selection");
+	page.send(SCI_UNDO);
+	check(contents(page) == "TARGET rest\n", "one undo restores the replaced selection");
+	page.send(SCI_REDO);
+	check(contents(page) == "QQ rest\n", "redo restores the paste");
+	progress("binary-clipboard: paste over a selection is a single undo/redo step");
+
+	// Valid length keeps the upstream capped behavior: longer than the buffer clamps,
+	// shorter truncates, zero inserts nothing.
+	reset(page, "x\n");
+	page.send(SCI_SETSELECTION, 2, 2);
+	foreign(QByteArray("abc"), QByteArray("99"));
+	command(window, IDM_EDIT_PASTE_BINARY);
+	check(contents(page) == "x\nabc", "oversized length clamps to the buffer");
+	reset(page, "x\n");
+	page.send(SCI_SETSELECTION, 2, 2);
+	foreign(QByteArray("abc"), QByteArray("2"));
+	command(window, IDM_EDIT_PASTE_BINARY);
+	check(contents(page) == "x\nab", "shorter length truncates the bytes");
+	reset(page, "x\n");
+	page.send(SCI_SETSELECTION, 2, 2);
+	foreign(QByteArray("abc"), QByteArray("0"));
+	command(window, IDM_EDIT_PASTE_BINARY);
+	check(contents(page) == "x\n", "zero length inserts nothing");
+	reset(page, "x\n");
+	page.send(SCI_SETSELECTION, 2, 2);
+	foreign(QByteArray(), QByteArray("5"));
+	command(window, IDM_EDIT_PASTE_BINARY);
+	check(contents(page) == "x\n" && !page.send(SCI_CANUNDO), "empty content with a length inserts nothing");
+	progress("binary-clipboard: valid lengths clamp and truncate exactly, empty content is inert");
+}
+
 void verify()
 {
 	QMainWindow *window = nullptr;
@@ -327,6 +435,8 @@ void verify()
 	{
 			binaryRoundTrip(*window, *page);
 		edgeCases(*window, *page);
+		selectionIntegrity(*window, *page);
+		pasteValidation(*window, *page);
 		readOnlyAndMultiDoc(*window, *tabs);
 		crossProcess(*window, *page);
 		diskSafety(*window, *tabs);
