@@ -32,6 +32,31 @@ def check(label, ok, detail=""):
         failures.append(label)
 
 
+def stop(proc, timeout=5):
+    """Reap one of our own child processes for certain: SIGTERM first, then
+    SIGKILL. Never blocks indefinitely and never touches foreign processes —
+    only the exact Popen handles this test spawned."""
+    if proc is None:
+        return True
+    if proc.poll() is not None:
+        return True
+    proc.terminate()
+    try:
+        proc.wait(timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        try:
+            proc.wait(timeout)
+        except subprocess.TimeoutExpired:
+            return False
+    return True
+
+
+# xvfb binary is injectable purely to regression-test the startup-failure
+# cleanup path (VM_XVFB_BIN); production runs never set it.
+XVFB_BIN = os.environ.get("VM_XVFB_BIN", "Xvfb")
+
+
 def start_dbus(env):
     proc = subprocess.Popen(["dbus-daemon", "--session", "--print-address=1", "--print-pid=1", "--nofork"],
                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env)
@@ -122,9 +147,20 @@ def xprop_state(env):
 def scenario_x11(root, env, probe):
     print("== X11: Xvfb + private kwin_x11 ==", flush=True)
     env = dict(env, QT_QPA_PLATFORM="xcb")
-    with (root / "xvfb.log").open("w+b") as log, subprocess.Popen(
-        ["Xvfb", "-displayfd", "1", "-screen", "0", "1280x800x24", "-nolisten", "tcp", "-noreset"],
-        stdout=subprocess.PIPE, stderr=log, env=env) as display:
+    # Xvfb is a long-running server: a `with Popen(...)` block would hang in
+    # waitpid forever on scope exit because nothing ever terminates it (the
+    # exact bug observed as a stuck do_wait after the X11 checks). Lifecycle
+    # is therefore fully explicit: children die in reverse startup order in
+    # `finally`, including partial-startup failure paths.
+    display = None
+    dbus = None
+    kwin = None
+    editors = []
+    log = (root / "xvfb.log").open("w+b")
+    try:
+        display = subprocess.Popen(
+            [XVFB_BIN, "-displayfd", "1", "-screen", "0", "1280x800x24", "-nolisten", "tcp", "-noreset"],
+            stdout=subprocess.PIPE, stderr=log, env=env)
         number = display.stdout.readline().strip() if select.select([display.stdout], [], [], 10)[0] else b""
         if not number.isdigit():
             raise RuntimeError("private Xvfb did not start")
@@ -134,60 +170,54 @@ def scenario_x11(root, env, probe):
         kwin_log = (root / "kwin-x11.log").open("wb")
         env.update(LIBGL_ALWAYS_SOFTWARE="1", GALLIUM_DRIVER="llvmpipe", NO_AT_BRIDGE="1")
         kwin = subprocess.Popen(["kwin_x11", "--no-kactivities", "--replace"], env=env, stdout=kwin_log, stderr=subprocess.STDOUT)
-        editors = []
+        time.sleep(6)  # compositor settles
+        editor, elog = run_editor(env, "baseline", root, probe)
+        editors.append(editor)
+        state, matched = await_state(lambda: xprop_state(env), "_NET_WM_STATE")
+        editor.terminate()
         try:
-            time.sleep(6)  # compositor settles
-            editor, elog = run_editor(env, "baseline", root, probe)
+            editor.wait(4)
+        except subprocess.TimeoutExpired:
+            editor.kill()
+            editor.wait()
+        check("x11 baseline: no fullscreen/above atoms without a mode command",
+              state is not None and "_NET_WM_STATE_FULLSCREEN" not in state and "_NET_WM_STATE_ABOVE" not in state,
+              (state or "no xprop line").strip()[:130])
+        for stage, needle in (("fullscreen", "_NET_WM_STATE_FULLSCREEN"),
+                              ("alwaysontop", "_NET_WM_STATE_ABOVE"),
+                              ("postit", "_NET_WM_STATE_ABOVE"),
+                              ("distractionfree", "_NET_WM_STATE_FULLSCREEN")):
+            editor, elog = run_editor(env, stage, root, probe)
             editors.append(editor)
-            state, matched = await_state(lambda: xprop_state(env), "_NET_WM_STATE")
+            state, matched = await_state(lambda: xprop_state(env), needle)
             editor.terminate()
             try:
                 editor.wait(4)
             except subprocess.TimeoutExpired:
                 editor.kill()
                 editor.wait()
-            check("x11 baseline: no fullscreen/above atoms without a mode command",
-                  state is not None and "_NET_WM_STATE_FULLSCREEN" not in state and "_NET_WM_STATE_ABOVE" not in state,
-                  (state or "no xprop line").strip()[:130])
-            for stage, needle in (("fullscreen", "_NET_WM_STATE_FULLSCREEN"),
-                                  ("alwaysontop", "_NET_WM_STATE_ABOVE"),
-                                  ("postit", "_NET_WM_STATE_ABOVE"),
-                                  ("distractionfree", "_NET_WM_STATE_FULLSCREEN")):
-                editor, elog = run_editor(env, stage, root, probe)
-                editors.append(editor)
-                state, matched = await_state(lambda: xprop_state(env), needle)
-                editor.terminate()
-                try:
-                    editor.wait(4)
-                except subprocess.TimeoutExpired:
-                    editor.kill()
-                    editor.wait()
-                ok = matched
-                detail = (state.strip().splitlines() or [""])[0][:120] if state else "no window found"
-                check(f"x11 {stage}: {needle} in _NET_WM_STATE", ok, detail)
-                if not ok:
-                    elog.close()
-                    print("  editor log:", (root / f"editor-{stage}.log").read_text(errors="replace")[:300], flush=True)
-                    print("  active:", subprocess.run(["xprop", "-root", "_NET_ACTIVE_WINDOW"], env=env,
-                                                       capture_output=True, text=True).stdout.strip(), flush=True)
-                if stage in ("distractionfree",) and state is not None:
-                    check("x11 distractionfree: also keep-above", "_NET_WM_STATE_ABOVE" in state)
-        finally:
-            for editor in editors:
-                if editor.poll() is None:
-                    editor.kill()
-            kwin.terminate()
-            try:
-                kwin.wait(5)
-            except subprocess.TimeoutExpired:
-                kwin.kill()
-                kwin.wait()
-            dbus.terminate()
-            try:
-                dbus.wait(4)
-            except subprocess.TimeoutExpired:
-                dbus.kill()
-                dbus.wait()
+            ok = matched
+            detail = (state.strip().splitlines() or [""])[0][:120] if state else "no window found"
+            check(f"x11 {stage}: {needle} in _NET_WM_STATE", ok, detail)
+            if not ok:
+                elog.close()
+                print("  editor log:", (root / f"editor-{stage}.log").read_text(errors="replace")[:300], flush=True)
+                print("  active:", subprocess.run(["xprop", "-root", "_NET_ACTIVE_WINDOW"], env=env,
+                                                   capture_output=True, text=True).stdout.strip(), flush=True)
+            if stage in ("distractionfree",) and state is not None:
+                check("x11 distractionfree: also keep-above", "_NET_WM_STATE_ABOVE" in state)
+    finally:
+        # Reverse startup order, every cleanup path included: editors first,
+        # then compositor, private dbus and finally the Xvfb server itself.
+        # The teardown is verified — a reaped child is part of the contract.
+        reaped = [stop(editor) for editor in editors]
+        reaped.append(stop(kwin))
+        reaped.append(stop(dbus))
+        reaped.append(stop(display))
+        log.close()
+        check("x11 teardown: own editors/kwin/private dbus/Xvfb all reaped",
+              bool(reaped) and all(reaped),
+              f"{sum(reaped)}/{len(reaped)} reaped")
 
 
 def scenario_wayland(root, env, probe):
@@ -222,7 +252,8 @@ def scenario_wayland(root, env, probe):
         for line in wm.stdout:
             observer_output.append(line.decode(errors="replace"))
 
-    threading.Thread(target=reader, daemon=True).start()
+    reader_thread = threading.Thread(target=reader, daemon=True)
+    reader_thread.start()
 
     def drain():
         pass
@@ -300,21 +331,15 @@ def scenario_wayland(root, env, probe):
                 check("wayland distractionfree: keep-above honestly absent (protocol remainder)",
                       "keepAbove=false" in state)
     finally:
-        for editor in editors:
-            if editor.poll() is None:
-                editor.kill()
-        wm.terminate()
-        try:
-            wm.wait(5)
-        except subprocess.TimeoutExpired:
-            wm.kill()
-            wm.wait()
-        dbus.terminate()
-        try:
-            dbus.wait(4)
-        except subprocess.TimeoutExpired:
-            dbus.kill()
-            dbus.wait()
+        reaped = [stop(editor) for editor in editors]
+        reaped.append(stop(wm))
+        reaped.append(stop(dbus))
+        # The journal reader must finish once the compositor is gone: the
+        # pipe write end dies with KWin, so the thread sees EOF and exits.
+        reader_thread.join(5)
+        check("wayland teardown: own editors/KWin/private dbus reaped, journal reader stopped",
+              bool(reaped) and all(reaped) and not reader_thread.is_alive(),
+              f"{sum(reaped)}/{len(reaped)} reaped, reader alive={reader_thread.is_alive()}")
         shutil.rmtree(runtime, ignore_errors=True)
 
 
