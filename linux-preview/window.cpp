@@ -2713,6 +2713,19 @@ void PreviewWindow::addPreferencesMenu()
 		reverseOrder->setChecked(_preferences.value(NppEditExtras::reverseOrderKey(), false).toBool());
 		connect(reverseOrder, &QCheckBox::toggled, &dialog, [this](bool on) { _preferences.setValue(NppEditExtras::reverseOrderKey(), on); });
 		dateLayout->addWidget(reverseOrder);
+		// Format examples pair fixed patterns with sample outputs exactly as the
+		// original dialog resource shows them; upstream ships these unlocalized
+		// in every language, so the port keeps the verbatim resource strings.
+		auto *examplesRow = new QHBoxLayout;
+		auto *exampleFormats = new QLabel(QStringLiteral("yyyy-MM-dd HH:mm:ss\nH:m d/M/yyyy\nMMM d, yyyy  tt h:m"), dateBox);
+		exampleFormats->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+		auto *exampleOutputs = new QLabel(QStringLiteral("1985-10-26 16:24:42\n16:24 26/10/1985\nOct 26, 1985  PM 4:24"), dateBox);
+		examplesRow->addStretch();
+		examplesRow->addWidget(exampleFormats);
+		examplesRow->addSpacing(12);
+		examplesRow->addWidget(exampleOutputs);
+		examplesRow->addStretch();
+		dateLayout->addLayout(examplesRow);
 		auto *formatRow = new QHBoxLayout;
 		formatRow->addWidget(new QLabel(panelLabel(IDD_DATETIMEFORMAT_STATIC), dateBox));
 		auto *formatEdit = new QLineEdit(_preferences.value(NppEditExtras::customFormatKey(), QStringLiteral("yyyy-MM-dd HH:mm:ss")).toString(), dateBox);

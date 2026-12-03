@@ -4,6 +4,7 @@
 #include <QApplication>
 #include <QCheckBox>
 #include <QComboBox>
+#include <QDateTime>
 #include <QDialog>
 #include <QDir>
 #include <QFile>
@@ -14,6 +15,7 @@
 #include <QJsonObject>
 #include <QLabel>
 #include <QLayout>
+#include <QLineEdit>
 #include <QListWidget>
 #include <QMainWindow>
 #include <QPushButton>
@@ -129,7 +131,13 @@ QStringList visibleCaptions(QWidget *page)
 		else if (auto *radio = qobject_cast<QRadioButton *>(widget); radio && !radio->text().isEmpty())
 			captions.append(radio->text());
 		else if (auto *label = qobject_cast<QLabel *>(widget))
+		{
+			// The live date-time preview carries a changing formatted value,
+			// not a localized caption; it is proven strictly per page instead.
+			if (label->objectName() == QLatin1String("dateTimePreview"))
+				continue;
 			captions.append(label->text());
+		}
 	}
 	captions.sort();
 	return captions;
@@ -223,7 +231,7 @@ void verify(QDialog &dialog)
 		{"Highlighting", {6351, 6352, 6353}},
 		{"Searching", {6903, 6913, 6917}},
 		{"Backup", {6817, 6309, 6818, 6819, 6821, 6822, 6825}},
-		{"MultiInstance", {6181, 6182, 6183, 6184, 6186, 6187}},
+		{"MultiInstance", {6171, 6172, 6175, 6181, 6182, 6183, 6184, 6186, 6187}},
 		{"AutoCompletion", {6807, 6808, 6809, 6810, 6816, 6869, 6870, 6871, 6824, 6811, 6813, 6872, 6815}},
 		{"MISC", {6312, 6313, 6325, 6337, 6361, 6366}},
 	};
@@ -255,6 +263,26 @@ void verify(QDialog &dialog)
 			if (!languages || !languages->isVisible() || languages->itemText(0) != port("preferences.system-language"))
 				qFatal("Missing translated system-language choice for %s", qPrintable(language));
 			captions.append(port("preferences.language-restart"));
+		}
+		if (QLatin1String(section) == QLatin1String("MultiInstance"))
+		{
+			captions.append(QStringLiteral("yyyy-MM-dd HH:mm:ss\nH:m d/M/yyyy\nMMM d, yyyy  tt h:m"));
+			captions.append(QStringLiteral("1985-10-26 16:24:42\n16:24 26/10/1985\nOct 26, 1985  PM 4:24"));
+			auto *edit = stack->currentWidget()->findChild<QLineEdit *>("dateTimeFormat");
+			auto *preview = stack->currentWidget()->findChild<QLabel *>("dateTimePreview");
+			auto *reverse = stack->currentWidget()->findChild<QCheckBox *>("dateTimeReverse");
+			if (!edit || !preview || !reverse || !edit->isVisible() || !preview->isVisible() || !reverse->isVisible())
+				qFatal("Missing visible date-time controls in %s", qPrintable(language));
+			if (preview->text().isEmpty())
+				qFatal("Empty date-time preview in %s", qPrintable(language));
+			const QString originalFormat = edit->text();
+			edit->setText(QStringLiteral("'FIXED'"));
+			if (preview->text() != QStringLiteral("FIXED"))
+				qFatal("Quoted literal must preview verbatim in %s, got [%s]", qPrintable(language), qPrintable(preview->text()));
+			edit->setText(QStringLiteral("yyyy"));
+			if (preview->text() != QDateTime::currentDateTime().toString(QStringLiteral("yyyy")))
+				qFatal("Year-only format must preview the current year in %s, got [%s]", qPrintable(language), qPrintable(preview->text()));
+			edit->setText(originalFormat);
 		}
 		if (QLatin1String(section) == QLatin1String("MISC"))
 			checkDetection(stack->currentWidget(), expected);
