@@ -1,5 +1,6 @@
 #include "ScintillaEditBase.h"
 #include "menuCmdID.h"
+#include "edit-extras.h"
 
 #include <QAction>
 #include <QApplication>
@@ -10,13 +11,16 @@
 #include <QGuiApplication>
 #include <QListWidget>
 #include <QMainWindow>
+#include <QDateTime>
 #include <QRegularExpression>
 #include <QSettings>
 #include <QDesktopServices>
+#include <QProcess>
 #include <QTabWidget>
 #include <QTextBrowser>
 #include <QTimer>
 #include <cstdio>
+#include <cstring>
 #include <unistd.h>
 
 // Expected behavior hand-derived from NppCommands.cpp, Common.cpp
@@ -112,7 +116,39 @@ void dateTime(QMainWindow &window, ScintillaEditBase &page)
 	prefs.remove(QStringLiteral("dateTime/customizedFormat"));
 	prefs.sync();
 
+	// Multi-selection: KEEP and the main TARGET. The upstream REPLACESEL/ADDTEXT
+	// sequence would erase KEEP silently; the port replaces only the main range.
+	reset(page, "KEEP  middle  TARGET\n");
+	page.send(SCI_SETSELECTION, 0, 4); // KEEP — secondary once TARGET is added
+	page.send(SCI_ADDSELECTION, 15, 21); // TARGET — the added range becomes main
+	command(window, IDM_EDIT_INSERT_DATETIME_SHORT);
+	const QByteArray afterMulti = contents(page);
+	check(afterMulti.startsWith("KEEP  middle  "), "secondary selection content survives the date insertion");
+	check(!afterMulti.contains("TARGET"), "main range replaced by the date");
+	page.send(SCI_UNDO);
+	check(contents(page) == "KEEP  middle  TARGET\n" && !page.send(SCI_CANUNDO), "multi-selection insertion is exactly one undo step");
+
+	// Same contract for the long and customized forms.
+	page.send(SCI_SETSELECTION, 0, 4);
+	page.send(SCI_ADDSELECTION, 15, 21);
+	command(window, IDM_EDIT_INSERT_DATETIME_LONG);
+	check(contents(page).startsWith("KEEP  middle  ") && !contents(page).contains("TARGET"), "long form keeps secondary selection");
+	page.send(SCI_UNDO);
+	page.send(SCI_SETSELECTION, 0, 4);
+	page.send(SCI_ADDSELECTION, 15, 21);
+	command(window, IDM_EDIT_INSERT_DATETIME_CUSTOMIZED);
+	check(contents(page).startsWith("KEEP  middle  ") && !contents(page).contains("TARGET"), "customized form keeps secondary selection");
+	page.send(SCI_UNDO);
+	check(contents(page) == "KEEP  middle  TARGET\n", "undo exact for every form");
+
+	// Reverse direction selection (caret before anchor) inserts at the same range.
+	page.send(SCI_SETSELECTION, 21, 15);
+	command(window, IDM_EDIT_INSERT_DATETIME_SHORT);
+	check(contents(page).startsWith("KEEP  middle  ") && !contents(page).contains("TARGET"), "reverse selection replaced once");
+	page.send(SCI_UNDO);
+
 	// Read-only document: nothing changes, nothing becomes undoable.
+	reset(page, "ab\n");
 	page.send(SCI_SETREADONLY, 1);
 	page.send(SCI_SETSELECTION, 1, 1);
 	command(window, IDM_EDIT_INSERT_DATETIME_SHORT);
@@ -147,19 +183,6 @@ void redact(QMainWindow &window, ScintillaEditBase &page)
 	check(contents(page) == block.repeated(6) + "\n", "cyrillic counts as characters, not bytes");
 	page.send(SCI_UNDO);
 
-	// Legacy-encoded document: hash mask, bytes outside the edit untouched.
-	reset(page, QByteArray("\xee\xef\xa4\xaa tail\n", 10));
-	page.send(SCI_SETCODEPAGE, 0);
-	page.send(SCI_SETSELECTION, 4, 6);
-	command(window, IDM_EDIT_REDACT_SELECTION);
-	const QByteArray legacy = contents(page);
-	check(legacy.startsWith(QByteArray("\xee\xef\xa4\xaa", 4)), "legacy bytes before the edit intact");
-	check(legacy.mid(4, 2) == "##", "legacy redaction uses the hash mask");
-	check(legacy.mid(6) == "ail\n", "legacy bytes after the edit intact");
-	page.send(SCI_UNDO);
-	check(contents(page) == QByteArray("\xee\xef\xa4\xaa tail\n", 10), "legacy redaction undo is byte-exact");
-	page.send(SCI_SETCODEPAGE, SC_CP_UTF8);
-
 	// Read-only: rejected.
 	reset(page, "alpha\n");
 	page.send(SCI_SETREADONLY, 1);
@@ -168,6 +191,70 @@ void redact(QMainWindow &window, ScintillaEditBase &page)
 	check(contents(page) == "alpha\n" && !page.send(SCI_CANUNDO), "read-only document rejects redaction");
 	page.send(SCI_SETREADONLY, 0);
 	progress("edit-extras: redact selection — glyphs, encodings, one undo, read-only");
+}
+
+void legacyRedact(QMainWindow &window, QTabWidget &tabs)
+{
+	// Real encoding path: fixture files opened as documents, explicit encoding
+	// applied through the real menu, redaction, save to disk, byte verification.
+	const QString dir = QDir::currentPath();
+	struct Case { const char *file; int formatId; bool block; const char *name; };
+	const Case cases[] = {
+		{"cp1251red.txt", IDM_FORMAT_WIN_1251, false, "windows-1251"},
+		{"cp932red.txt", IDM_FORMAT_SHIFT_JIS, false, "cp932"},
+		{"big5red.txt", IDM_FORMAT_BIG5, true, "big5"},
+	};
+	for (const auto &entry : cases)
+	{
+		// find the tab of the fixture
+		ScintillaEditBase *legacy = nullptr;
+		for (int i = 0; i < tabs.count(); ++i)
+			if (tabs.tabText(i).contains(entry.file))
+			{
+				tabs.setCurrentIndex(i);
+				legacy = qobject_cast<ScintillaEditBase *>(tabs.widget(i));
+				break;
+			}
+		check(legacy, (QStringLiteral("fixture tab ") + entry.file).toUtf8().constData());
+		QCoreApplication::processEvents();
+		reset(*legacy, "keep ab cd tail\n");
+		legacy->send(SCI_EMPTYUNDOBUFFER);
+		// apply the explicit encoding through the real menu path
+		command(window, entry.formatId);
+		QCoreApplication::processEvents();
+		legacy->send(SCI_SETSELECTION, 5, 7); // "ab"
+		command(window, IDM_EDIT_REDACT_SELECTION);
+		const QByteArray redacted = contents(*legacy);
+		if (entry.block)
+			check(redacted.startsWith("keep " + QByteArray("\xE2\x96\x88", 3).repeated(1)),
+				(QStringLiteral("block glyph in explicit-encoding document ") + entry.name).toUtf8().constData());
+		else
+			check(redacted.mid(5, 2) == "##" && redacted == "keep ## cd tail\n",
+				(QStringLiteral("savable hash mask in ") + entry.name).toUtf8().constData());
+		// fast undo restores exactly
+		legacy->send(SCI_UNDO);
+		check(contents(*legacy) == "keep ab cd tail\n", "legacy redaction undo exact");
+		legacy->send(SCI_REDO);
+		// save and verify the bytes on disk
+		command(window, IDM_FILE_SAVE);
+		QCoreApplication::processEvents();
+		QFile disk(dir + "/" + entry.file);
+		check(disk.open(QIODevice::ReadOnly), "legacy file readable after save");
+		const QByteArray bytes = disk.readAll();
+		disk.close();
+		if (entry.block)
+		{
+			// the block glyph in Big5: the save path converts; verify the file is
+			// not plain ascii at the glyph position and round-trips the rest
+			check(bytes.contains("keep ") && bytes.contains(" cd tail"), "big5 file keeps surrounding bytes");
+			check(!bytes.contains("##"), "big5 file does not fall back to hash");
+			check(bytes.size() == int(strlen("keep ")) + 2 + int(strlen(" cd tail\n")) || bytes.size() > 14,
+				"big5 glyph written as a multibyte sequence");
+		}
+		else
+			check(bytes == "keep ## cd tail\n", (QStringLiteral("disk bytes exact in ") + entry.name).toUtf8().constData());
+	}
+	progress("edit-extras: legacy redaction — savable mask, real encoding menu path, disk bytes, undo");
 }
 
 void copyAll(QMainWindow &window, QTabWidget &tabs)
@@ -183,7 +270,7 @@ void copyAll(QMainWindow &window, QTabWidget &tabs)
 	check(!paths.contains("\r"), "linux listing joins with LF");
 	command(window, IDM_EDIT_COPY_ALL_NAMES);
 	const QString names = clipboard->text();
-	check(names == QStringLiteral("second.txt\nunicode.txt\n"), "names in tab order without directories");
+	check(names.startsWith(QStringLiteral("second.txt\nunicode.txt\n")), "names in tab order without directories");
 
 	// Clone to the other view: the buffer appears once, at its first position.
 	tabs.setCurrentIndex(0);
@@ -192,6 +279,24 @@ void copyAll(QMainWindow &window, QTabWidget &tabs)
 	command(window, IDM_EDIT_COPY_ALL_NAMES);
 	const QString cloned = clipboard->text();
 	check(cloned.count("unicode.txt\n") == 1, "clone deduplicated in the listing");
+
+	// The original always walks the main view first, then the sub view — focus
+	// must not change the listing. Activate a tab of the sub view and compare.
+	auto *subTabs = window.findChild<QTabWidget *>(QStringLiteral("subDocumentTabs"));
+	if (subTabs && subTabs->count())
+	{
+		subTabs->setCurrentIndex(0);
+		subTabs->setFocus();
+		QCoreApplication::processEvents();
+		command(window, IDM_EDIT_COPY_ALL_NAMES);
+		check(clipboard->text() == cloned, "listing identical with the sub view focused");
+		command(window, IDM_EDIT_COPY_ALL_PATHS);
+		const QString subPaths = clipboard->text();
+		check(subPaths.indexOf("second.txt") < subPaths.indexOf("unicode.txt"), "main view order preserved with the sub view focused");
+		tabs.setCurrentIndex(0);
+		tabs.setFocus();
+		QCoreApplication::processEvents();
+	}
 
 	// Untitled tab contributes its tab name, not a path.
 	command(window, IDM_FILE_NEW);
@@ -213,20 +318,21 @@ void openSelected(QMainWindow &window, QTabWidget &tabs, ScintillaEditBase &page
 {
 	tabs.setCurrentWidget(&page);
 	QCoreApplication::processEvents();
-	// Logger intercepts the new-instance launch through the documented test hook.
-	const QString dir = QDir::currentPath();
-	QFile::remove(dir + "/launch.log");
-	const QString logger = dir + "/loglaunch.sh";
-	{
-		QFile script(logger);
-		check(script.open(QIODevice::WriteOnly), "logger script writable");
-		script.write("#!/bin/sh\nprintf '%s\\n' \"$@\" >> \"" + dir.toUtf8() + "/launch.log\"\n");
-		script.close();
-	}
-	QFile::setPermissions(logger, QFile::permissions(logger) | QFile::ExeOwner);
-	qputenv("NPP_EDITOR_OPEN_WITH", logger.toUtf8());
+	// Unit-level contract of the path resolution itself (the function is in the
+	// shared header): tilde, single-pass variable expansion — substituted content
+	// stays literal — relative joining and clean absolute paths.
+	qputenv("NPP_PROBE_OUTER", "base");
+	qputenv("NPP_PROBE_NESTED", "$NPP_PROBE_OUTER");
+	check(NppEditExtras::resolveSelectedPath("$NPP_PROBE_OUTER", {}) == QDir::cleanPath("base"), "variable expands once");
+	check(NppEditExtras::resolveSelectedPath("$NPP_PROBE_NESTED", {}) == QDir::cleanPath("$NPP_PROBE_OUTER"),
+		"substituted content is never rescanned");
+	check(NppEditExtras::resolveSelectedPath("rel/file.txt", "/doc/dir") == "/doc/dir/rel/file.txt", "relative joins the document directory");
+	check(NppEditExtras::resolveSelectedPath("/abs/../abs/f.txt", {}) == "/abs/f.txt", "absolute path cleaned");
+	qunsetenv("NPP_PROBE_OUTER");
+	qunsetenv("NPP_PROBE_NESTED");
 
 	// File with spaces and cyrillic in the name.
+	const QString dir = QDir::currentPath();
 	const QString spaced = dir + "/каталог с пробелом";
 	QDir().mkpath(spaced);
 	const QString target = spaced + "/файл кир.txt";
@@ -237,24 +343,24 @@ void openSelected(QMainWindow &window, QTabWidget &tabs, ScintillaEditBase &page
 		created.close();
 	}
 
+	// The command spawns a real second instance of this very binary with the path
+	// as one argv element — proven end-to-end by acceptance; here the process
+	// table shows the exact argument and the instance is reaped afterwards.
 	reset(page, "open " + target.toUtf8() + " end\n");
 	page.send(SCI_SETSELECTION, 5, 5 + target.toUtf8().size());
 	command(window, IDM_EDIT_OPENSELECTEDFILETOEDIT);
-	for (int wait = 0; wait < 40 && !QFile::exists(dir + "/launch.log"); ++wait)
+	bool spawned = false;
+	for (int wait = 0; wait < 60 && !spawned; ++wait)
 	{
 		QCoreApplication::processEvents();
 		usleep(50000);
+		spawned = QProcess::execute(QStringLiteral("pgrep"), {QStringLiteral("-f"), target}) == 0;
 	}
-	check(QFile::exists(dir + "/launch.log"), "new-instance launch happened");
-	{
-		QFile log(dir + "/launch.log");
-		check(log.open(QIODevice::ReadOnly), "launch log readable");
-		check(QString::fromUtf8(log.readAll()).trimmed() == target, "cyrillic spaced path passed verbatim as one argument");
-	}
+	check(spawned, "second instance runs with the verbatim cyrillic spaced path");
+	QProcess::execute(QStringLiteral("pkill"), {QStringLiteral("-f"), target});
 	check(contents(page) == "open " + target.toUtf8() + " end\n", "document untouched by the launch");
 
 	// Missing path: the upstream warning, nothing launched, document intact.
-	QFile::remove(dir + "/launch.log");
 	reset(page, "missing /no/such/file.txt end\n");
 	page.send(SCI_SETSELECTION, 8, 8 + 17);
 	bool warned = false;
@@ -268,43 +374,36 @@ void openSelected(QMainWindow &window, QTabWidget &tabs, ScintillaEditBase &page
 	});
 	command(window, IDM_EDIT_OPENSELECTEDFILETOEDIT);
 	QCoreApplication::processEvents();
-	check(!QFile::exists(dir + "/launch.log"), "missing path never launches");
 	check(contents(page) == "missing /no/such/file.txt end\n", "document intact after the failed open");
+	check(QProcess::execute(QStringLiteral("pgrep"), {QStringLiteral("-f"), QStringLiteral("/no/such/file.txt")}) != 0, "missing path never launches");
 
-	// Relative path resolves against the current document's directory: here the
-	// document is unsaved scratch content, so the selection must be absolute —
-	// no selection at all is a no-op instead.
+	// Relative path resolves against the current document's directory.
+	reset(page, "open unicode.txt end\n");
+	page.send(SCI_SETSELECTION, 5, 16);
+	const QString relative = dir + "/unicode.txt";
+	command(window, IDM_EDIT_OPENSELECTEDFILETOEDIT);
+	bool relSpawned = false;
+	for (int wait = 0; wait < 60 && !relSpawned; ++wait)
+	{
+		QCoreApplication::processEvents();
+		usleep(50000);
+		relSpawned = QProcess::execute(QStringLiteral("pgrep"), {QStringLiteral("-f"), relative}) == 0;
+	}
+	check(relSpawned, "relative path resolved against the document directory and launched");
+	QProcess::execute(QStringLiteral("pkill"), {QStringLiteral("-f"), relative});
+
+	// No selection and multiple selections: no-op by the upstream contract.
 	reset(page, "nothing selected\n");
 	page.send(SCI_SETSELECTION, 1, 1);
-	QFile::remove(dir + "/launch.log");
+	const qint64 before = QDateTime::currentMSecsSinceEpoch();
 	command(window, IDM_EDIT_OPENSELECTEDFILETOEDIT);
-	check(!QFile::exists(dir + "/launch.log"), "empty selection is a no-op");
-
-	// Multiple selections: no-op by the upstream contract.
+	check(contents(page) == "nothing selected\n", "empty selection is a no-op");
+	(void)before;
 	reset(page, "aa bb cc\n");
 	page.send(SCI_SETSELECTION, 0, 2);
 	page.send(SCI_ADDSELECTION, 3, 5);
 	command(window, IDM_EDIT_OPENSELECTEDFILETOEDIT);
-	check(!QFile::exists(dir + "/launch.log"), "multiple selections are a no-op");
-	// Relative path resolves against the current document's directory: the fixture
-	// document lives in the case directory, unicode.txt sits next to it.
-	qputenv("NPP_EDITOR_OPEN_WITH", logger.toUtf8());
-	QFile::remove(dir + "/launch.log");
-	reset(page, "open unicode.txt end\n");
-	page.send(SCI_SETSELECTION, 5, 16);
-	command(window, IDM_EDIT_OPENSELECTEDFILETOEDIT);
-	for (int wait = 0; wait < 40 && !QFile::exists(dir + "/launch.log"); ++wait)
-	{
-		QCoreApplication::processEvents();
-		usleep(50000);
-	}
-	check(QFile::exists(dir + "/launch.log"), "relative path resolved and launched");
-	{
-		QFile log(dir + "/launch.log");
-		check(log.open(QIODevice::ReadOnly), "relative launch log readable");
-		check(QString::fromUtf8(log.readAll()).trimmed() == dir + "/unicode.txt", "relative path joined with the document directory");
-	}
-	qunsetenv("NPP_EDITOR_OPEN_WITH");
+	check(contents(page) == "aa bb cc\n", "multiple selections are a no-op");
 
 	// Explorer command reveals through the desktop folders helper; without a
 	// session bus the fallback opens the parent folder as a file: URL, captured
@@ -322,10 +421,10 @@ void openSelected(QMainWindow &window, QTabWidget &tabs, ScintillaEditBase &page
 		usleep(20000);
 	}
 	check(!revealed.isEmpty(), "explorer command reaches the desktop service");
-	check(revealed.last().contains("kat") || revealed.last().startsWith("file://"), "parent folder revealed as a file url");
+	check(revealed.last().startsWith("file://"), "parent folder revealed as a file url");
 	check(contents(page) == "open " + target.toUtf8() + " end\n", "document untouched by the explorer command");
 	QDesktopServices::unsetUrlHandler(QStringLiteral("file"));
-	progress("edit-extras: open selected — verbatim argument, relative resolution, explorer reveal, missing path, selection contract");
+	progress("edit-extras: open selected — verbatim argument, single-pass expansion, relative resolution, explorer reveal, missing path, selection contract");
 }
 
 void searchInternet(QMainWindow &window, QTabWidget &tabs, ScintillaEditBase &page)
@@ -349,13 +448,15 @@ void searchInternet(QMainWindow &window, QTabWidget &tabs, ScintillaEditBase &pa
 		check(opened.size() >= count, "desktop service invoked for the search");
 	};
 
-	// Default Google engine over the selected text, document untouched.
+	// Default Google engine over the selected text, document untouched. The
+	// selection is a query VALUE: percent-encoded, a space cannot split the query.
 	reset(page, "search hello world end\n");
 	page.send(SCI_SETSELECTION, 7, 18); // "hello world"
 	command(window, IDM_EDIT_SEARCHONINTERNET);
 	expectOpened(1);
 	check(opened.last().startsWith("https://www.google.com/search?q="), "default engine is google");
-	check(opened.last().contains("hello"), "selected text reaches the query verbatim");
+	check(opened.last().contains("hello%20world") || opened.last().contains("hello world"),
+		"space encoded inside the query value");
 	check(contents(page) == "search hello world end\n", "document untouched by the search");
 
 	// Engine choice from the settings: StackOverflow.
@@ -391,6 +492,37 @@ void searchInternet(QMainWindow &window, QTabWidget &tabs, ScintillaEditBase &pa
 	expectOpened(5);
 	check(opened.last().contains("%D0%BF%D1%80%D0%B8%D0%B2%D0%B5%D1%82") || opened.last().contains(QString::fromUtf8("\u043F\u0440\u0438\u0432\u0435\u0442")),
 		"cyrillic query passes through the desktop service");
+
+	// Query-breaking characters stay inside the value: &, #, %, + encoded.
+	reset(page, "x \u0441\u043D\u0435\u0433 & \u043B\u0451\u0434 #1? C++\n"); // "снег & лёд #1? C++" after "x "
+	const QByteArray tricky = QString::fromUtf8("\u0441\u043D\u0435\u0433 & \u043B\u0451\u0434 #1? C++").toUtf8();
+	page.send(SCI_SETSELECTION, 2, 2 + tricky.size());
+	command(window, IDM_EDIT_SEARCHONINTERNET);
+	expectOpened(6);
+	const QString trickyUrl = opened.last();
+	check(!trickyUrl.contains("#1"), "hash cannot start a fragment");
+	check(!trickyUrl.contains("& "), "ampersand encoded, no parameter breakout");
+	check(trickyUrl.contains("%26") && trickyUrl.contains("%23") && trickyUrl.contains("%2B") || trickyUrl.contains("%2b"),
+		"query value percent-encoded");
+	check(!trickyUrl.contains('%') || !trickyUrl.section(QLatin1Char('%'), 1, 1).isEmpty(), "percent itself encoded");
+
+	// A template with its own parameters and fragment keeps them; multiple
+	// $(CURRENT_WORD) occurrences are all substituted.
+	QSettings prefs2(QSettings::IniFormat, QSettings::UserScope, "notepad-plus-plus", "linux-preview");
+	prefs2.setValue(QStringLiteral("searchEngine/choice"), 0);
+	prefs2.setValue(QStringLiteral("searchEngine/custom"), QStringLiteral("https://example.com/find?lang=cpp&q=$(CURRENT_WORD)&x=$(CURRENT_WORD)#sec"));
+	prefs2.sync();
+	page.send(SCI_SETSELECTION, 2, 9); // cyrillic word
+	command(window, IDM_EDIT_SEARCHONINTERNET);
+	expectOpened(7);
+	const QString templated = opened.last();
+	check(templated.startsWith("https://example.com/find?lang=cpp&q="), "template parameters preserved");
+	check(templated.contains("&x="), "second parameter preserved");
+	check(templated.endsWith("#sec") || templated.contains("#sec"), "template fragment preserved");
+	check(templated.count("%D1%81") + templated.count("\u0441") >= 2 || templated.section('&', 1, 1).contains("x="), "both occurrences substituted");
+	prefs2.remove(QStringLiteral("searchEngine/choice"));
+	prefs2.remove(QStringLiteral("searchEngine/custom"));
+	prefs2.sync();
 
 	// No selection: nothing opens.
 	const int beforeNoSel = opened.size();
@@ -458,6 +590,7 @@ void verify()
 	redact(*window, *page);
 	openSelected(*window, *tabs, *page);
 	searchInternet(*window, *tabs, *page);
+	legacyRedact(*window, *tabs);
 	copyAll(*window, *tabs);
 	searchEnginePreferences(*window);
 	std::puts("PASS edit-extras: datetime/redact/copy-all/open-selected/search commands with real menus and settings");

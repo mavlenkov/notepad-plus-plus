@@ -107,16 +107,27 @@ inline QString customizedDateTime(const QSettings &prefs, const QLocale &locale 
 	return formatDateTime(format, QDateTime::currentDateTime(), locale);
 }
 
-// One undoable insertion at whatever the selection is, exactly like the upstream
-// BEGINUNDOACTION/REPLACESEL/ADDTEXT/ENDUNDOACTION sequence. Scintilla itself
-// rejects the edit in a read-only document.
+// One undoable insertion replacing only the main selection range. The upstream
+// REPLACESEL/ADDTEXT sequence erases every selection of a multi-selection and
+// inserts only once — losing bytes the user never asked to remove (measured in
+// acceptance: a secondary KEEP selection vanished). The port replaces the main
+// range atomically through REPLACETARGET inside one undo group, the same
+// approach as the binary paste hardening; other selections keep their content,
+// positions shifted by the document itself. Scintilla refuses the edit in a
+// read-only document.
 inline void insertTextOnce(ScintillaEditBase &editor, const QString &text)
 {
 	const QByteArray bytes = text.toUtf8();
+	const sptr_t main = editor.send(SCI_GETMAINSELECTION);
+	const sptr_t start = editor.send(SCI_GETSELECTIONNSTART, main);
+	const sptr_t end = editor.send(SCI_GETSELECTIONNEND, main);
 	editor.send(SCI_BEGINUNDOACTION);
-	editor.sends(SCI_REPLACESEL, 0, "");
-	editor.sends(SCI_ADDTEXT, bytes.size(), bytes.constData());
+	editor.send(SCI_SETTARGETRANGE, start, end);
+	editor.sends(SCI_REPLACETARGET, bytes.size(), bytes.constData());
 	editor.send(SCI_ENDUNDOACTION);
+	const sptr_t caret = start + bytes.size();
+	editor.send(SCI_SETSELECTIONNSTART, main, caret);
+	editor.send(SCI_SETSELECTIONNEND, main, caret);
 }
 
 // Redact Selection: each character of every selection becomes the mask glyph,
@@ -162,19 +173,22 @@ inline QString resolveSelectedPath(const QString &selected, const QString &docum
 	if (path.startsWith(QLatin1String("~/")))
 		path = QDir::homePath() + path.mid(1);
 	static const QRegularExpression variable(QStringLiteral("\\$\\{?([A-Za-z_][A-Za-z0-9_]*)\\}?"));
-	auto it = variable.globalMatch(path);
-	while (it.hasNext())
+	// The scan analyzes the source string exactly once: substituted variable
+	// content stays literal and is never rescanned for further variables.
+	QString expanded;
+	int last = 0;
+	for (auto it = variable.globalMatch(path); it.hasNext();)
 	{
 		const auto match = it.next();
 		const QByteArray value = qgetenv(match.captured(1).toUtf8().constData());
-		if (!value.isNull())
-		{
-			path.replace(match.capturedStart(), match.capturedLength(), QString::fromUtf8(value));
-			it = variable.globalMatch(path); // positions shifted; restart the scan
-		}
-		else
-			it = variable.globalMatch(path, match.capturedEnd());
+		if (value.isNull())
+			continue;
+		expanded += path.mid(last, match.capturedStart() - last);
+		expanded += QString::fromUtf8(value);
+		last = match.capturedEnd();
 	}
+	if (last)
+		path = expanded + path.mid(last);
 	if (!QFileInfo(path).isAbsolute() && !documentDir.isEmpty())
 		path = documentDir + QLatin1Char('/') + path;
 	return QDir::cleanPath(path);
@@ -202,7 +216,13 @@ inline QString searchUrl(int choice, const QString &custom, const QString &word)
 		}
 		default: url = QStringLiteral("https://www.google.com/search?q=$(CURRENT_WORD)"); break;
 	}
-	return url.replace(QStringLiteral("$(CURRENT_WORD)"), word);
+	// The selected text is a query VALUE: percent-encoded so spaces, &, #, %,
+	// + and non-ASCII bytes cannot break out into other parameters or the
+	// fragment (acceptance measured q losing everything after the first space).
+	// The template structure — its own parameters and fragment — stays intact,
+	// and every $(CURRENT_WORD) occurrence is substituted.
+	const QByteArray encoded = QUrl::toPercentEncoding(word);
+	return url.replace(QStringLiteral("$(CURRENT_WORD)"), QString::fromLatin1(encoded));
 }
 
 inline QString searchChoiceKey() { return QStringLiteral("searchEngine/choice"); }

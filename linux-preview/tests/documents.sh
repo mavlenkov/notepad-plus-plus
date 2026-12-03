@@ -135,8 +135,14 @@ if [[ $probe == multiselect ]]; then
     exit 0
 fi
 if [[ $probe == edit-extras ]]; then
+    printf 'keep ab cd tail\n' > cp1251red.txt
+    printf 'keep ab cd tail\n' > cp932red.txt
+    printf 'keep ab cd tail\n' > big5red.txt
     for run in "${NPP_UI_LANGUAGE:-russian}" english; do
-        timeout 60s "${probe_env[@]}" NPP_UI_LANGUAGE="$run" "$preview/work/npp-linux-preview" -nosession second.txt unicode.txt
+        printf 'keep ab cd tail\n' > cp1251red.txt
+        printf 'keep ab cd tail\n' > cp932red.txt
+        printf 'keep ab cd tail\n' > big5red.txt
+        timeout 90s "${probe_env[@]}" NPP_UI_LANGUAGE="$run" "$preview/work/npp-linux-preview" -nosession second.txt unicode.txt cp1251red.txt cp932red.txt big5red.txt
     done
     exit 0
 fi

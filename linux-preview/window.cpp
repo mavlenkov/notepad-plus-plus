@@ -13,6 +13,7 @@
 #include <QAction>
 #include <QActionGroup>
 #include <QStringDecoder>
+#include <QStringEncoder>
 #include <QApplication>
 #include <QCheckBox>
 #include <QClipboard>
@@ -3613,7 +3614,7 @@ void PreviewWindow::addEditMenu()
 	for (int id : {IDM_EDIT_INSERT_DATETIME_SHORT, IDM_EDIT_INSERT_DATETIME_LONG, IDM_EDIT_INSERT_DATETIME_CUSTOMIZED})
 		onCommand(id, [this, id] {
 			auto *page = currentDocument();
-			if (!page)
+			if (!page || page->send(SCI_GETREADONLY))
 				return;
 			const bool reverse = _preferences.value(NppEditExtras::reverseOrderKey(), false).toBool();
 			const QString text = id == IDM_EDIT_INSERT_DATETIME_CUSTOMIZED
@@ -3629,7 +3630,28 @@ void PreviewWindow::addEditMenu()
 		if (!page || page->send(SCI_GETREADONLY))
 			return;
 		const bool bullet = (QGuiApplication::keyboardModifiers() & Qt::ShiftModifier) != 0;
-		const bool unicodeDocument = page->send(SCI_GETCODEPAGE) == SC_CP_UTF8;
+		// The mask must be savable in the document encoding. UTF representations
+		// always take the block glyph; a legacy encoding takes it only when the
+		// glyph round-trips through its codec — Big5 represents █ (the upstream
+		// outcome for explicit encodings, which are UTF-8 internally per
+		// Buffer.cpp resolveLoadedEncoding), Windows-1251 and CP932 do not, and
+		// the savable #/. mask keeps the document writable there.
+		const unsigned encoding = static_cast<unsigned>(page->doc->info.encoding);
+		bool unicodeDocument = encoding <= 3;
+		if (!unicodeDocument)
+			for (const auto &entry : NppEncodings::entries)
+				if (entry.page == encoding)
+				{
+					const QByteArray codec = QByteArray(entry.aliases).split(' ').first();
+					QStringEncoder encoder(codec.constData());
+					QStringDecoder decoder(codec.constData());
+					if (encoder.isValid() && decoder.isValid())
+					{
+						const QString glyph(QChar(0x2588));
+						unicodeDocument = decoder(encoder(glyph)) == glyph;
+					}
+					break;
+				}
 		NppEditExtras::redactSelection(*page, bullet, unicodeDocument);
 	});
 	// Copy All File Names/Paths: main view first, sub view second, clones counted
@@ -3640,7 +3662,10 @@ void PreviewWindow::addEditMenu()
 		onCommand(id, [this, id] {
 			QString text;
 			QSet<const void *> seen;
-			for (const auto *page : allPages())
+			// The original unconditionally walks the main view first and the sub
+			// view second (NppCommands.cpp:1538) — the listing must not depend on
+			// which view has focus, so the iteration is pinned to _views[0].
+			for (const auto *page : allPages(_views[0]))
 			{
 				if (seen.contains(page->doc.get()))
 					continue;
@@ -3687,13 +3712,7 @@ void PreviewWindow::addEditMenu()
 				});
 				return;
 			}
-			// NPP_EDITOR_OPEN_WITH is the test hook of this launch path, the same
-			// role NPP_PRINT_TEST_CUPSD plays for printing; production uses the
-			// editor binary itself, matching the upstream new-instance behavior.
-			QString program = qEnvironmentVariable("NPP_EDITOR_OPEN_WITH");
-			if (program.isEmpty())
-				program = QCoreApplication::applicationFilePath();
-			if (!QProcess::startDetached(program, {resolved}))
+			if (!QProcess::startDetached(QCoreApplication::applicationFilePath(), {resolved}))
 				showFileError(NppUiLanguage::commandCaption(IDM_EDIT_OPENSELECTEDFILETOEDIT),
 					NppUiLanguage::port("file.folder-open-failed"), resolved);
 		});
