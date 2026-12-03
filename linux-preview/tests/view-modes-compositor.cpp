@@ -151,6 +151,7 @@ void run()
 	else if (stage == "pinpair") id = IDM_VIEW_ALWAYSONTOP;
 	else if (stage == "pinmode" || stage == "pinrelease") id = IDM_VIEW_POSTIT;
 	else if (stage == "maxrestore") id = IDM_VIEW_DISTRACTIONFREE;
+	else if (stage == "movedafter") id = IDM_VIEW_FULLSCREENTOGGLE;
 	else qFatal("vm-compositor: unknown stage");
 	for (auto *a : window->findChildren<QAction *>())
 		if (a->data().toInt() == id)
@@ -386,6 +387,22 @@ void run()
 					});
 				});
 				gate->start();
+				return;
+			}
+			if (stage == "movedafter")
+			{
+				// Enter and leave fullscreen with the probe's own command, then
+				// hold still: the driver re-places the window exactly like the
+				// user dragging the titlebar right after the exit, and the
+				// restoration must not snap it back seconds later.
+				a->trigger();
+				std::printf("STAGE movedafter ENTERED\n");
+				std::fflush(stdout);
+				QTimer::singleShot(2500, window, [a]() {
+					a->trigger();
+					std::printf("STAGE movedafter EXITED\n");
+					std::fflush(stdout);
+				});
 				return;
 			}
 			a->trigger();

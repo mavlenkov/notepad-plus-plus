@@ -747,6 +747,58 @@ def scenario_x11(root, env, probe, pinbin):
               f"normal={normal['frame'] if normal else None} max={'yes' if maximized else 'no'} entered={entered} "
               f"clicked={clicked} back={back['frame'] if back else None} unmax={unmax['frame'] if unmax else None}")
 
+        # --- movedafter: a real titlebar drag right after the fullscreen exit
+        # must survive — no deferred restoration pass may snap the window back.
+        # The drag lands after the 1000ms pass and before the 1800ms one, the
+        # exact window in which the regression pulled the window back at 2.1s.
+        editor, elog = run_editor(env, "movedafter", root, probe)
+        editors.append(editor)
+        exited = wait_line(elog.name, "movedafter EXITED", 15)
+        mv_normal = mv_dragged = mv_after = None
+        if exited:
+            settle_deadline = time.monotonic() + 3.5
+            while time.monotonic() < settle_deadline:
+                rect = frame_rect_x11(env, editor.pid)
+                state = xprop_state_pid(env, editor.pid) or ""
+                if rect and "_NET_WM_STATE_FULLSCREEN" not in state:
+                    mv_normal = rect
+                    break
+                time.sleep(0.2)
+        if mv_normal:
+            time.sleep(1.0)  # past the 1000ms pass, inside the pre-1800ms window
+            fx, fy, fw, fh = mv_normal["frame"]
+            tx, ty = fx + 94, fy + 62
+            subprocess.run(["xdotool", "mousemove", str(int(fx + fw * 0.4)), str(fy + 12),
+                            "mousedown", "1",
+                            "mousemove", str(int(fx + fw * 0.4 + 30)), str(fy + 12 + 20),
+                            "mousemove", str(int(tx + fw * 0.4)), str(ty + 12),
+                            "mouseup", "1"],
+                           env=env, capture_output=True, timeout=8)
+            drag_deadline = time.monotonic() + 5
+            while time.monotonic() < drag_deadline:
+                rect = frame_rect_x11(env, editor.pid)
+                if rect and abs(rect["frame"][0] - tx) <= 4 and abs(rect["frame"][1] - ty) <= 4:
+                    mv_dragged = rect
+                    break
+                time.sleep(0.25)
+        if mv_dragged:
+            # Past every deferred pass of the original series (1800ms after
+            # the restore) plus margin: nothing may move the window any more.
+            time.sleep(2.2)
+            mv_after = frame_rect_x11(env, editor.pid)
+        editor.terminate()
+        try:
+            editor.wait(4)
+        except subprocess.TimeoutExpired:
+            editor.kill()
+            editor.wait()
+        kept = (mv_dragged and mv_after
+                and all(abs(x - y) <= 4 for x, y in zip(mv_dragged["frame"], mv_after["frame"])))
+        check("x11 movedafter: user drag right after the fullscreen exit is never snapped back",
+              bool(mv_normal) and bool(mv_dragged) and bool(kept),
+              f"normal={mv_normal['frame'] if mv_normal else None} dragged={mv_dragged['frame'] if mv_dragged else None} "
+              f"after={mv_after['frame'] if mv_after else None}")
+
         # --- distraction-free margins measured at the real Scintilla ---
         editor, elog = run_editor(env, "margins", root, probe)
         editors.append(editor)
@@ -1306,6 +1358,66 @@ def scenario_wayland(root, env, probe):
               bool(normal) and maximized and entered and bool(back) and bool(unmax)
               and close4(normal, unmax),
               f"normal={normal} max={maximized} entered={entered} back={back} unmax={unmax} tail={tail_lines[-6:]}")
+
+        # --- movedafter on Wayland: an external re-placement right after the
+        # fullscreen exit must survive. Headless KWin has no pointer to drag,
+        # so the compositor itself re-places the window through scripting —
+        # for the client that is the same foreign geometry change a user drag
+        # produces, and no deferred restoration pass may snap it back.
+        editor, elog = run_editor(wle, "movedafter", root, probe)
+        editors.append(editor)
+        exited = wait_line(elog.name, "movedafter EXITED", 15)
+        wmv_normal = wmv_dragged = wmv_after = None
+
+        def wmv_poll():
+            line = poll("movedafter", editor.pid) or ""
+            m = re.search(r"x=([\d.-]+) y=([\d.-]+) w=([\d.]+) h=([\d.]+)", line)
+            return (float(m.group(1)), float(m.group(2)), float(m.group(3)), float(m.group(4))) if m else None
+
+        if exited:
+            settle_deadline = time.monotonic() + 3.5
+            while time.monotonic() < settle_deadline:
+                line = poll("movedafter", editor.pid) or ""
+                rect = wmv_poll()
+                if rect and "fullScreen=false" in line:
+                    wmv_normal = rect
+                    break
+                time.sleep(0.2)
+        if wmv_normal:
+            time.sleep(1.0)
+            tx, ty = wmv_normal[0] + 94, wmv_normal[1] + 62
+            mvjs = root / "vm-move.js"
+            mvjs.write_text(
+                "(function(){var cs=workspace.windowList();print('VMMOVE-DIAG wins='+cs.length);"
+                "for(var i=0;i<cs.length;i++){var c=cs[i];"
+                "print('VMMOVE-DIAG caption='+c.caption);"
+                "if(c.caption.indexOf('[vm-movedafter]')>=0){"
+                "try{c.frameGeometry={x:%d,y:%d,width:c.frameGeometry.width,height:c.frameGeometry.height};"
+                "print('VMMOVE ok x='+c.frameGeometry.x+' y='+c.frameGeometry.y);}catch(e){print('VMMOVE err '+e);}"
+                "}}})();\n" % (int(tx), int(ty)))
+            kwin_pin_apply(wl, mvjs, "vmmove")
+            drag_deadline = time.monotonic() + 5
+            while time.monotonic() < drag_deadline:
+                rect = wmv_poll()
+                if rect and abs(rect[0] - tx) <= 4 and abs(rect[1] - ty) <= 4:
+                    wmv_dragged = rect
+                    break
+                time.sleep(0.25)
+        if wmv_dragged:
+            time.sleep(2.2)
+            wmv_after = wmv_poll()
+        editor.terminate()
+        try:
+            editor.wait(4)
+        except subprocess.TimeoutExpired:
+            editor.kill()
+            editor.wait()
+        def wclose(a, b):
+            return a and b and all(abs(x - y) <= 4 for x, y in zip(a, b))
+        mvdiag = [ln[ln.find("VMMOVE"):].strip()[:100] for ln in observer_output if "VMMOVE" in ln][-6:]
+        check("wayland movedafter: external re-placement right after the fullscreen exit is never snapped back",
+              bool(wmv_normal) and bool(wmv_dragged) and wclose(wmv_dragged, wmv_after),
+              f"normal={wmv_normal} dragged={wmv_dragged} after={wmv_after} diag={mvdiag}")
 
         # Distraction-free margins at the real Scintilla of the active view.
         editor, elog = run_editor(wle, "margins", root, probe)

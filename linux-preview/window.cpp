@@ -837,8 +837,6 @@ private:
 			bool valid = false;
 			bool maximized = false;
 			QRect normalRect;
-			QPoint framePos;
-			QSize clientSize;
 			void clear() { *this = GeoSnapshot(); }
 		};
 		GeoSnapshot normalSnapshot;
@@ -858,6 +856,23 @@ private:
 	// discarded when a newer command superseded them: a late restore must
 	// never overwrite a newer target the user asked for afterwards.
 	int _pinCommandGeneration = 0;
+	// Geometry restoration after a mode exit converges through deferred
+	// passes and must yield to the user: the generation invalidates the
+	// series on every new transition or restoration, the shared state lets
+	// the passes stop once the target is confirmed, and a move/resize the
+	// series itself did not apply — the user re-placing the window right
+	// after the exit — cancels the remainder instead of being overwritten.
+	struct RestoreSeries {
+		int generation = 0;
+		QRect target;
+		bool appliedOnce = false;
+		bool done = false;
+		QPoint lastAppliedFramePos;
+		QSize lastAppliedClientSize;
+	};
+	QSharedPointer<RestoreSeries> _activeRestore;
+	int _restoreGeneration = 0;
+	bool _applyingGeometry = false;
 	// Wayland post-it entry is asynchronous by design: the reliable snapshot
 	// of the ORIGINAL compositor pin state must arrive before any flag or
 	// surface is touched, because the answer read afterwards would describe
@@ -873,6 +888,8 @@ private:
 	void distractionFreeToggle();
 	void applyDistractionMargins();
 	void resizeEvent(QResizeEvent *event) override;
+	void moveEvent(QMoveEvent *event) override;
+	void noteExternalGeometryChange();
 	void setAlwaysOnTop(bool enabled);
 	void applyPinTarget(bool enabled);
 	void captureWindowSnapshot(decltype(_special.normalSnapshot) &snap);
@@ -4802,12 +4819,12 @@ void PreviewWindow::captureWindowSnapshot(decltype(_special.normalSnapshot) &sna
 	// the client rect the window had before the maximization, verified on the
 	// live compositor. For a normal window it simply is the current geometry.
 	snap.normalRect = normalGeometry();
-	if (!snap.maximized)
-	{
-		snap.framePos = frameGeometry().topLeft();
-		snap.clientSize = geometry().size();
-	}
 	snap.valid = true;
+	// A new transition supersedes every restoration pass still in flight:
+	// the geometry it converges to belongs to the state being left now, not
+	// to the one the older series was written from.
+	++_restoreGeneration;
+	_activeRestore.clear();
 }
 
 void PreviewWindow::restoreWindowSnapshot(decltype(_special.normalSnapshot) &snap)
@@ -4839,21 +4856,46 @@ void PreviewWindow::restoreWindowSnapshot(decltype(_special.normalSnapshot) &sna
 	// exact off-by-decoration shift the re-created window used to show.
 	// The frame itself re-appears asynchronously after the frameless round
 	// trip, so the placement converges through several late passes instead of
-	// trusting the first instant; every pass is absolute, a misplacement of
-	// an earlier pass is simply corrected by the next one.
+	// trusting the first instant. The series is not unconditional: it ends as
+	// soon as the saved rect is confirmed achieved, it dies with a newer
+	// transition or restoration, and a geometry change that matches nothing
+	// the series itself applied — the user dragging or resizing the window
+	// right after the exit — cancels it instead of being overwritten seconds
+	// later.
 	const QRect normalRect = snap.normalRect;
-	resize(normalRect.size());
+	++_restoreGeneration;
+	auto series = QSharedPointer<RestoreSeries>::create();
+	series->generation = _restoreGeneration;
+	series->target = normalRect;
+	_activeRestore = series;
 	QPointer<PreviewWindow> guard(this);
+	resize(normalRect.size());
+	auto pass = [this, guard, series] {
+		if (!guard || series->done || series->generation != _restoreGeneration)
+			return;
+		if ((windowState() & (Qt::WindowFullScreen | Qt::WindowMaximized)) != 0)
+			return; // transition in flight or the compositor moved on — leave it
+		const QPoint borders = geometry().topLeft() - frameGeometry().topLeft();
+		const QPoint targetFramePos = series->target.topLeft() - borders;
+		if (frameGeometry().topLeft() == targetFramePos && geometry().size() == series->target.size())
+		{
+			// The saved rect is confirmed on the compositor — restoration is
+			// complete and no later pass may rewrite the position again.
+			series->done = true;
+			if (_activeRestore == series)
+				_activeRestore.clear();
+			return;
+		}
+		_applyingGeometry = true;
+		resize(series->target.size());
+		move(targetFramePos);
+		_applyingGeometry = false;
+		series->appliedOnce = true;
+		series->lastAppliedFramePos = targetFramePos;
+		series->lastAppliedClientSize = series->target.size();
+	};
 	for (const int delay : {80, 400, 1000, 1800})
-		QTimer::singleShot(delay, this, [this, guard, normalRect] {
-			if (!guard)
-				return;
-			if ((windowState() & (Qt::WindowFullScreen | Qt::WindowMaximized)) != 0)
-				return; // transition in flight or the compositor moved on — leave it
-			const QPoint borders = geometry().topLeft() - frameGeometry().topLeft();
-			resize(normalRect.size());
-			move(normalRect.topLeft() - borders);
-		});
+		QTimer::singleShot(delay, this, pass);
 }
 
 void PreviewWindow::fullScreenToggle()
@@ -5081,6 +5123,36 @@ void PreviewWindow::resizeEvent(QResizeEvent *event)
 	// Fullscreen entry settles through several resizes; the padding must track
 	// the final editor width exactly like the original's docking resize does.
 	applyDistractionMargins();
+	noteExternalGeometryChange();
+}
+
+void PreviewWindow::moveEvent(QMoveEvent *event)
+{
+	QMainWindow::moveEvent(event);
+	noteExternalGeometryChange();
+}
+
+void PreviewWindow::noteExternalGeometryChange()
+{
+	// The compositor reports the geometry asynchronously, after the applying
+	// call already returned — the guard alone cannot tell a pass's own move
+	// from a user drag. What can: the geometry the event observes. A change
+	// landing exactly on the values the active series last applied is its
+	// own application arriving; anything else, once the series has applied
+	// at least once and before it converged, is the user re-placing the
+	// window — the restoration yields instead of snapping it back later.
+	if (_applyingGeometry)
+		return;
+	auto series = _activeRestore;
+	if (!series || series->done || !series->appliedOnce)
+		return;
+	if ((windowState() & (Qt::WindowFullScreen | Qt::WindowMaximized)) != 0)
+		return;
+	if (frameGeometry().topLeft() == series->lastAppliedFramePos
+	    && geometry().size() == series->lastAppliedClientSize)
+		return; // the series's own application arriving asynchronously
+	series->done = true;
+	_activeRestore.clear();
 }
 
 void PreviewWindow::applyDistractionMargins()
