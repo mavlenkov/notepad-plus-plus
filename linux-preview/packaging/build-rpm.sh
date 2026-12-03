@@ -29,6 +29,8 @@ here=$(cd -- "$(dirname -- "$0")" && pwd -P)
 preview=$(dirname -- "$here")
 [[ -n $outdir ]] || outdir="$preview/work/packages"
 mkdir -p -- "$outdir/rpm"
+# Absolute physical path: the bubblewrap bind of the scratch tree needs it.
+outdir=$(cd -- "$outdir" && pwd -P)
 
 base=$(basename -- "$tarball" .tar.xz)
 # notepad-plus-plus-linux-x86_64-v8.9.9.1-137-g3799727f2
