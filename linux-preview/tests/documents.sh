@@ -108,6 +108,16 @@ if [[ $probe == ui-language ]]; then
     exit 0
 fi
 export NPP_UI_LANGUAGE=${NPP_UI_LANGUAGE:-russian}
+if [[ $probe == autocompletion ]]; then
+    mkdir -p "пути автодополнения/подкаталог"
+    printf 'x' > "пути автодополнения/файл с пробелом.txt"
+    printf 'x' > "пути автодополнения/подкаталог/внутри.txt"
+    printf '\x09\xee\xef\x09\xfa\x40\x0d\x0a' > cp932ac.txt
+    for run in "${NPP_UI_LANGUAGE:-russian}" english; do
+        timeout 120s "${probe_env[@]}" NPP_UI_LANGUAGE="$run" "$preview/work/npp-linux-preview" -nosession second.txt unicode.txt cp932ac.txt
+    done
+    exit 0
+fi
 if [[ $probe == comments ]]; then
     for run in "$NPP_UI_LANGUAGE" english; do
         printf '\x09\xee\xef\x09\xfa\x40\x0d\x0a' > cp932c.txt

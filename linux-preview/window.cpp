@@ -96,6 +96,7 @@
 #include "languages.h"
 #include "line-sort.h"
 #include "blank-operations.h"
+#include "autocompletion.h"
 #include "comments.h"
 #include "hash-tools.h"
 #include "about-tools.h"
@@ -411,8 +412,14 @@ public:
 		ScintillaEditBase(parent), doc(std::move(state))
 	{
 		send(SCI_USEPOPUP, SC_POPUP_NEVER);
+		// The automatic completion/calltip trigger of the original SCN_CHARADDED handler.
+		connect(this, &ScintillaEditBase::charAdded, this, [this](int ch) {
+			const auto &dict = NppAutoCompletion::dictionary(doc->language);
+			NppAutoCompletion::charAdded(*this, dict, callTip, ch, NppAutoCompletion::Settings::load());
+		});
 	}
 	const std::shared_ptr<DocumentState> doc;
+	NppAutoCompletion::CallTipState callTip;
 	QPointer<QAction> volatileFindNext;
 	std::function<void(const QStringList &)> filesDropped;
 	// An empty document cannot represent positions, folds or bookmarks from the session.
@@ -3343,6 +3350,40 @@ void PreviewWindow::addEditMenu()
 				: NppComments::Symbols{};
 			NppComments::execute(*page, id, symbols);
 		});
+	for (int id : {IDM_EDIT_AUTOCOMPLETE, IDM_EDIT_AUTOCOMPLETE_CURRENTFILE, IDM_EDIT_AUTOCOMPLETE_PATH,
+			IDM_EDIT_FUNCCALLTIP, IDM_EDIT_FUNCCALLTIP_PREVIOUS, IDM_EDIT_FUNCCALLTIP_NEXT})
+		onCommand(id, [this, id] {
+			auto *page = currentDocument();
+			if (!page)
+				return;
+			const auto &dict = NppAutoCompletion::dictionary(page->doc->language);
+			switch (id)
+			{
+				case IDM_EDIT_AUTOCOMPLETE:
+					NppAutoCompletion::showCompletion(*page, dict, true, false, false);
+					break;
+				case IDM_EDIT_AUTOCOMPLETE_CURRENTFILE:
+					NppAutoCompletion::showCompletion(*page, dict, false, true, true);
+					break;
+				case IDM_EDIT_AUTOCOMPLETE_PATH:
+				{
+					QString directory = QDir::currentPath();
+					if (page->doc->source == Source::File && !page->doc->path.isEmpty())
+						directory = QFileInfo(page->doc->path).absolutePath();
+					NppAutoCompletion::showPathCompletion(*page, directory);
+					break;
+				}
+				case IDM_EDIT_FUNCCALLTIP:
+					NppAutoCompletion::showCallTip(*page, dict, page->callTip);
+					break;
+				case IDM_EDIT_FUNCCALLTIP_PREVIOUS:
+					NppAutoCompletion::callTipNavigate(*page, dict, page->callTip, false);
+					break;
+				case IDM_EDIT_FUNCCALLTIP_NEXT:
+					NppAutoCompletion::callTipNavigate(*page, dict, page->callTip, true);
+					break;
+			}
+		});
 	for (int id : {IDM_TOOL_MD5_GENERATE, IDM_TOOL_SHA1_GENERATE, IDM_TOOL_SHA256_GENERATE, IDM_TOOL_SHA512_GENERATE})
 		onCommand(id, [this, id] {
 			auto algorithm = NppHash::Algorithm::Md5;
@@ -4858,6 +4899,7 @@ extern "C" int open_window(int argc, char **argv, TrackEdit track, EditorGone ed
 		qCritical("Cannot load the Notepad++ interface language pack (ui-languages.rcc).");
 		return 1;
 	}
+	NppAutoCompletion::registerDictionaries(QFile::decodeName(argv[0]));
 	const auto language = catalog.languages.value(catalog.id).toObject();
 	const auto locale = language.value("locale").toString();
 	// KDE's platform theme loads button translations while QApplication is constructed.

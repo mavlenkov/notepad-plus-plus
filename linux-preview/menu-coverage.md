@@ -4,11 +4,11 @@
 
 | Счётчик | Единиц |
 | --- | ---: |
-| есть ссылка в тесте (не доказательство поведения) | 217 |
-| ссылка в логике порта, тест не именует | 86 |
+| есть ссылка в тесте (не доказательство поведения) | 221 |
+| ссылка в логике порта, тест не именует | 88 |
 | динамическое семейство | 0 |
 | согласованное отложенное поведение первого выпуска | 2 |
-| пробел: нет обработчика | 64 |
+| пробел: нет обработчика | 58 |
 | **всего** | **369** |
 
 «Есть ссылка в тесте» — текстовое совпадение id в сценарном тесте: связь, а не доказательство поведения. Структурные проверки присутствия/порядка (toolbar.cpp) и сама эта сверка из доказательств исключены. Настоящие пользовательские проверки по группам — в разделе «Поведенческие доказательства по группам» ниже.
@@ -33,18 +33,12 @@
 | IDM_CONFUPDATERPROXY | &? | Set Updater Proxy... | настройка proxy встроенного обновлятора — отложена вместе с WinGUp |
 | IDM_UPDATE_NPP | &? | Update Notepad++ | встроенная проверка обновлений WinGUp отложена решением пользователя; согласованный путь — установка нового пакета в тот же префикс (tests/upgrade.py) |
 
-## Открытые пробелы без обработчика (67 команд, семейства учтены выше)
+## Открытые пробелы без обработчика (61 команд, семейства учтены выше)
 
 | Команда | Меню | Строка ресурса | Сочетание по умолчанию |
 | --- | --- | --- | --- |
 | IDM_EDIT_MULTISELECTSSKIP | &Edit | Skip Current && Go to Next Multi-select |  |
 | IDM_EDIT_MULTISELECTUNDO | &Edit | Undo the Latest Added Multi-Select |  |
-| IDM_EDIT_AUTOCOMPLETE | &Edit › &Auto-Completion | Function Completion | Ctrl+Spacebar |
-| IDM_EDIT_FUNCCALLTIP | &Edit › &Auto-Completion | Function Parameters Hint | Ctrl+Shift+Spacebar |
-| IDM_EDIT_FUNCCALLTIP_NEXT | &Edit › &Auto-Completion | Function Parameters Next Hint | Alt+Down |
-| IDM_EDIT_FUNCCALLTIP_PREVIOUS | &Edit › &Auto-Completion | Function Parameters Previous Hint | Alt+Up |
-| IDM_EDIT_AUTOCOMPLETE_PATH | &Edit › &Auto-Completion | Path Completion | Ctrl+Alt+Spacebar |
-| IDM_EDIT_AUTOCOMPLETE_CURRENTFILE | &Edit › &Auto-Completion | Word Completion | Ctrl+Enter |
 | IDM_EDIT_REDACT_SELECTION | &Edit › &On Selection | &Redact Selection █ (Shift: ●) |  |
 | IDM_EDIT_CHANGESEARCHENGINE | &Edit › &On Selection | Change Search Engine... |  |
 | IDM_EDIT_OPENSELECTEDFILEFOLDERINEXPLORER | &Edit › &On Selection | Open Containing Folder in Explorer |  |
@@ -105,11 +99,13 @@
 | IDM_SETTING_IMPORTPLUGIN | Se&ttings › Import | Import plugin(s)... |  |
 | IDM_SETTING_IMPORTSTYLETHEMES | Se&ttings › Import | Import style theme(s)... |  |
 
-## Ссылка в логике без именующего теста (85)
+## Ссылка в логике без именующего теста (87)
 
 | Команда | Меню | Строка ресурса | Связь |
 | --- | --- | --- | --- |
 | IDM_EDIT_TOGGLESYSTEMREADONLY | &Edit | Read-Only Attribute in Windows | window.cpp |
+| IDM_EDIT_AUTOCOMPLETE | &Edit › &Auto-Completion | Function Completion | window.cpp |
+| IDM_EDIT_AUTOCOMPLETE_CURRENTFILE | &Edit › &Auto-Completion | Word Completion | window.cpp |
 | IDM_FORMAT_TOMAC | &Edit › &EOL Conversion | Macintosh (CR) | window.cpp |
 | IDM_FORMAT_TODOS | &Edit › &EOL Conversion | Windows (CR LF) | window.cpp |
 | IDM_EDIT_SPLIT_LINES | &Edit › &Line Operations | Split Lines | edit-commands.h |

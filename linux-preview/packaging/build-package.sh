@@ -60,6 +60,7 @@ install -m 0755 "$work/engines/libScintillaEditBase.so.5" "$lib/engines/libScint
 ln -sfn libScintillaEditBase.so.5 "$lib/engines/libScintillaEditBase.so"
 install -m 0755 "$work/engines/liblexilla.so" "$lib/engines/liblexilla.so"
 install -m 0644 "$work/ui-languages.rcc" "$lib/ui-languages.rcc"
+install -m 0644 "$work/api-dictionaries.rcc" "$lib/api-dictionaries.rcc"
 install -m 0755 "$work/plugins/xmltools/xmltools.so" "$lib/plugins/xmltools/xmltools.so"
 install -m 0644 "$scratch/tree/linux-preview/plugins/xmltools/LICENSE" "$lib/plugins/xmltools/LICENSE"
 ln -sfn "../lib/notepad-plus-plus/npp-linux-preview" "$root/bin/notepad-plus-plus"
