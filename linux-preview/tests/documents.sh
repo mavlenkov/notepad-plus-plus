@@ -5,7 +5,32 @@ repo=$(dirname -- "$preview")
 probe=${1:-documents}
 "$preview/run.sh" --build-only
 case_dir=$(mktemp -d -- "$preview/work/documents.XXXXXX")
-trap 'rm -rf -- "$case_dir"' EXIT
+# Tearing down the print scheduler must reap the python supervisor and,
+# through it, the private cupsd child before the case directory is removed —
+# otherwise cupsd is still writing its spool while rm walks the tree.
+# `wait` after an intentional TERM reports the death we asked for, so its
+# status is not an error to propagate; the termination itself is what matters.
+stop_scheduler() {
+    [[ -n ${scheduler_pid:-} ]] || return 0
+    if kill -0 "$scheduler_pid" 2>/dev/null; then
+        kill "$scheduler_pid" 2>/dev/null
+    fi
+    # Reap before returning, so the case directory is removed only after cupsd
+    # finished writing. In a normal exit `wait` blocks until the supervisor is
+    # gone; while the shell itself is dying of a signal it may return early, so
+    # a bounded reactive watch covers the gap. The watch ends as soon as the
+    # process is gone or a zombie (zombies still answer kill -0), never after a
+    # fixed delay.
+    wait "$scheduler_pid" 2>/dev/null || true
+    for _ in $(seq 1 200); do
+        stat=$(cat "/proc/$scheduler_pid/stat" 2>/dev/null) || break
+        rest=${stat##*) }
+        [[ ${rest:0:1} == Z ]] && break
+        sleep 0.05
+    done
+    scheduler_pid=
+}
+trap 'stop_scheduler; rm -rf -- "$case_dir"' EXIT
 export TMPDIR="$case_dir" XDG_RUNTIME_DIR="$case_dir" XDG_CONFIG_HOME="$case_dir"
 export QT_QPA_PLATFORM=offscreen QT_QPA_PLATFORMTHEME=generic
 unset DISPLAY WAYLAND_DISPLAY SESSION_MANAGER DBUS_SESSION_BUS_ADDRESS NPP_PREVIEW_SNAPSHOT
@@ -207,7 +232,9 @@ if [[ $probe == print ]]; then
         for _ in $(seq 1 80); do [[ -s $case_dir/scheduler.sock ]] && break; sleep 0.1; done
         cups_sock=$(head -1 "$case_dir/scheduler.sock")
         if [[ -z $cups_sock ]]; then
-            echo "FAIL private cups scheduler did not start" >&2; exit 1
+            echo "FAIL private cups scheduler did not start" >&2
+            stop_scheduler
+            exit 1
         fi
         capture_env=(CUPS_SERVER="$cups_sock" PREVIEW_PRINT_CAPTURE="$case_dir/scheduler/received.prn")
     fi
@@ -217,10 +244,10 @@ if [[ $probe == print ]]; then
             restart_env=()
             [[ $pass == restart ]] && restart_env=(PREVIEW_PRINT_RESTART=1)
             timeout 300s env "${capture_env[@]}" "${restart_env[@]}" LD_LIBRARY_PATH="$case_dir" LD_PRELOAD=test.so                 NPP_UI_LANGUAGE="$run" "$preview/work/npp-linux-preview" -nosession second.txt || {
-                kill "$scheduler_pid" 2>/dev/null; exit 1; }
+                stop_scheduler; exit 1; }
         done
     done
-    [[ -n $scheduler_pid ]] && kill "$scheduler_pid" 2>/dev/null
+    stop_scheduler
     exit 0
 fi
 if [[ $probe == hash-tools ]]; then

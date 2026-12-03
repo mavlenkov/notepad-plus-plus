@@ -8,11 +8,40 @@ Usage: print-scheduler.py <base-dir> — prints the socket path on stdout once u
 """
 import grp
 import os
+import signal
 import pwd
 import subprocess
 import sys
 import time
 from pathlib import Path
+
+
+def stop_child(proc: subprocess.Popen) -> None:
+    """Terminate the child cupsd and reap it.
+
+    Waits for the shutdown cupsd performs on SIGTERM; escalates to SIGKILL only
+    if the daemon ignores termination past a bounded reactive wait. No fixed
+    delay: the wait ends as soon as the process exits.
+    """
+    if proc.poll() is not None:
+        return
+    proc.terminate()
+    try:
+        proc.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+
+
+_stop_requested = False
+
+
+def _shutdown(signum, frame):
+    # Only record the request: the main loop performs the shutdown. Popen.wait
+    # holds the object's internal lock, so waiting on the child from inside the
+    # signal handler would deadlock against the main thread already waiting.
+    global _stop_requested
+    _stop_requested = True
 
 
 def start(base: Path, cupsd: str) -> tuple:
@@ -59,18 +88,41 @@ def start(base: Path, cupsd: str) -> tuple:
     env['CUPS_USER'] = user
     proc = subprocess.Popen([cupsd, '-f', '-c', str(config), '-s', str(base / 'etc/cups-files.conf')],
                             stdout=output, stderr=subprocess.STDOUT, env=env)
+    # The SIGTERM handler is armed as soon as the child exists, so a signal
+    # during the startup wait cannot orphan cupsd either.
+    signal.signal(signal.SIGTERM, _shutdown)
     cutoff = time.monotonic() + 8
     while not socket.is_socket():
-        if time.monotonic() > cutoff or proc.poll() is not None:
+        if _stop_requested or time.monotonic() > cutoff or proc.poll() is not None:
+            stop_child(proc)
+            if _stop_requested:
+                sys.exit(0)
             raise RuntimeError('private cupsd did not start; see ' + str(base / 'log'))
         time.sleep(0.09)
     return proc, socket, capture
 
 
 if __name__ == '__main__':
+    # If the invoking shell dies before reaping us, the kernel delivers SIGTERM
+    # so the private cupsd can never become an immortal orphan (the harness
+    # historically accumulated orphaned test cupsd processes this way).
+    try:
+        import ctypes
+        ctypes.CDLL(None).prctl(1, signal.SIGTERM)  # PR_SET_PDEATHSIG
+        if os.getppid() == 1:
+            sys.exit(0)  # parent already gone before prctl was armed
+    except (AttributeError, OSError):
+        pass  # prctl unavailable: the shell-side wait still covers normal exits
     proc, socket, capture = start(Path(sys.argv[1]), os.environ['NPP_PRINT_TEST_CUPSD'])
     print(socket, flush=True)
-    try:
-        proc.wait()
-    except KeyboardInterrupt:
-        proc.terminate()
+    # Reactive supervision: the wait quantum only bounds how fast a stop
+    # request is noticed; the child itself is awaited without any fixed delay.
+    while not _stop_requested:
+        try:
+            proc.wait(timeout=0.2)
+            break
+        except subprocess.TimeoutExpired:
+            continue
+        except KeyboardInterrupt:
+            break
+    stop_child(proc)
