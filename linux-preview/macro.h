@@ -125,6 +125,76 @@ inline bool recordStep(Macro &macro, int message, uptr_t wParam, sptr_t lParam, 
 	return true;
 }
 
+
+// The accumulated environment of a type-3 (mtSavedSnR) sequence — the
+// FindOption the original builds across IDC_FRCOMMAND_INIT/BOOLEANS and the
+// string/id steps before IDC_FRCOMMAND_EXEC consumes it. Field names follow
+// FindReplaceDlg_rc.h; booleans use the upstream IDF bit values so the file
+// numbers are interpreted exactly once, here.
+struct SavedSnR
+{
+	bool active = false;
+	QByteArray find;
+	QByteArray replace;
+	int searchType = 0; // 0 normal, 1 extended, 2 regex — the IDNORMAL value
+	unsigned booleans = 0;
+	void reset()
+	{
+		active = true;
+		find.clear();
+		replace.clear();
+		searchType = 0;
+		booleans = 0;
+	}
+};
+
+// Boundary validation of steps decoded from a file, closing the input-checking
+// part of PlayBack of the original: the type must be one of the four literal
+// encodings, numeric parameters must have been parsed successfully, and for
+// the length-dependent string messages (ADDTEXT/APPENDTEXT pass the byte count
+// in wParam) the recorded length must fit inside the actual sParam bytes —
+// anything else never reaches Scintilla.
+inline bool isLengthEncoded(int message)
+{
+	return message == SCI_ADDTEXT || message == SCI_APPENDTEXT;
+}
+
+// Returns false when the step is malformed and must be skipped entirely.
+inline bool validateStep(const Step &step)
+{
+	// Literal types only: a type-2 step is a menu command and type 3 a saved
+	// search sequence — neither is a Scintilla message, so the macroable list
+	// applies strictly to types 0 and 1, each against its own parameter kind.
+	if (step.type == 0)
+		return isMacroable(step.message, 0);
+	if (step.type == 1)
+	{
+		if (!isMacroable(step.message, 1))
+			return false;
+		if (isLengthEncoded(step.message)
+			&& step.wParam > static_cast<uptr_t>(step.sParam.size()))
+			return false;
+		return true;
+	}
+	return step.type == 2 || step.type == 3;
+}
+
+// The menu commands recorded by the second switch of Notepad_plus::command.
+// Commands that merely forward to Scintilla (cut/copy/paste, line up/down) are
+// excluded there because Scintilla itself reports them — same here.
+inline bool isRecordableMenuCommand(int id);
+}
+#include "macro-menu-ids.inc"
+namespace NppMacro
+{
+inline bool isRecordableMenuCommand(int id)
+{
+	for (const int command : recordableMenuCommands)
+		if (command == id)
+			return true;
+	return false;
+}
+
 // The loading normalization of Parameters.cpp getActions() for old saved
 // macros: SCI_REPLACESEL with "\r\n" or "\n" becomes SCI_NEWLINE; a lone "\r"
 // is kept for inspection of the following step, and a following EOL step

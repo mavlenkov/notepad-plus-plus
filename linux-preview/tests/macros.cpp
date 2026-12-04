@@ -9,8 +9,10 @@
 #include <QFile>
 #include <QDialog>
 #include <QDialogButtonBox>
+#include <QMessageBox>
 #include <QPushButton>
 #include <QRadioButton>
+#include <QSpinBox>
 #include <QLineEdit>
 #include <QAbstractButton>
 #include <QMainWindow>
@@ -100,6 +102,14 @@ void driveSaveSequence(const QString &name)
 					edit->setText(name);
 				if (auto *buttons = dialog->findChild<QDialogButtonBox *>())
 				{
+					// The dialogs use the nativeLang button pairs with explicit
+					// roles — the accept role is what matters, not a standard key.
+					for (auto *button : buttons->buttons())
+						if (buttons->buttonRole(button) == QDialogButtonBox::AcceptRole)
+						{
+							button->click();
+							return;
+						}
 					if (auto *ok = buttons->button(QDialogButtonBox::Ok))
 					{
 						ok->click();
@@ -251,8 +261,17 @@ void repetition(Editor &e)
 				if (radios.size() >= 2)
 					radios.last()->setChecked(true); // "until the end of file"
 				if (auto *buttons = dialog->findChild<QDialogButtonBox *>())
-					buttons->button(QDialogButtonBox::Ok)->click();
+			{
+				// The dialog buttons are the nativeLang Run/Cancel pair, not
+				// the standard Ok — the accept role is what matters.
+				for (auto *button : buttons->buttons())
+					if (buttons->buttonRole(button) == QDialogButtonBox::AcceptRole)
+					{
+						button->click();
+						break;
+					}
 			}
+		}
 	});
 	e.run(IDM_MACRO_RUNMULTIMACRODLG);
 	for (int i = 0; i < 200; ++i)
@@ -266,7 +285,169 @@ void repetition(Editor &e)
 	// One x came from the act of recording itself; exactly one more means the
 	// loop ran a single pass and the no-progress protection ended it.
 	check(xCount == 2, "until-EOF repetition stops when the macro makes no line progress");
-	std::puts("PASS repetition preconditions and until-EOF no-progress protection");
+
+	// The independent-acceptance EOF case: Home, insert X, line down over
+	// three lines without a trailing newline — the last line must receive its
+	// X because the original executes the pass ON the last line before the
+	// end-of-file condition becomes true.
+	e.reset("aa\nbb\ncc");
+	e.run(IDM_MACRO_STARTRECORDINGMACRO);
+	e.page.send(SCI_HOME);
+	e.page.setFocus();
+	QTest::keyClicks(&e.page, "X");
+	e.page.send(SCI_LINEDOWN);
+	e.run(IDM_MACRO_STOPRECORDINGMACRO);
+	// The act of recording already typed its X into the scratch document;
+	// the fixture for the run itself starts clean.
+	e.reset("aa\nbb\ncc");
+	e.page.send(SCI_SETSEL, 0, 0);
+	QTimer::singleShot(0, [] {
+		for (auto *top : QApplication::topLevelWidgets())
+			if (auto *dialog = qobject_cast<QDialog *>(top); dialog && dialog->isVisible())
+			{
+				auto radios = dialog->findChildren<QRadioButton *>();
+				if (radios.size() >= 2)
+					radios.last()->setChecked(true);
+				if (auto *buttons = dialog->findChild<QDialogButtonBox *>())
+					for (auto *button : buttons->buttons())
+						if (buttons->buttonRole(button) == QDialogButtonBox::AcceptRole)
+						{
+							button->click();
+							break;
+						}
+			}
+	});
+	e.run(IDM_MACRO_RUNMULTIMACRODLG);
+	for (int i = 0; i < 200; ++i)
+		QCoreApplication::processEvents();
+	if (e.text() != "Xaa\nXbb\nXcc")
+		qFatal("until-EOF last-line: got [%s]", e.text().constData());
+	// One undo group covers the whole EOF run.
+	e.page.send(SCI_UNDO);
+	check(e.text() == "aa\nbb\ncc", "single undo reverts the whole until-EOF run");
+
+	// The fixed-count case of the same acceptance: two iterations, one undo.
+	e.reset("aa\nbb\ncc");
+	e.page.send(SCI_SETSEL, 0, 0);
+	QTimer::singleShot(0, [] {
+		for (auto *top : QApplication::topLevelWidgets())
+			if (auto *dialog = qobject_cast<QDialog *>(top); dialog && dialog->isVisible())
+			{
+				auto radios = dialog->findChildren<QRadioButton *>();
+				if (!radios.isEmpty())
+					radios.first()->setChecked(true); // times mode
+				if (auto *spin = dialog->findChild<QSpinBox *>())
+					spin->setValue(2);
+				if (auto *buttons = dialog->findChild<QDialogButtonBox *>())
+					for (auto *button : buttons->buttons())
+						if (buttons->buttonRole(button) == QDialogButtonBox::AcceptRole)
+						{
+							button->click();
+							break;
+						}
+			}
+	});
+	e.run(IDM_MACRO_RUNMULTIMACRODLG);
+	for (int i = 0; i < 200; ++i)
+		QCoreApplication::processEvents();
+	if (e.text() != "Xaa\nXbb\ncc")
+		qFatal("run-twice text: [%s]", e.text().constData());
+	e.page.send(SCI_UNDO);
+	if (e.text() != "aa\nbb\ncc")
+		qFatal("run-twice undo text: [%s]", e.text().constData());
+	std::puts("PASS repetition undo grouping and EOF last-line coverage");
+
+	// Live recording of a menu command: UPPERCASE is recorded exactly once as
+	// a type-2 step (Scintilla does not self-record it), plays back through
+	// the real command handler and reverts with one undo together with the
+	// text steps of the same pass.
+	e.reset(QString::fromUtf8("привет\n").toUtf8());
+	e.run(IDM_MACRO_STARTRECORDINGMACRO);
+	e.page.send(SCI_SELECTALL);
+	e.run(IDM_EDIT_UPPERCASE);
+	e.run(IDM_MACRO_STOPRECORDINGMACRO);
+	check(e.text() == QString::fromUtf8("ПРИВЕТ\n").toUtf8(), "menu command executes live while recording");
+	e.reset(QString::fromUtf8("привет\n").toUtf8());
+	e.run(IDM_MACRO_PLAYBACKRECORDEDMACRO);
+	check(e.text() == QString::fromUtf8("ПРИВЕТ\n").toUtf8(), "recorded menu command plays back");
+	// Double recording would upper-case twice — harmless here — but the real
+	// tell is undo: exactly one undo returns to the original text.
+	e.page.send(SCI_UNDO);
+	check(e.text() == QString::fromUtf8("привет\n").toUtf8(), "single undo reverts the recorded menu command pass");
+	// A second playback must be possible and must not accumulate steps: the
+	// macro content is fixed at stop time.
+	e.run(IDM_MACRO_PLAYBACKRECORDEDMACRO);
+	check(e.text() == QString::fromUtf8("ПРИВЕТ\n").toUtf8(), "repeated playback of recorded menu command is stable");
+	std::puts("PASS live menu command recording without duplication");
+
+	// Recording a saved-replace through the real Replace dialog: the original
+	// saveInMacro captures the parameters as a type-3 sequence with the exec
+	// command in the numeric payload. The recorded macro must replay both
+	// replacements, including the match behind NUL bytes on CRLF lines, and
+	// undo as one operation.
+	e.reset(QString::fromUtf8("текст один\r\n").toUtf8() + QByteArray("\0\0", 2)
+		+ QString::fromUtf8("текст два\r\nконец\r\n").toUtf8());
+	e.run(IDM_MACRO_STARTRECORDINGMACRO);
+	e.run(IDM_SEARCH_REPLACE);
+	for (int i = 0; i < 60; ++i)
+		QCoreApplication::processEvents();
+	QDialog *replaceDialog = nullptr;
+	for (auto *top : QApplication::topLevelWidgets())
+		if (auto *dialog = qobject_cast<QDialog *>(top); dialog && dialog->isVisible())
+			replaceDialog = dialog;
+	check(replaceDialog, "replace dialog opened for recording");
+	const auto edits = replaceDialog->findChildren<QLineEdit *>();
+	check(edits.size() >= 2, "replace dialog exposes find and replace fields");
+	edits.at(0)->setText(QString::fromUtf8("текст"));
+	edits.at(1)->setText(QString::fromUtf8("итог&7"));
+	// The caption follows the UI catalog (English "Replace &All", Russian
+	// "&Заменить все"); the probe tolerates either language of the host.
+	QPushButton *replaceAll = nullptr;
+	for (auto *button : replaceDialog->findChildren<QPushButton *>())
+	{
+		const auto caption = button->text();
+		const bool english = caption.contains("Replace") && caption.contains("All") && !caption.contains("Opened");
+		const bool russian = caption.contains(QString::fromUtf8("Заменить")) && caption.contains(QString::fromUtf8("все"))
+			&& !caption.contains(QString::fromUtf8("Открытых"));
+		if (english || russian)
+			replaceAll = button;
+	}
+	if (!replaceAll)
+	{
+		QStringList seen;
+		for (auto *button : replaceDialog->findChildren<QPushButton *>())
+			seen << button->text();
+		qFatal("replace-all button missing; buttons: %s", seen.join('|').toUtf8().constData());
+	}
+	// The click is asynchronous: the replace run may surface a transient
+	// message box inside the handler, which a synchronous click() would
+	// deadlock against — the original shows the result in the status bar,
+	// but any informational popup is dismissed here as well.
+	QTimer::singleShot(0, replaceAll, &QPushButton::click);
+	for (int i = 0; i < 200; ++i)
+	{
+		QCoreApplication::processEvents();
+		for (auto *top : QApplication::topLevelWidgets())
+			if (auto *box = qobject_cast<QMessageBox *>(top); box && box->isVisible())
+				box->accept();
+	}
+	replaceDialog->close();
+	for (int i = 0; i < 30; ++i)
+		QCoreApplication::processEvents();
+	e.run(IDM_MACRO_STOPRECORDINGMACRO);
+	const QByteArray replacedLive = QString::fromUtf8("итог&7 один\r\n").toUtf8() + QByteArray("\0\0", 2)
+		+ QString::fromUtf8("итог&7 два\r\nконец\r\n").toUtf8();
+	check(e.text() == replacedLive, "replace-all executed live while recording");
+	// Replay on a fresh copy: the recorded type-3 sequence must reproduce the
+	// same result and undo as one operation.
+	e.reset(QString::fromUtf8("текст один\r\n").toUtf8() + QByteArray("\0\0", 2)
+		+ QString::fromUtf8("текст два\r\nконец\r\n").toUtf8());
+	e.run(IDM_MACRO_PLAYBACKRECORDEDMACRO);
+	check(e.text() == replacedLive, "recorded saved-replace plays back both replacements across NUL bytes");
+	e.page.send(SCI_UNDO);
+	check(e.text() == QString::fromUtf8("текст один\r\n").toUtf8() + QByteArray("\0\0", 2)
+		+ QString::fromUtf8("текст два\r\nконец\r\n").toUtf8(), "single undo reverts the recorded replace-all");
+	std::puts("PASS live saved-replace recording through the real dialog");
 	fflush(stdout);
 }
 
@@ -288,6 +469,18 @@ void writeLegacyFixture()
 		"        <Macro name=\"newline pair\" Ctrl=\"no\" Alt=\"no\" Shift=\"no\" Key=\"0\">\n"
 		"            <Action type=\"1\" message=\"2170\" wParam=\"0\" lParam=\"0\" sParam=\"&#13;\" />\n"
 		"            <Action type=\"1\" message=\"2170\" wParam=\"0\" lParam=\"0\" sParam=\"&#10;\" />\n"
+		"        </Macro>\n"
+		"        <Macro name=\"upper menu\" Ctrl=\"no\" Alt=\"no\" Shift=\"no\" Key=\"0\">\n"
+		"            <Action type=\"0\" message=\"2013\" wParam=\"0\" lParam=\"0\" sParam=\"\" />\n"
+		"            <Action type=\"2\" message=\"0\" wParam=\"42016\" lParam=\"0\" sParam=\"\" />\n"
+		"        </Macro>\n"
+		"        <Macro name=\"snr replace\" Ctrl=\"no\" Alt=\"no\" Shift=\"no\" Key=\"0\">\n"
+		"            <Action type=\"3\" message=\"1700\" wParam=\"0\" lParam=\"0\" sParam=\"\" />\n"
+		"            <Action type=\"3\" message=\"1601\" wParam=\"0\" lParam=\"0\" sParam=\"текст\" />\n"
+		"            <Action type=\"3\" message=\"1625\" wParam=\"0\" lParam=\"0\" sParam=\"\" />\n"
+		"            <Action type=\"3\" message=\"1602\" wParam=\"0\" lParam=\"0\" sParam=\"итог&amp;7\" />\n"
+		"            <Action type=\"3\" message=\"1702\" wParam=\"0\" lParam=\"768\" sParam=\"\" />\n"
+		"            <Action type=\"3\" message=\"1701\" wParam=\"0\" lParam=\"1609\" sParam=\"\" />\n"
 		"        </Macro>\n"
 		"        <Macro name=\"hostile steps\" Ctrl=\"no\" Alt=\"no\" Shift=\"no\" Key=\"0\">\n"
 		"            <Action type=\"0\" message=\"2170\" wParam=\"0\" lParam=\"0\" sParam=\"\" />\n"
@@ -379,6 +572,48 @@ void legacyChecks(Editor &e)
 	std::puts("PASS unsupported-step filtering at playback");
 	fflush(stdout);
 
+	// The legacy menu-command format of the original: SCI_SELECTALL (2013)
+	// then type=2 message=0 wParam=42016 (IDM_EDIT_UPPERCASE) — the command id
+	// travels in wParam, not in message.
+	QAction *upper = nullptr;
+	for (auto *menu : e.window.findChildren<QMenu *>())
+		for (auto *item : menu->actions())
+			if (item->text() == QStringLiteral("upper menu"))
+				upper = item;
+	check(upper, "upper-menu fixture appears in the menu");
+	e.reset(QString::fromUtf8("привет мир\n").toUtf8());
+	upper->trigger();
+	QCoreApplication::processEvents();
+	check(e.text() == QString::fromUtf8("ПРИВЕТ МИР\n").toUtf8(), "type-2 menu command plays back by wParam id");
+
+	// The saved-replace sequence of the user's acceptance case: replace-all of
+	// a Russian word, including a match behind NUL bytes on CRLF lines, undone
+	// as one operation.
+	QAction *snr = nullptr;
+	for (auto *menu : e.window.findChildren<QMenu *>())
+		for (auto *item : menu->actions())
+			if (item->text() == QStringLiteral("snr replace"))
+				snr = item;
+	check(snr, "snr-replace fixture appears in the menu");
+	const QByteArray snrText = QString::fromUtf8("текст один\r\n").toUtf8() + QByteArray("\0\0", 2)
+		+ QString::fromUtf8("текст два\r\nконец\r\n").toUtf8();
+	e.reset(snrText);
+	snr->trigger();
+	QCoreApplication::processEvents();
+	const QByteArray snrExpected = QString::fromUtf8("итог&7 один\r\n").toUtf8() + QByteArray("\0\0", 2)
+		+ QString::fromUtf8("итог&7 два\r\nконец\r\n").toUtf8();
+	if (e.text() != snrExpected)
+		qFatal("snr replace-all expected bytes, got %s", e.text().toHex().constData());
+	check(e.page.send(SCI_CANUNDO), "snr playback is undoable");
+	e.page.send(SCI_UNDO);
+	check(e.text() == snrText, "single undo reverts the whole replace-all");
+	std::puts("PASS legacy type-2 menu command and type-3 replace-all");
+	fflush(stdout);
+
+	// Independent-acceptance state check: with a confirmed named macro in the
+	// profile and no recording in memory, the multi-run command must already
+	// be enabled — the original enables it from the macro list alone.
+	check(e.action(IDM_MACRO_RUNMULTIMACRODLG).isEnabled(), "multi-run enabled with named macros and no recording");
 	std::puts("PASS legacy shortcuts.xml macro compatibility");
 	fflush(stdout);
 
@@ -396,7 +631,12 @@ void legacyChecks(Editor &e)
 				if (auto *name = dialog->findChild<QLineEdit *>())
 					name->setText(QStringLiteral("probe-saved"));
 				if (auto *buttons = dialog->findChild<QDialogButtonBox *>())
-					buttons->button(QDialogButtonBox::Ok)->click();
+					for (auto *button : buttons->buttons())
+						if (buttons->buttonRole(button) == QDialogButtonBox::AcceptRole)
+						{
+							button->click();
+							break;
+						}
 				dialogFilled = true;
 			}
 	});

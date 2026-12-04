@@ -1068,6 +1068,20 @@ private:
 	{
 		auto *item = _menus.activate(id);
 		connect(item, &QAction::triggered, this, std::move(handler));
+		// The recording switch of Notepad_plus::command: menu commands that the
+		// original records are captured here as type-2 steps, except while the
+		// macro system itself is being driven (recording/playback controls must
+		// never land inside the macro) or the step came from a playback.
+		if (NppMacro::isRecordableMenuCommand(id))
+			connect(item, &QAction::triggered, this, [this, id] {
+				if (!_recordingMacro || _playingBackMacro)
+					return;
+				NppMacro::Step step;
+				step.type = 2;
+				step.message = 0; // mtMenuCommand: the id travels in wParam
+				step.wParam = static_cast<uptr_t>(id);
+				_macro.append(step);
+			});
 		return item;
 	}
 	bool confirmSaveAll();
@@ -1081,12 +1095,14 @@ private:
 		QAction *action = nullptr;
 	};
 	void toggleMacroRecording();
-	void macroPlayback(const NppMacro::Macro &macro);
+	void macroPlayback(const NppMacro::Macro &macro, QVector<sptr_t> *sharedUndoDocs = nullptr);
+	void endMacroUndoActions(QVector<sptr_t> &opened);
+	void execSavedMacroCommand(const NppMacro::Step &step, NppMacro::SavedSnR &snr);
 	void macroPlaybackRepeated(bool untilEof, int times, const NppMacro::Macro &macro);
 	void updateMacroState();
 	void showMultiMacroDialog();
 	void saveCurrentMacro();
-	void loadMacros(const QDomDocument &doc);
+	void loadMacros(const QDomDocument &doc, QVector<NamedMacro> *target = nullptr);
 	void rebuildMacroMenu();
 	bool saveMacroToShortcuts(const NamedMacro &macro, QString *error);
 	void runNamedMacro(int index);
@@ -3191,13 +3207,19 @@ QDomDocument parseShortcutsXml(const QByteArray &bytes, bool *ok);
 // opens one undo action, so a single Undo reverts the whole playback per
 // document; type-2 steps trigger the recorded menu command on the port; the
 // Win32-only type-3 steps (saved find/replace commands) are not replayed.
-void PreviewWindow::macroPlayback(const NppMacro::Macro &macro)
+void PreviewWindow::macroPlayback(const NppMacro::Macro &macro, QVector<sptr_t> *sharedUndoDocs)
 {
 	auto *editor = currentDocument();
 	if (!editor)
 		return;
 	_playingBackMacro = true;
-	QVector<sptr_t> opened;
+	NppMacro::SavedSnR snr;
+	// The undo-action list either belongs to this single playback or is shared
+	// across the repetitions of a multiple run (the docs4EndUA parameter of the
+	// original): a shared list ends its actions once after the LAST iteration,
+	// so one Ctrl+Z undoes the whole repeated run.
+	QVector<sptr_t> localOpened;
+	QVector<sptr_t> &opened = sharedUndoDocs ? *sharedUndoDocs : localOpened;
 	sptr_t lastDoc = -1;
 	for (const NppMacro::Step &step : macro)
 	{
@@ -3214,13 +3236,19 @@ void PreviewWindow::macroPlayback(const NppMacro::Macro &macro)
 				opened.append(doc);
 			}
 		}
+		if (!NppMacro::validateStep(step))
+			continue; // malformed input never reaches Scintilla or the menu
 		if (step.type == 2)
 		{
-			if (auto *item = _menus.command(step.message))
+			// mtMenuCommand of the original: message is 0 and the command id
+			// travels in wParam — PlayBack posts WM_COMMAND with it.
+			if (auto *item = _menus.command(static_cast<int>(step.wParam)))
 				item->trigger();
 		}
 		else if (step.type == 3)
-			continue; // saved find/replace commands: no port equivalent, see PORTING.md
+		{
+			execSavedMacroCommand(step, snr);
+		}
 		else if (NppMacro::isMacroable(step.message, step.type == 1 ? 1 : 0))
 		{
 			// The PlayBack loop of the original runs only macroable Scintilla
@@ -3232,10 +3260,104 @@ void PreviewWindow::macroPlayback(const NppMacro::Macro &macro)
 				editor->send(step.message, step.wParam, step.lParam);
 		}
 	}
-	// End every opened undo action on a live editor of either view that still
-	// shows the document (the invisible-view swap of the original).
-	for (const sptr_t doc : opened)
+	if (!sharedUndoDocs)
+		endMacroUndoActions(opened);
+	_playingBackMacro = false;
+}
+
+// execSavedCommand of the original, scoped to what this port can faithfully
+// perform: the steps accumulate into the SavedSnR environment exactly like
+// the Win32 dialog fields, and IDC_FRCOMMAND_EXEC runs the command through
+// the same search engine the interactive dialog uses. Supported in-document
+// commands of the original: find next/prev (IDOK/IDC_FINDNEXT/IDC_FINDPREV),
+// replace once (IDREPLACE), replace all in the current document
+// (IDREPLACEALL) and mark all (IDCMARKALL). File/project/scan operations and
+// the global multi-document replacements remain open in PORTING.md.
+void PreviewWindow::execSavedMacroCommand(const NppMacro::Step &step, NppMacro::SavedSnR &snr)
+{
+	switch (step.message)
 	{
+		case 1700: // IDC_FRCOMMAND_INIT
+			snr.reset();
+			return;
+		case 1601: // IDFINDWHAT
+			snr.find = step.sParam;
+			return;
+		case 1602: // IDREPLACEWITH
+			snr.replace = step.sParam;
+			return;
+		case 1625: // IDNORMAL — carries the search type in its numeric payload
+			snr.searchType = static_cast<int>(step.lParam);
+			return;
+		case 1702: // IDC_FRCOMMAND_BOOLEANS
+			snr.booleans = static_cast<unsigned>(step.lParam);
+			return;
+		case 1701: // IDC_FRCOMMAND_EXEC — the command is in the numeric payload
+			break;
+		default:
+			return; // directory/filter/project fields of file operations: unused here
+	}
+	auto *page = currentDocument();
+	if (!page)
+		return;
+	// The upstream bits, from FindReplaceDlg_rc.h.
+	const unsigned wholeWord = snr.booleans & 1;
+	const unsigned matchCase = snr.booleans & 2;
+	const unsigned dotNewline = snr.booleans & 1024;
+	const unsigned wrap = snr.booleans & 256;
+	const unsigned upwards = snr.booleans & 512;
+	const unsigned inSelection = snr.booleans & 128;
+	unsigned flags = 0;
+	if (wholeWord)
+		flags |= FindDialog::WholeWord;
+	if (matchCase)
+		flags |= FindDialog::MatchCase;
+	if (dotNewline)
+		flags |= FindDialog::DotNewline;
+	if (wrap)
+		flags |= FindDialog::Wrap;
+	if (inSelection)
+		flags |= FindDialog::InSelection;
+	const auto mode = static_cast<unsigned>(snr.searchType == 1 ? FindDialog::Mode::Extended
+		: snr.searchType == 2 ? FindDialog::Mode::Regex : FindDialog::Mode::Normal);
+	// WM_FRSAVE_INT of the original stores the value in lParam — see
+	// NppBigSwitch.cpp: recordedMacroStep(wParam, 0, lParam, ..., mtSavedSnR).
+	const int command = static_cast<int>(step.lParam);
+	unsigned action;
+	if (command == 1609) // IDREPLACEALL
+		action = static_cast<unsigned>(FindDialog::Action::ReplaceAll);
+	else if (command == 1608) // IDREPLACE
+		action = static_cast<unsigned>(FindDialog::Action::Replace);
+	else if (command == 1615) // IDCMARKALL
+		action = static_cast<unsigned>(FindDialog::Action::MarkAll);
+	else if (command == 1 /*IDOK*/ || command == 1723 /*IDC_FINDNEXT*/)
+		action = static_cast<unsigned>(FindDialog::Action::Next);
+	else if (command == 1721) // IDC_FINDPREV — legacy playback compatibility of the original
+		action = static_cast<unsigned>(FindDialog::Action::Previous);
+	else
+		return; // file/project/opened-files operations: not part of this stage
+	if (upwards && (action == static_cast<unsigned>(FindDialog::Action::Next)
+		|| action == static_cast<unsigned>(FindDialog::Action::Replace)))
+		action = static_cast<unsigned>(FindDialog::Action::Previous);
+	// Regex backwards search is disabled upstream for find/replace-once; the
+	// original makes the step a no-action with a warning. Here the step is
+	// simply not performed — message boxes inside a playback loop would make
+	// macros unusable; the difference is logged in PORTING.md.
+	if (upwards && snr.searchType == 2
+		&& (command == 1 || command == 1721 || command == 1608 || command == 1723))
+		return;
+	intptr_t count = 0;
+	_search(page, action, mode, flags, snr.find.constData(), snr.replace.constData(), &count);
+}
+
+// Completes the undo actions the playback opened, on whichever live editor of
+// either view still shows the document (the invisible-view swap of the
+// original). Documents whose tab no longer exists are skipped.
+void PreviewWindow::endMacroUndoActions(QVector<sptr_t> &opened)
+{
+	while (!opened.isEmpty())
+	{
+		const sptr_t doc = opened.takeLast();
 		bool ended = false;
 		for (DocumentTabs *view : _views)
 		{
@@ -3252,53 +3374,93 @@ void PreviewWindow::macroPlayback(const NppMacro::Macro &macro)
 			}
 		}
 	}
-	_playingBackMacro = false;
 }
 
 // The loop of WM_MACRODLGRUNMACRO of the original: a fixed count, or until
 // the end of file with the no-progress protection — line movement must be
 // monotonic, and one pass that neither moves the caret line nor deletes a
 // single line ends the run even before EOF.
+// The loop of WM_MACRODLGRUNMACRO of the original: a fixed count, or until
+// the end of file. All iterations share one undo-action list, closed once
+// after the last pass — a single Ctrl+Z undoes the whole run, however many
+// iterations it had. The EOF mode tracks monotonic line movement exactly like
+// the original: the pass on the last line still executes, movement direction
+// must not flip, and a pass that neither moves the caret line nor deletes a
+// line ends the run.
 void PreviewWindow::macroPlaybackRepeated(bool untilEof, int times, const NppMacro::Macro &macro)
 {
 	auto *page = currentDocument();
 	if (!page)
 		return;
+	QVector<sptr_t> docs;
 	if (!untilEof)
 	{
 		for (int i = 0; i < times; ++i)
-			macroPlayback(macro);
+		{
+			macroPlayback(macro, &docs);
+			if (!currentDocument())
+				break;
+		}
+		endMacroUndoActions(docs);
 		return;
 	}
-	sptr_t deltaLine = -1;
-	while (true)
+	// The until-EOF branch of WM_MACRODLGRUNMACRO, statement by statement.
+	sptr_t lastLine = page->send(SCI_GETLINECOUNT, 0, 0) - 1;
+	sptr_t currLine = page->send(SCI_LINEFROMPOSITION, page->send(SCI_GETCURRENTPOS, 0, 0), 0);
+	sptr_t deltaLastLine = 0;
+	sptr_t deltaCurrLine = 0;
+	bool cursorMovedUp = false;
+	int counter = 0;
+	for (;;)
 	{
-		const sptr_t beforeLines = page->send(SCI_GETLINECOUNT, 0, 0);
-		const sptr_t beforeLine = page->send(SCI_LINEFROMPOSITION, page->send(SCI_GETCURRENTPOS, 0, 0), 0);
-		macroPlayback(macro);
+		macroPlayback(macro, &docs);
+		++counter;
 		page = currentDocument();
 		if (!page)
-			return;
-		const sptr_t afterLine = page->send(SCI_LINEFROMPOSITION, page->send(SCI_GETCURRENTPOS, 0, 0), 0);
-		if (afterLine >= page->send(SCI_GETLINECOUNT, 0, 0) - 1)
 			break;
-		if (deltaLine != -1 && afterLine - beforeLine < deltaLine)
-			break; // decreasing line progress is not tolerated
-		deltaLine = afterLine - beforeLine;
-		if (!deltaLine && page->send(SCI_GETLINECOUNT, 0, 0) >= beforeLines)
-			break; // no progress at all
+		if (counter > 2 && cursorMovedUp != (deltaCurrLine < 0) && deltaLastLine >= 0)
+			break; // non-monotonic movement: no guaranteed termination
+		cursorMovedUp = deltaCurrLine < 0;
+		deltaLastLine = page->send(SCI_GETLINECOUNT, 0, 0) - 1 - lastLine;
+		deltaCurrLine = page->send(SCI_LINEFROMPOSITION, page->send(SCI_GETCURRENTPOS, 0, 0), 0) - currLine;
+		if (!deltaCurrLine && deltaLastLine >= 0)
+			break; // no line movement and no lines removed
+		if (deltaLastLine < deltaCurrLine)
+			lastLine += deltaLastLine;
+		currLine += deltaCurrLine;
+		if (currLine > lastLine || currLine < 0
+			|| (!deltaCurrLine && currLine == 0 && (deltaLastLine >= 0 || cursorMovedUp)))
+			break;
 	}
+	endMacroUndoActions(docs);
 }
-
 
 // Parses the <Macros> section of an already loaded shortcuts.xml document,
 // applying the EOL normalization of Parameters.cpp getActions() so that old
 // macros recorded against CRLF/LF text replay with the document-aware
 // SCI_NEWLINE and never double the line break. Steps of type 3 are kept for
 // fidelity of the data but skipped at playback.
-void PreviewWindow::loadMacros(const QDomDocument &doc)
+void PreviewWindow::loadMacros(const QDomDocument &doc, QVector<NamedMacro> *target)
 {
-	_namedMacros.clear();
+	const bool member = !target || target == &_namedMacros;
+	if (member)
+	{
+		// Dropping the in-memory list must detach the menu rows first: the
+		// actions are owned by the menu, and rebuilding on top of them would
+		// duplicate every entry on every reload.
+		for (NamedMacro &macro : _namedMacros)
+		{
+			if (macro.action)
+			{
+				if (_macroMenu)
+					_macroMenu->removeAction(macro.action);
+				delete macro.action;
+				macro.action = nullptr;
+			}
+		}
+	}
+	QVector<NamedMacro> &out = target ? *target : _namedMacros;
+	out.clear();
 	const auto root = doc.documentElement();
 	if (root.isNull() || root.tagName() != QStringLiteral("NotepadPlus"))
 		return;
@@ -3314,12 +3476,41 @@ void PreviewWindow::loadMacros(const QDomDocument &doc)
 		for (auto action = node.firstChildElement(QStringLiteral("Action")); !action.isNull();
 			action = action.nextSiblingElement(QStringLiteral("Action")))
 		{
+			// The input boundary of the original's PlayBack, closed at load:
+			// the type is one of the four literal encodings, every numeric
+			// attribute must parse, and nothing malformed reaches the macro —
+			// validateStep at playback is the second net, this is the first.
+			bool typeOk = false, messageOk = false, wOk = false, lOk = false;
+			const int type = action.attribute(QStringLiteral("type")).toInt(&typeOk);
+			const int message = action.attribute(QStringLiteral("message")).toInt(&messageOk);
+			const auto wParam = action.attribute(QStringLiteral("wParam")).toULongLong(&wOk);
+			const auto lParam = action.attribute(QStringLiteral("lParam")).toLongLong(&lOk);
+			// Empty numeric attributes are the normal case of hand-written and
+			// original files alike — they mean zero; present-but-broken values
+			// invalidate the step.
+			const auto present = [](const QDomElement &el, const char *name) {
+				return el.hasAttribute(QString::fromLatin1(name)) && !el.attribute(QString::fromLatin1(name)).isEmpty();
+			};
+			if (!typeOk || type < 0 || type > 3)
+				continue;
+			if (present(action, "message") && !messageOk)
+				continue;
+			if (present(action, "wParam") && !wOk)
+				continue;
+			if (present(action, "lParam") && !lOk)
+				continue;
 			NppMacro::Step step;
-			step.type = action.attribute(QStringLiteral("type")).toInt();
-			step.message = action.attribute(QStringLiteral("message")).toInt();
-			step.wParam = action.attribute(QStringLiteral("wParam")).toULongLong();
-			step.lParam = action.attribute(QStringLiteral("lParam")).toLongLong();
+			step.type = type;
+			step.message = message;
+			step.wParam = wParam;
+			step.lParam = lParam;
 			step.sParam = action.attribute(QStringLiteral("sParam")).toUtf8();
+			// Length-encoded string messages (ADDTEXT/APPENDTEXT carry the byte
+			// count in wParam) must fit inside their own sParam bytes —
+			// otherwise playback would read past the string.
+			if (step.type == 1 && NppMacro::isLengthEncoded(step.message)
+				&& step.wParam > static_cast<uptr_t>(step.sParam.size()))
+				continue;
 			if (step.type == 1)
 			{
 				if (step.message == SCI_REPLACESEL)
@@ -3331,7 +3522,7 @@ void PreviewWindow::loadMacros(const QDomDocument &doc)
 				macro.steps.append(step);
 		}
 		if (!macro.name.isEmpty() && !macro.steps.isEmpty())
-			_namedMacros.append(macro);
+			out.append(macro);
 	}
 }
 
@@ -3496,13 +3687,17 @@ void PreviewWindow::saveCurrentMacro()
 	if (_macro.isEmpty() || _recordingMacro)
 		return;
 	QDialog dialog(this);
-	dialog.setWindowTitle(tr("Shortcut"));
+	// IDD_SHORTCUT_DLG of the original, localized through the
+	// ShortcutMapperSubDialg nativeLang section (title/5006/1/2).
+	dialog.setWindowTitle(NppUiLanguage::attribute("ShortcutMapperSubDialg", "title", tr("Shortcut")));
 	auto *layout = new QFormLayout(&dialog);
 	auto *nameEdit = new QLineEdit(&dialog);
 	auto *keyEdit = new QKeySequenceEdit(&dialog);
-	layout->addRow(tr("Name:"), nameEdit);
+	layout->addRow(NppUiLanguage::dialog("ShortcutMapperSubDialg", 5006, tr("Name")) + ':', nameEdit);
 	layout->addRow(tr("Shortcut:"), keyEdit);
-	auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
+	auto *buttons = new QDialogButtonBox(&dialog);
+	buttons->addButton(NppUiLanguage::dialog("ShortcutMapperSubDialg", 1, tr("OK")), QDialogButtonBox::AcceptRole);
+	buttons->addButton(NppUiLanguage::dialog("ShortcutMapperSubDialg", 2, tr("Cancel")), QDialogButtonBox::RejectRole);
 	connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
 	connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
 	layout->addRow(buttons);
@@ -3541,39 +3736,87 @@ void PreviewWindow::saveCurrentMacro()
 void PreviewWindow::showMultiMacroDialog()
 {
 	QDialog dialog(this);
-	dialog.setWindowTitle(NppUiLanguage::dialog("MultiMacro", 0, tr("Run a Macro Multiple Times")));
+	dialog.setWindowTitle(NppUiLanguage::attribute("MultiMacro", "title", tr("Run a Macro Multiple Times")));
 	auto *layout = new QVBoxLayout(&dialog);
+	// RunMacroDlg.rc of the original: the macro selector row, then the two
+	// radio rows — "Run [spin] times" and "Run until the end of file" — with
+	// the nativeLang ids 8006/8001/8005/8002 and buttons 1/2.
+	auto *macroRow = new QHBoxLayout;
+	macroRow->addWidget(new QLabel(NppUiLanguage::dialog("MultiMacro", 8006, tr("Macro to run")), &dialog));
 	auto *combo = new QComboBox(&dialog);
 	QVector<NppMacro::Macro> choices;
+	QStringList names;
 	if (!_macro.isEmpty() && !_recordingMacro)
-	{
-		combo->addItem(NppUiLanguage::dialog("MultiMacro", 8005, tr("Current recorded macro")));
-		choices.append(_macro);
-	}
+		names.append(tr("Current recorded macro"));
 	for (const NamedMacro &macro : _namedMacros)
-	{
-		combo->addItem(macro.name);
+		names.append(macro.name);
+	for (int i = 0; i < names.size(); ++i)
+		combo->addItem(names[i]);
+	if (!_macro.isEmpty() && !_recordingMacro)
+		choices.append(_macro);
+	for (const NamedMacro &macro : _namedMacros)
 		choices.append(macro.steps);
-	}
 	if (choices.isEmpty())
 		return;
-	layout->addWidget(combo);
-	auto *timesRadio = new QRadioButton(NppUiLanguage::dialog("MultiMacro", 1, tr("Run x time(s)")), &dialog);
-	auto *eofRadio = new QRadioButton(NppUiLanguage::dialog("MultiMacro", 2, tr("Run until the end of file")), &dialog);
+	macroRow->addWidget(combo, 1);
+	layout->addLayout(macroRow);
+	auto *timesRow = new QHBoxLayout;
+	auto *timesRadio = new QRadioButton(NppUiLanguage::dialog("MultiMacro", 8001, tr("Run")), &dialog);
 	auto *countSpin = new QSpinBox(&dialog);
 	countSpin->setRange(1, 100000);
 	countSpin->setValue(1);
+	auto *timesLabel = new QLabel(NppUiLanguage::dialog("MultiMacro", 8005, tr("times")), &dialog);
+	timesRow->addWidget(timesRadio);
+	timesRow->addWidget(countSpin);
+	timesRow->addWidget(timesLabel);
+	timesRow->addStretch(1);
+	layout->addLayout(timesRow);
+	auto *eofRadio = new QRadioButton(NppUiLanguage::dialog("MultiMacro", 8002, tr("Run until the end of file")), &dialog);
 	timesRadio->setChecked(true);
-	layout->addWidget(timesRadio);
-	layout->addWidget(countSpin);
 	layout->addWidget(eofRadio);
-	auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
+	auto *buttons = new QDialogButtonBox(&dialog);
+	buttons->addButton(NppUiLanguage::dialog("MultiMacro", 1, tr("Run")), QDialogButtonBox::AcceptRole);
+	buttons->addButton(NppUiLanguage::dialog("MultiMacro", 2, tr("Cancel")), QDialogButtonBox::RejectRole);
 	connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
 	connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
 	layout->addWidget(buttons);
 	if (dialog.exec() != QDialog::Accepted)
 		return;
-	macroPlaybackRepeated(eofRadio->isChecked(), countSpin->value(), choices.value(combo->currentIndex()));
+	const int index = combo->currentIndex();
+	const bool playingCurrentRecording = !_macro.isEmpty() && !_recordingMacro && index == 0;
+	if (!playingCurrentRecording)
+	{
+		// A file-loaded macro executes confirmed content only — the validation
+		// of WM_MACRODLGRUNMACRO. What runs comes from the file, not memory.
+		QByteArray bytes;
+		if (!trustedShortcutsBytes(&bytes))
+			return;
+		bool parsedOk = false;
+		const QDomDocument doc = parseShortcutsXml(bytes, &parsedOk);
+		QVector<NamedMacro> fileMacros;
+		if (parsedOk)
+			loadMacros(doc, &fileMacros);
+		const QString wanted = names.value(index);
+		NppMacro::Macro steps;
+		bool found = false;
+		for (const NamedMacro &macro : fileMacros)
+			if (macro.name == wanted)
+			{
+				steps = macro.steps;
+				found = true;
+				break;
+			}
+		if (!found)
+		{
+			loadUserCommands();
+			rebuildMacroMenu();
+			updateMacroState();
+			return;
+		}
+		macroPlaybackRepeated(eofRadio->isChecked(), countSpin->value(), steps);
+		return;
+	}
+	macroPlaybackRepeated(eofRadio->isChecked(), countSpin->value(), choices.value(index));
 }
 
 void PreviewWindow::toggleMacroRecording()
@@ -3614,8 +3857,46 @@ void PreviewWindow::updateMacroState()
 
 void PreviewWindow::runNamedMacro(int index)
 {
-	if (index >= 0 && index < _namedMacros.size())
-		macroPlayback(_namedMacros[index].steps);
+	if (index < 0 || index >= _namedMacros.size())
+		return;
+	// The shortcuts.xml security validation of WM_MACRODLGRUNMACRO: a macro
+	// stored in the profile executes file content, so the confirmation gate
+	// of the user commands applies equally. The in-memory recording never
+	// touched the file and stays exempt. What runs is the CURRENT confirmed
+	// content: if a second instance confirmed an edited or deleted macro, the
+	// file decides, exactly like executeUserCommand.
+	QByteArray bytes;
+	if (!trustedShortcutsBytes(&bytes))
+		return;
+	const QString name = _namedMacros[index].name;
+	bool parsedOk = false;
+	const QDomDocument doc = parseShortcutsXml(bytes, &parsedOk);
+	NppMacro::Macro steps;
+	bool found = false;
+	if (parsedOk)
+	{
+		// Parse into a throwaway list: the menu keeps the in-memory rows,
+		// only the executed steps come from the confirmed file.
+		QVector<NamedMacro> fileMacros;
+		loadMacros(doc, &fileMacros);
+		for (const NamedMacro &macro : fileMacros)
+			if (macro.name == name)
+			{
+				steps = macro.steps;
+				found = true;
+				break;
+			}
+	}
+	if (!found)
+	{
+		// The confirmed version no longer carries this macro: refresh the menu
+		// to the file's truth instead of executing stale memory.
+		loadUserCommands();
+		rebuildMacroMenu();
+		updateMacroState();
+		return;
+	}
+	macroPlayback(steps);
 }
 
 void PreviewWindow::clearChangesHistory()
@@ -4343,6 +4624,7 @@ void PreviewWindow::loadUserCommands()
 	}
 	loadMacros(doc);
 	rebuildMacroMenu();
+	updateMacroState();
 }
 
 // Opens the real shortcuts.xml for review the way the original does. No
@@ -7607,6 +7889,72 @@ void PreviewWindow::addSearchMenu()
 		const QString &pattern, const QString &replacement, QString &hint, bool &markSucceeded) {
 		const auto needle = pattern.toUtf8();
 		const auto insert = replacement.toUtf8();
+		// saveInMacro of the original: the in-document dialog actions record
+		// their parameters as a type-3 sequence — init, search text, mode,
+		// replacement, booleans, exec — in the exact IDC/IDF numbering of
+		// FindReplaceDlg_rc.h, so the macro is interchangeable with the
+		// original. File/project scans and count are not macro-recorded there.
+		if (_recordingMacro && !pattern.isEmpty())
+		{
+			int execCmd = 0;
+			unsigned opFlags = 0;
+			if (action == FindDialog::Action::Replace)
+				execCmd = 1608; // IDREPLACE
+			else if (action == FindDialog::Action::ReplaceAll)
+				execCmd = 1609; // IDREPLACEALL
+			else if (action == FindDialog::Action::MarkAll)
+				execCmd = 1615; // IDCMARKALL
+			else if (action == FindDialog::Action::Next)
+				execCmd = 1; // IDOK
+			if (execCmd)
+			{
+				if (flags & FindDialog::WholeWord)
+					opFlags |= 1; // IDF_WHOLEWORD
+				if (flags & FindDialog::MatchCase)
+					opFlags |= 2; // IDF_MATCHCASE
+				if (flags & FindDialog::DotNewline)
+					opFlags |= 1024; // IDF_REDOTMATCHNL
+				if (action == FindDialog::Action::MarkAll)
+				{
+					if (flags & FindDialog::PurgeMarks)
+						opFlags |= 4; // IDF_PURGE_CHECK
+					if (flags & FindDialog::BookmarkLine)
+						opFlags |= 16; // IDF_MARKLINE_CHECK
+				}
+				if (action == FindDialog::Action::Replace || action == FindDialog::Action::Next)
+				{
+					if (flags & FindDialog::InSelection)
+						opFlags |= 128; // IDF_IN_SELECTION_CHECK
+					if (flags & FindDialog::Wrap)
+						opFlags |= 256; // IDF_WRAP
+					if (flags & FindDialog::Backwards)
+						opFlags |= 512; // IDF_WHICH_DIRECTION
+				}
+				else if (flags & FindDialog::InSelection)
+					opFlags |= 128;
+				const auto pushInt = [this](int msg, sptr_t value) {
+					NppMacro::Step step;
+					step.type = 3;
+					step.message = msg;
+					step.lParam = value;
+					_macro.append(step);
+				};
+				const auto pushStr = [this](int msg, const QByteArray &value) {
+					NppMacro::Step step;
+					step.type = 3;
+					step.message = msg;
+					step.sParam = value;
+					_macro.append(step);
+				};
+				pushInt(1700, 0); // IDC_FRCOMMAND_INIT
+				pushStr(1601, needle); // IDFINDWHAT
+				pushInt(1625, mode == FindDialog::Mode::Extended ? 1 : mode == FindDialog::Mode::Regex ? 2 : 0); // IDNORMAL
+				if (action == FindDialog::Action::Replace || action == FindDialog::Action::ReplaceAll)
+					pushStr(1602, insert); // IDREPLACEWITH
+				pushInt(1702, opFlags); // IDC_FRCOMMAND_BOOLEANS
+				pushInt(1701, execCmd); // IDC_FRCOMMAND_EXEC — the command is in the numeric payload
+			}
+		}
 		intptr_t count = 0;
 		QString message;
 		if (action == FindDialog::Action::CopyMarked)
