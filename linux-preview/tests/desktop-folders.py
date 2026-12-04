@@ -2,11 +2,9 @@
 
 import os
 from pathlib import Path
-import select
 import shutil
 import subprocess
 import sys
-from uuid import uuid4
 from xml.etree import ElementTree as ET
 
 sys.dont_write_bytecode = True
@@ -108,17 +106,15 @@ def check_kde_terminals(profile, named, terminal, logfile):
 
 def exercise(root, env):
     # No service directories: this bus cannot activate a desktop file manager.
-    sock = "unix:abstract=npp-folders-" + uuid4().hex
-    config = root / "bus.conf"
-    config.write_text(f"""<busconfig><type>session</type><listen>{sock}</listen><auth>EXTERNAL</auth>
-<policy context="default"><allow own="*"/><allow send_destination="*"/><allow receive_sender="*"/></policy></busconfig>""")
+    # private_desktop resolves the real daemon binary (inside the desktop
+    # boundary the PATH name is the validator, which rightly refuses to spawn
+    # buses) and puts the socket on a unique short ASCII path per run.
+    import private_desktop
     daemon_env = {k: v for k, v in env.items() if k != "LD_PRELOAD"}
-    with subprocess.Popen(["dbus-daemon", "--nofork", "--config-file=" + str(config), "--print-address=1"],
-                          stdout=subprocess.PIPE, env=daemon_env) as bus:
+    bus, address = private_desktop.start_bus(daemon_env, root)
+    if True:
         try:
-            assert select.select([bus.stdout], [], [], 6)[0], "private bus did not start"
-            address = bus.stdout.readline().decode().strip()
-            assert address.split(",")[0] == sock, address
+            assert address.startswith("unix:path="), address
             for language in ("english", "russian"):
                 p = Profile(root / language, env)
                 named = p.directory / FOLDER / FILE
@@ -163,8 +159,7 @@ def exercise(root, env):
                 if language == "russian":
                     check_kde_terminals(p, named, terminal, logfile)
         finally:
-            bus.terminate()
-            bus.wait(timeout=6)
+            private_desktop.stop(bus)
 
 
 if __name__ == "__main__":

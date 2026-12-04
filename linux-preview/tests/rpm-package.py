@@ -52,6 +52,7 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, os.environ["RPMTEST_TESTS"])
 import upgrade
 from upgrade import CONTENT, MARKER, DOCUMENT, Profile
+import private_desktop
 
 QF = "%{NAME}-%{VERSION}-%{RELEASE}.%{ARCH}"
 
@@ -108,14 +109,14 @@ def main():
 
     # Private Xvfb exactly like the session suite does.
     xvfb_log = open(scratch / "xvfb.log", "w+b")
-    display = subprocess.Popen(
+    display = private_desktop.spawn(
         ["Xvfb", "-displayfd", "1", "-screen", "0", "1280x800x24", "-nolisten", "tcp", "-noreset"],
         stdout=subprocess.PIPE, stderr=xvfb_log, env=env)
     try:
         number = display.stdout.readline().strip() if select.select([display.stdout], [], [], 10)[0] else b""
-        if not number.isdigit():
+        if private_desktop.valid_display_number(number) is None:
             xvfb_log.seek(0)
-            raise RuntimeError("private Xvfb did not start: " + xvfb_log.read().decode(errors="replace"))
+            raise RuntimeError("private Xvfb did not yield a usable nonzero display: " + xvfb_log.read().decode(errors="replace"))
         env["DISPLAY"] = ":" + number.decode()
         env["LD_PRELOAD"] = "librpm-probe.so"
         env["LD_LIBRARY_PATH"] = str(scratch / "probe")

@@ -159,7 +159,11 @@ void verify(QMainWindow &window, QTabWidget &main, QTabWidget &sub)
 		"localized main menu labels and default shortcuts");
 
 	const auto address = qEnvironmentVariable("NPP_TEST_FOLDER_BUS");
-	check(address.startsWith("unix:abstract=npp-folders-") && qEnvironmentVariable("DBUS_SESSION_BUS_ADDRESS") == address,
+	// The private bus lives on a filesystem socket unique to this run — the
+	// npdbus- directory is created fresh per launch. An abstract socket would
+	// work too, but a path socket is verifiable and never matches the session.
+	check(address.startsWith("unix:path=") && address.contains("/npdbus-")
+		&& !address.contains("/run/user") && qEnvironmentVariable("DBUS_SESSION_BUS_ADDRESS") == address,
 		"the application is connected only to the private test bus");
 	FileManager manager;
 	auto server = QDBusConnection::connectToBus(address, "test-desktop-file-manager");

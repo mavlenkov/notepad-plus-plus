@@ -8,6 +8,7 @@ import time
 
 sys.dont_write_bytecode = True
 from x11_keys import native_keycode
+import private_desktop
 
 preview = Path(__file__).resolve().parents[1]
 work = preview / "work"
@@ -17,12 +18,16 @@ with tempfile.TemporaryDirectory(dir=work) as directory:
     env = dict(os.environ, NPP_UI_LANGUAGE="russian", QT_QPA_PLATFORM="xcb", QT_QPA_PLATFORMTHEME="generic",
                XDG_CONFIG_HOME=directory, XDG_RUNTIME_DIR=directory, TMPDIR=directory,
                DBUS_SESSION_BUS_ADDRESS="unix:path=" + directory + "/unused")
-    env.pop("WAYLAND_DISPLAY", None)
-    env.pop("NPP_PREVIEW_SNAPSHOT", None)
-    with subprocess.Popen(["Xvfb", "-displayfd", "1", "-screen", "0", "1280x800x24",
-                           "-nolisten", "tcp"], stdout=subprocess.PIPE, env=env) as server:
+    for var in ("WAYLAND_DISPLAY", "NPP_PREVIEW_SNAPSHOT", "XAUTHORITY", "SESSION_MANAGER",
+                "DBUS_STARTER_ADDRESS", "DBUS_STARTER_BUS_TYPE", "DISPLAY"):
+        env.pop(var, None)
+    with private_desktop.spawn(["Xvfb", "-displayfd", "1", "-screen", "0", "1280x800x24",
+                                "-nolisten", "tcp"], stdout=subprocess.PIPE, env=env) as server:
         try:
-            env["DISPLAY"] = ":" + str(int(server.stdout.readline()))
+            raw = server.stdout.readline()
+            check_valid = private_desktop.valid_display_number(raw)
+            assert check_valid is not None, "private Xvfb did not yield a usable nonzero display"
+            env["DISPLAY"] = ":" + str(int(raw))
             assert env["DISPLAY"] != os.environ.get("DISPLAY")
 
             def verify(args, expected, switch="ctrl+Page_Up"):

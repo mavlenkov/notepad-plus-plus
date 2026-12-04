@@ -13,6 +13,9 @@ import sys
 import tempfile
 
 sys.dont_write_bytecode = True
+import private_desktop
+
+sys.dont_write_bytecode = True
 
 preview = Path(__file__).resolve().parents[1]
 work = preview / "work"
@@ -81,17 +84,25 @@ def run_mode(mode, language, probe, root, base_env):
     mode_root.mkdir()
     shutil.copy2(probe, mode_root / probe.name)
     results = {}
-    with subprocess.Popen(["Xvfb", "-displayfd", "1", "-screen", "0", "1280x800x24", "-nolisten", "tcp", "-noreset"],
-                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as server:
+    bus = None
+    with private_desktop.spawn(["Xvfb", "-displayfd", "1", "-screen", "0", "1280x800x24", "-nolisten", "tcp", "-noreset"],
+                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as server:
         try:
             assert select.select([server.stdout], [], [], 10)[0], "Xvfb did not start"
-            display = ":" + server.stdout.readline().strip().decode()
+            raw = server.stdout.readline().strip()
+            assert private_desktop.valid_display_number(raw) is not None, "no usable nonzero display from the private Xvfb"
+            display = ":" + raw.decode()
             env = isolated_env(mode_root, base_env, display, mode, language)
+            if mode == "kde":
+                # A private bus owned by this harness — never dbus-run-session,
+                # whose PATH name inside the desktop boundary is the validating
+                # wrapper. The real KDE platformtheme only needs the address,
+                # and a bus without service directories activates nothing.
+                bus, bus_address = private_desktop.start_bus(env, mode_root)
+                env["DBUS_SESSION_BUS_ADDRESS"] = bus_address
             previous = os.getcwd()
             os.chdir(mode_root)
             command = [str(mode_root / probe.name)]
-            if mode == "kde":
-                command = ["dbus-run-session", "--"] + command
             timed_out = False
             with (mode_root / "probe.log").open("w+b") as log:
                 try:
@@ -121,6 +132,8 @@ def run_mode(mode, language, probe, root, base_env):
                     results[name] = {key: int(value) for key, value in fields.items()}
         finally:
             server.terminate()
+            if bus is not None:
+                private_desktop.stop(bus)
             subprocess.run(["fusermount3", "-u", str(mode_root / "runtime/doc")],
                            check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     assert "ALL-DONE" in output, f"probe did not finish in {mode}: {output[-1500:]}"

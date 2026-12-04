@@ -10,6 +10,7 @@ import sys
 import tempfile
 import time
 from xml.etree import ElementTree
+import private_desktop
 
 
 preview = Path(__file__).resolve().parents[1]
@@ -257,15 +258,15 @@ def main(exercise=exercise, probe_source=preview / "tests/sessions.cpp", scratch
                         "-I" + str(scintilla / "src"), "-I" + str(preview.parent / "PowerEditor/src"),
                         probe_source, "@" + str(work / "qt-widgets.flags"),
                         "-o", probe], env=env, check=True)
-        with (root / "xvfb.log").open("w+b") as log, subprocess.Popen(
+        with (root / "xvfb.log").open("w+b") as log, private_desktop.spawn(
             ["Xvfb", "-displayfd", "1", "-screen", "0", "1280x800x24", "-nolisten", "tcp", "-noreset"],
             stdout=subprocess.PIPE, stderr=log, env=env,
         ) as display:
             try:
                 number = display.stdout.readline().strip() if select.select([display.stdout], [], [], 10)[0] else b""
-                if not number.isdigit():
+                if private_desktop.valid_display_number(number) is None:
                     log.seek(0)
-                    raise RuntimeError("private Xvfb did not start: " + log.read().decode(errors="replace"))
+                    raise RuntimeError("private Xvfb did not yield a usable nonzero display: " + log.read().decode(errors="replace"))
                 env["DISPLAY"] = ":" + number.decode()
                 # ld.so splits LD_PRELOAD on spaces. Search for the probe by name even in a checkout with spaces.
                 env["LD_PRELOAD"] = probe.name

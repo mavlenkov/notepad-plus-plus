@@ -21,6 +21,9 @@ import threading
 import tempfile
 import time
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import private_desktop
+
 preview = Path(__file__).resolve().parent.parent
 work = preview / "work"
 
@@ -58,12 +61,14 @@ def stop(proc, timeout=5):
 XVFB_BIN = os.environ.get("VM_XVFB_BIN", "Xvfb")
 
 
-def start_dbus(env):
-    proc = subprocess.Popen(["dbus-daemon", "--session", "--print-address=1", "--print-pid=1", "--nofork"],
-                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env)
-    address = proc.stdout.readline().decode().strip()
-    pid = int(proc.stdout.readline().decode().strip())
-    return proc, address, pid
+def start_dbus(env, root=None):
+    # private_desktop.start_bus resolves the real daemon binary (inside the
+    # desktop boundary the PATH name is the validating wrapper, which rightly
+    # refuses to spawn buses), uses a socket path unique per run and a config
+    # without service directories, so nothing can activate portal/secret/gvfs
+    # services through it. The python-side pid is the daemon itself (--nofork).
+    proc, address = private_desktop.start_bus(env, Path(root) if root else Path.cwd())
+    return proc, address, proc.pid
 
 
 SCRIPT = """var list = workspace.clientList ? workspace.clientList() : workspace.windowList();
@@ -367,18 +372,20 @@ def scenario_x11(root, env, probe, pinbin):
     editors = []
     log = (root / "xvfb.log").open("w+b")
     try:
-        display = subprocess.Popen(
+        display = private_desktop.spawn(
             [XVFB_BIN, "-displayfd", "1", "-screen", "0", "1280x800x24", "-nolisten", "tcp", "-noreset"],
             stdout=subprocess.PIPE, stderr=log, env=env)
         number = display.stdout.readline().strip() if select.select([display.stdout], [], [], 10)[0] else b""
-        if not number.isdigit():
-            raise RuntimeError("private Xvfb did not start")
+        if private_desktop.valid_display_number(number) is None:
+            raise RuntimeError("private Xvfb did not yield a usable nonzero display")
         env["DISPLAY"] = ":" + number.decode()
-        dbus, address, dbus_pid = start_dbus(env)
+        if env["DISPLAY"] in (":0", ":0.0"):
+            raise RuntimeError("refusing zero X display target")
+        dbus, address, dbus_pid = start_dbus(env, root)
         env["DBUS_SESSION_BUS_ADDRESS"] = address
         kwin_log = (root / "kwin-x11.log").open("wb")
         env.update(LIBGL_ALWAYS_SOFTWARE="1", GALLIUM_DRIVER="llvmpipe", NO_AT_BRIDGE="1")
-        kwin = subprocess.Popen(["kwin_x11", "--no-kactivities", "--replace"], env=env, stdout=kwin_log, stderr=subprocess.STDOUT)
+        kwin = private_desktop.spawn(["kwin_x11", "--no-kactivities"], env=env, stdout=kwin_log, stderr=subprocess.STDOUT)
         time.sleep(6)  # compositor settles
         editor, elog = run_editor(env, "baseline", root, probe)
         editors.append(editor)
@@ -987,11 +994,12 @@ def scenario_x11(root, env, probe, pinbin):
 def scenario_wayland(root, env, probe):
     print("== Wayland: private kwin_wayland --virtual + scripting observer ==", flush=True)
     wl = dict(env)
-    for n in ("DISPLAY", "XAUTHORITY", "QT_QPA_PLATFORM", "WAYLAND_DISPLAY", "XDG_SESSION_ID", "XDG_SEAT", "SESSION_MANAGER"):
+    for n in ("DISPLAY", "XAUTHORITY", "QT_QPA_PLATFORM", "WAYLAND_DISPLAY", "XDG_SESSION_ID", "XDG_SEAT", "SESSION_MANAGER",
+              "DBUS_SESSION_BUS_ADDRESS", "DBUS_STARTER_ADDRESS", "DBUS_STARTER_BUS_TYPE"):
         wl.pop(n, None)
     runtime = Path(tempfile.mkdtemp(prefix="nppvm-wl-", dir="/tmp"))
     runtime.chmod(0o700)
-    dbus, address, dbus_pid = start_dbus(wl)
+    dbus, address, dbus_pid = start_dbus(wl, root)
     # KWin suppresses script print() output by default; the observer needs it.
     wl.update(XDG_SESSION_TYPE="wayland", LIBGL_ALWAYS_SOFTWARE="1", QT_QUICK_BACKEND="software",
               KWIN_COMPOSE="Q", GALLIUM_DRIVER="llvmpipe", NO_AT_BRIDGE="1",
@@ -999,11 +1007,11 @@ def scenario_wayland(root, env, probe):
               XDG_RUNTIME_DIR=str(runtime), DBUS_SESSION_BUS_ADDRESS=address)
     wl.pop("LD_PRELOAD", None)
     wl.pop("LD_LIBRARY_PATH", None)
-    socket = "npp-vm-wl"
+    socket = private_desktop.unique_socket_name("npp-vm-wl")
     script = root / "vmobs.js"
     script.write_text(SCRIPT)
     kwin_log = (root / "kwin-wl.log").open("wb")
-    wm = subprocess.Popen(["kwin_wayland", "--virtual", "--width", "1280", "--height", "800",
+    wm = private_desktop.spawn(["kwin_wayland", "--virtual", "--width", "1280", "--height", "800",
                            "--no-lockscreen", "--no-global-shortcuts", "--no-kactivities",
                            "--socket", socket], env=wl, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     editors = []
@@ -1568,14 +1576,13 @@ def scenario_wayland_nested(root, env, probe):
     runtime = Path(tempfile.mkdtemp(prefix="nppvm-nest-", dir="/tmp"))
     runtime.chmod(0o700)
     try:
-        display = subprocess.Popen(
-            [XVFB_BIN, "-displayfd", "1", "-screen", "0", "1400x900x24", "-nolisten", "tcp", "-noreset"],
+        display = private_desktop.spawn([XVFB_BIN, "-displayfd", "1", "-screen", "0", "1400x900x24", "-nolisten", "tcp", "-noreset"],
             stdout=subprocess.PIPE, stderr=log, env=host)
         number = display.stdout.readline().strip() if select.select([display.stdout], [], [], 10)[0] else b""
         if not number.isdigit():
             raise RuntimeError("nested-host Xvfb did not start")
         host["DISPLAY"] = ":" + number.decode()
-        dbus, address, dbus_pid = start_dbus(host)
+        dbus, address, dbus_pid = start_dbus(host, root)
         wl = dict(host, XDG_SESSION_TYPE="wayland", LIBGL_ALWAYS_SOFTWARE="1", QT_QUICK_BACKEND="software",
                   KWIN_COMPOSE="Q", GALLIUM_DRIVER="llvmpipe", NO_AT_BRIDGE="1",
                   QT_LOGGING_RULES="*.debug=true",
@@ -1585,7 +1592,7 @@ def scenario_wayland_nested(root, env, probe):
         socket = "npp-vm-nest"
         script = root / "vmobs-nested.js"
         script.write_text(SCRIPT)
-        wm = subprocess.Popen(["kwin_wayland", "--x11-display", host["DISPLAY"],
+        wm = private_desktop.spawn(["kwin_wayland", "--x11-display", host["DISPLAY"],
                                "--width", "1280", "--height", "800",
                                "--no-lockscreen", "--no-global-shortcuts", "--no-kactivities",
                                "--socket", socket], env=wl, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
@@ -1700,11 +1707,9 @@ def main():
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     with tempfile.TemporaryDirectory(prefix="vmcomp-", dir=scratch) as temp:
         root = Path(temp)
-        env = dict(os.environ, TMPDIR=temp, QT_QPA_PLATFORMTHEME="generic",
+        env = private_desktop.scrubbed_env()
+        env.update(TMPDIR=temp, QT_QPA_PLATFORMTHEME="generic",
                    DBUS_SESSION_BUS_ADDRESS="unix:path=" + temp + "/unused")
-        for var in ("DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "SESSION_MANAGER", "NPP_PREVIEW_SNAPSHOT",
-                    "DBUS_STARTER_ADDRESS", "DBUS_STARTER_BUS_TYPE", "LD_PRELOAD", "LD_LIBRARY_PATH"):
-            env.pop(var, None)
         subprocess.run([preview / "run.sh", "--build-only"], env=env, check=True)
         scintilla = preview.parent / "scintilla"
         probe = root / "libvm-probe.so"

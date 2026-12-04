@@ -18,6 +18,7 @@ import time
 sys.dont_write_bytecode = True
 import sessions
 from sessions import work, preview
+import private_desktop
 
 PROBE_SOURCE = Path(__file__).with_suffix(".cpp")
 
@@ -366,7 +367,8 @@ def x11_scenarios(root, env, probe, binary):
 def wayland_scenarios(root, env, probe, binary):
     wl = dict(env)
     for n in ("DISPLAY", "XAUTHORITY", "QT_QPA_PLATFORM", "WAYLAND_DISPLAY",
-              "XDG_SESSION_ID", "XDG_SEAT", "SESSION_MANAGER"):
+              "XDG_SESSION_ID", "XDG_SEAT", "SESSION_MANAGER", "DBUS_SESSION_BUS_ADDRESS",
+              "DBUS_STARTER_ADDRESS", "DBUS_STARTER_BUS_TYPE"):
         wl.pop(n, None)
     # Unix socket paths are limited to ~108 bytes; the Cyrillic project prefix
     # is too long, so the compositor runtime dir lives in a short /tmp path.
@@ -378,9 +380,9 @@ def wayland_scenarios(root, env, probe, binary):
               XDG_RUNTIME_DIR=str(runtime))
     wl.pop("LD_PRELOAD", None)
     wl.pop("LD_LIBRARY_PATH", None)
-    socket = "npp-pkg-wl"
+    socket = private_desktop.unique_socket_name("npp-pkg-wl")
     with open(work / "packaging-kwin.log", "wb") as log:
-        wm = subprocess.Popen(["kwin_wayland", "--virtual", "--width", "1280", "--height", "800",
+        wm = private_desktop.spawn(["kwin_wayland", "--virtual", "--width", "1280", "--height", "800",
                                "--no-lockscreen", "--no-global-shortcuts", "--no-kactivities",
                                "--socket", socket], env=wl, stdout=log, stderr=subprocess.STDOUT)
         try:

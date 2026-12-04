@@ -81,9 +81,9 @@ def run_menu(probe, directory, language):
                XDG_CONFIG_HOME=str(directory), XDG_CACHE_HOME=str(directory), XDG_DATA_HOME=str(directory),
                TMPDIR=str(directory), NPP_UI_LANGUAGE=language,
                LD_PRELOAD=str(probe), LD_LIBRARY_PATH=str(directory))
-    env.pop("DISPLAY", None)
-    env.pop("WAYLAND_DISPLAY", None)
-    env.pop("DBUS_SESSION_BUS_ADDRESS", None)
+    for var in ("DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "SESSION_MANAGER",
+                "DBUS_SESSION_BUS_ADDRESS", "DBUS_STARTER_ADDRESS", "DBUS_STARTER_BUS_TYPE"):
+        env.pop(var, None)
     result = subprocess.run([str(PREVIEW / "work/npp-linux-preview"), "-nosession"],
                             env=env, cwd=directory, capture_output=True, timeout=40)
     rows = []

@@ -31,6 +31,7 @@ work = preview / "work"
 sys.path.insert(0, str(preview / "tests"))
 import sessions
 import packaging
+import private_desktop
 
 BIG = "большой.txt"
 MEDIUM = "сбой.txt"
@@ -288,7 +289,8 @@ def x11_exercise(binary, big):
 def wayland(root, env, binary, big):
     base = dict(env)
     for n in ("DISPLAY", "XAUTHORITY", "QT_QPA_PLATFORM", "WAYLAND_DISPLAY",
-              "XDG_SESSION_ID", "XDG_SEAT", "SESSION_MANAGER"):
+              "XDG_SESSION_ID", "XDG_SEAT", "SESSION_MANAGER", "DBUS_SESSION_BUS_ADDRESS",
+              "DBUS_STARTER_ADDRESS", "DBUS_STARTER_BUS_TYPE"):
         base.pop(n, None)
     runtime = Path(tempfile.mkdtemp(prefix="nppwl-", dir="/tmp"))
     runtime.chmod(0o700)
@@ -297,11 +299,11 @@ def wayland(root, env, binary, big):
                 XDG_RUNTIME_DIR=str(runtime))
     base.pop("LD_PRELOAD", None)
     base.pop("LD_LIBRARY_PATH", None)
-    socket = "npp-large-wl"
+    socket = private_desktop.unique_socket_name("npp-large-wl")
     probe_path = env["LD_LIBRARY_PATH"]
     probe_name = env["LD_PRELOAD"]
     with open(root / "kwin.log", "wb") as log:
-        wm = subprocess.Popen(["kwin_wayland", "--virtual", "--width", "1280", "--height", "800",
+        wm = private_desktop.spawn(["kwin_wayland", "--virtual", "--width", "1280", "--height", "800",
                                "--no-lockscreen", "--no-global-shortcuts", "--no-kactivities",
                                "--socket", socket], env=base, stdout=log, stderr=subprocess.STDOUT)
         try:
