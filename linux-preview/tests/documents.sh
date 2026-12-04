@@ -45,7 +45,7 @@ export TMPDIR="$case_dir" XDG_RUNTIME_DIR="$case_dir" XDG_CONFIG_HOME="$case_dir
 export QT_QPA_PLATFORM=offscreen QT_QPA_PLATFORMTHEME=generic
 unset DISPLAY WAYLAND_DISPLAY SESSION_MANAGER DBUS_SESSION_BUS_ADDRESS NPP_PREVIEW_SNAPSHOT
 probe_flags=()
-if [[ $probe == document-list || $probe == windows-dialog || $probe == window-order-session || $probe == file-status || $probe == monitoring || $probe == new-document || $probe == hash-tools || $probe == about-tools ]]; then
+if [[ $probe == run || $probe == document-list || $probe == windows-dialog || $probe == window-order-session || $probe == file-status || $probe == monitoring || $probe == new-document || $probe == hash-tools || $probe == about-tools ]]; then
     pkg-config --cflags --libs Qt6Test > "$case_dir/qt-test.flags"
     probe_flags+=("@$case_dir/qt-test.flags")
 fi
@@ -289,6 +289,55 @@ if [[ $probe == about-tools ]]; then
     for run in "$NPP_UI_LANGUAGE" english; do
         timeout 30s "${probe_env[@]}" NPP_UI_LANGUAGE="$run" "$preview/work/npp-linux-preview" -nosession second.txt
     done
+    exit 0
+fi
+if [[ $probe == run ]]; then
+    # The receiver is the only payload the feature ever executes: a private
+    # test binary in a directory with spaces and Cyrillic, recording argv as
+    # delivered. No network, shell scripts or system services are involved.
+    mkdir -p "probe bin"
+    c++ -std=c++17 -O2 -Wall -Wextra "$preview/tests/run-receiver.cpp" -o "probe bin/receiver"
+    mkdir -p "документы probe"
+    printf 'hello \xd0\xbc\xd0\xb8\xd1\x80 testword\n' > "документы probe/файл тест.txt"
+    export NPP_RUN_RECEIVER="$case_dir/probe bin/receiver" RECEIVER_OUT="$case_dir/receiver.out"
+    export NPP_RUN_DOC="$case_dir/документы probe/файл тест.txt"
+    for run in english russian; do
+        rm -rf "runprof-$run" && mkdir -p "runprof-$run/notepad-plus-plus"
+        for stage in main restart; do
+            echo "run-harness: starting $run/$stage"
+            timeout 90s "${probe_env[@]}" XDG_CONFIG_HOME="$case_dir/runprof-$run" NPP_UI_LANGUAGE="$run" \
+                PREVIEW_RUN_STAGE="$stage" "$preview/work/npp-linux-preview" -nosession "документы probe/файл тест.txt"
+            echo "run-harness: finished $run/$stage rc=$?"
+        done
+    done
+    # Foreign profile: a hand-written shortcuts.xml with foreign sections and a
+    # user command the instance never confirmed.
+    rm -rf runprof-foreign && mkdir -p runprof-foreign/notepad-plus-plus
+    cat > runprof-foreign/notepad-plus-plus/shortcuts.xml <<EOFXML
+<?xml version="1.0" encoding="UTF-8" ?>
+<NotepadPlus>
+	<Macros>
+		<Macro name="ForeignMacro" Ctrl="no" Alt="no" Shift="no" Key="0">
+			<Action type="1" message="2170" wParam="0" lParam="0" s="z" />
+		</Macro>
+	</Macros>
+	<UnknownSection keep="yes"><inner /></UnknownSection>
+	<UserDefinedCommands>
+		<Command name="Foreign Cmd" Ctrl="no" Alt="yes" Shift="yes" Key="71">"$NPP_RUN_RECEIVER" foreign</Command>
+	</UserDefinedCommands>
+</NotepadPlus>
+EOFXML
+    timeout 90s "${probe_env[@]}" XDG_CONFIG_HOME="$case_dir/runprof-foreign" NPP_UI_LANGUAGE=english \
+        PREVIEW_RUN_STAGE=foreign "$preview/work/npp-linux-preview" -nosession "документы probe/файл тест.txt"
+    # Corrupted file: never overwritten, commands never load.
+    rm -rf runprof-corrupt && mkdir -p runprof-corrupt/notepad-plus-plus
+    printf '<<< broken xml not a document' > runprof-corrupt/notepad-plus-plus/shortcuts.xml
+    timeout 90s "${probe_env[@]}" XDG_CONFIG_HOME="$case_dir/runprof-corrupt" NPP_UI_LANGUAGE=english \
+        PREVIEW_RUN_STAGE=corrupt "$preview/work/npp-linux-preview" -nosession "документы probe/файл тест.txt"
+    # Concurrent modification by a second instance is never clobbered.
+    rm -rf runprof-concurrent && mkdir -p runprof-concurrent/notepad-plus-plus
+    timeout 90s "${probe_env[@]}" XDG_CONFIG_HOME="$case_dir/runprof-concurrent" NPP_UI_LANGUAGE=english \
+        PREVIEW_RUN_STAGE=concurrent "$preview/work/npp-linux-preview" -nosession "документы probe/файл тест.txt"
     exit 0
 fi
 if [[ $probe == blank-operations ]]; then

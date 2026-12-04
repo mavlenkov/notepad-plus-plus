@@ -4,11 +4,11 @@
 
 | Счётчик | Единиц |
 | --- | ---: |
-| есть ссылка в тесте (не доказательство поведения) | 261 |
+| есть ссылка в тесте (не доказательство поведения) | 263 |
 | ссылка в логике порта, тест не именует | 86 |
 | динамическое семейство | 0 |
 | согласованное отложенное поведение первого выпуска | 2 |
-| пробел: нет обработчика | 20 |
+| пробел: нет обработчика | 18 |
 | **всего** | **369** |
 
 «Есть ссылка в тесте» — текстовое совпадение id в сценарном тесте: связь, а не доказательство поведения. Структурные проверки присутствия/порядка (toolbar.cpp) и сама эта сверка из доказательств исключены. Настоящие пользовательские проверки по группам — в разделе «Поведенческие доказательства по группам» ниже.
@@ -33,7 +33,7 @@
 | IDM_CONFUPDATERPROXY | &? | Set Updater Proxy... | настройка proxy встроенного обновлятора — отложена вместе с WinGUp |
 | IDM_UPDATE_NPP | &? | Update Notepad++ | встроенная проверка обновлений WinGUp отложена решением пользователя; согласованный путь — установка нового пакета в тот же префикс (tests/upgrade.py) |
 
-## Открытые пробелы без обработчика (23 команд, семейства учтены выше)
+## Открытые пробелы без обработчика (21 команд, семейства учтены выше)
 
 | Команда | Меню | Строка ресурса | Сочетание по умолчанию |
 | --- | --- | --- | --- |
@@ -46,8 +46,6 @@
 | IDM_MACRO_STOPRECORDINGMACRO | &Macro | S&top Recording |  |
 | IDM_MACRO_STARTRECORDINGMACRO | &Macro | Start Re&cording |  |
 | IDM_SETTING_OPENPLUGINSDIR | &Plugins | Open Plugins Folder... |  |
-| IDM_EXECUTE | &Run | &Run... | F5 |
-| IDM_EXECUTE_VALIDATE_SHORTCUTSXML | &Run | Validate shortcuts.xml |  |
 | IDM_SEARCH_FINDINCREMENT | &Search | &Incremental Search | Ctrl+Alt+I |
 | IDM_SEARCH_FINDCHARINRANGE | &Search | Find characters in rang&e... |  |
 | IDM_SEARCH_CLEAR_CHANGE_HISTORY | &Search › Change History | Clear Change History |  |

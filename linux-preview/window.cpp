@@ -71,6 +71,14 @@
 #include <QScopedValueRollback>
 #include <QSet>
 #include <QSettings>
+#include <QtXml/QDomDocument>
+#include <QKeySequenceEdit>
+#include <QComboBox>
+#include <QDialogButtonBox>
+#include <QFormLayout>
+#include <QLineEdit>
+#include <QToolButton>
+#include <QSaveFile>
 #include <QSignalBlocker>
 #include <QSpinBox>
 #include <QStackedWidget>
@@ -753,6 +761,48 @@ bool confirmFileChange(QMessageBox &dialog, QMessageBox::StandardButton defaultB
 
 QString textForFind(ScintillaEditBase &editor, bool limitToFindField = true);
 
+// One saved user command of shortcuts.xml <UserDefinedCommands>: the exact
+// attribute format of the original (name, Ctrl/Alt/Shift yes|no, Key as the
+// numeric Windows VK code — letters/digits share ASCII, F-keys 0x70+).
+struct RunUserCommand
+{
+	QString name;
+	QString cmdline;
+	bool ctrl = false, alt = false, shift = false;
+	int key = 0; // Windows VK code as stored in shortcuts.xml; 0 = no shortcut
+
+	QKeySequence sequence() const
+	{
+		int qt = 0;
+		if (key >= 'A' && key <= 'Z')
+			qt = key; // ASCII letters coincide in Qt::Key
+		else if (key >= '0' && key <= '9')
+			qt = key;
+		else if (key >= 0x70 && key <= 0x7B) // VK_F1..VK_F12
+			qt = Qt::Key_F1 + (key - 0x70);
+		if (!qt)
+			return {};
+		if (ctrl)
+			qt |= Qt::CTRL;
+		if (alt)
+			qt |= Qt::ALT;
+		if (shift)
+			qt |= Qt::SHIFT;
+		return QKeySequence(qt);
+	}
+};
+
+static int vkFromQtKey(int qt)
+{
+	if (qt >= Qt::Key_A && qt <= Qt::Key_Z)
+		return qt - Qt::Key_A + 'A';
+	if (qt >= Qt::Key_0 && qt <= Qt::Key_9)
+		return qt - Qt::Key_0 + '0';
+	if (qt >= Qt::Key_F1 && qt <= Qt::Key_F12)
+		return qt - Qt::Key_F1 + 0x70;
+	return 0;
+}
+
 class PreviewWindow final : public QMainWindow
 {
 public:
@@ -1019,6 +1069,17 @@ private:
 	void closeGroup(int command);
 	void openInNewInstance(bool move);
 	void viewInBrowser(int id);
+	void showRunDialog();
+	bool runCommandLine(const QString &cmdline, bool reportError = true);
+	void loadUserCommands();
+	bool saveUserCommands(QString *error = nullptr);
+	void rebuildRunMenu();
+	QVector<RunUserCommand> _userCommands;
+	QVector<QAction *> _userCommandActions;
+	QString _shortcutsBaseline; // sha256 hex of the shortcuts.xml bytes we loaded or wrote last
+	bool _shortcutsLoadAttempted = false;
+	bool _shortcutsUntrusted = false;
+	bool _shortcutsWarningShown = false;
 	void closePages(const QList<DocumentPage *> &targets, bool allOrCancel);
 	void reloadFile();
 	bool reloadDocument(DocumentPage *page, const NppFileStatus::Observation &disk, ReloadMode mode, const void *prepared = nullptr, std::optional<int> requested = std::nullopt);
@@ -3445,6 +3506,484 @@ void PreviewWindow::viewInBrowser(int id)
 		NppUiLanguage::message("ViewInBrowser", "message", QStringLiteral("Application cannot be found in your system.")),
 		QMessageBox::Ok, this);
 	dialog.setOption(QMessageBox::Option::DontUseNativeDialog);
+	dialog.exec();
+}
+
+namespace NppRun {
+
+// The variable set of the original RunDlg.cpp: exactly the documented names,
+// same meanings. EXT_PART keeps the leading dot, like PathFindExtension.
+QString variableValue(const QString &name, DocumentPage *page)
+{
+	const QString path = page && page->doc->source == Source::File ? page->doc->path : QString();
+	if (name == QStringLiteral("FULL_CURRENT_PATH"))
+		return path;
+	if (name == QStringLiteral("CURRENT_DIRECTORY"))
+		return path.isEmpty() ? QString() : QFileInfo(path).absolutePath();
+	if (name == QStringLiteral("FILE_NAME"))
+		return path.isEmpty() ? QString() : QFileInfo(path).fileName();
+	if (name == QStringLiteral("NAME_PART"))
+		return path.isEmpty() ? QString() : QFileInfo(path).completeBaseName();
+	if (name == QStringLiteral("EXT_PART"))
+	{
+		const QString suffix = path.isEmpty() ? QString() : QFileInfo(path).suffix();
+		return suffix.isEmpty() ? QString() : QStringLiteral(".") + suffix;
+	}
+	if (name == QStringLiteral("CURRENT_WORD"))
+	{
+		if (!page)
+			return QString();
+		// This Scintilla returns the plain character count without a terminator.
+		const auto length = page->send(SCI_GETSELTEXT, 0, 0);
+		if (length > 0)
+		{
+			QByteArray bytes(static_cast<int>(length) + 1, '\0');
+			page->send(SCI_GETSELTEXT, 0, reinterpret_cast<sptr_t>(bytes.data()));
+			bytes.truncate(static_cast<int>(length));
+			return QString::fromUtf8(bytes);
+		}
+		const auto caret = page->send(SCI_GETCURRENTPOS);
+		const auto start = page->send(SCI_WORDSTARTPOSITION, caret, 1);
+		const auto end = page->send(SCI_WORDENDPOSITION, caret, 1);
+		if (end <= start)
+			return QString();
+		QByteArray bytes(static_cast<int>(end - start + 1), '\0');
+		Sci_TextRangeFull range{};
+		range.chrg.cpMin = start;
+		range.chrg.cpMax = end;
+		range.lpstrText = bytes.data();
+		page->send(SCI_GETTEXTRANGEFULL, 0, reinterpret_cast<sptr_t>(&range));
+		return QString::fromUtf8(bytes.constData());
+	}
+	if (name == QStringLiteral("NPP_DIRECTORY"))
+		return QCoreApplication::applicationDirPath();
+	if (name == QStringLiteral("NPP_FULL_FILE_PATH"))
+		return QCoreApplication::applicationFilePath();
+	if (name == QStringLiteral("CURRENT_LINE"))
+		return page ? QString::number(page->send(SCI_LINEFROMPOSITION, page->send(SCI_GETCURRENTPOS)) + 1) : QStringLiteral("0");
+	if (name == QStringLiteral("CURRENT_COLUMN"))
+		return page ? QString::number(page->send(SCI_GETCOLUMN, page->send(SCI_GETCURRENTPOS)) + 1) : QStringLiteral("0");
+	if (name == QStringLiteral("CURRENT_LINESTR"))
+	{
+		if (!page)
+			return QString();
+		const auto caret = page->send(SCI_GETCURRENTPOS);
+		const auto line = page->send(SCI_LINEFROMPOSITION, caret);
+		const auto length = page->send(SCI_LINELENGTH, line);
+		QByteArray bytes(static_cast<int>(length + 1), '\0');
+		Sci_TextRangeFull range{};
+		range.chrg.cpMin = page->send(SCI_POSITIONFROMLINE, line);
+		range.chrg.cpMax = page->send(SCI_GETLINEENDPOSITION, line);
+		range.lpstrText = bytes.data();
+		page->send(SCI_GETTEXTRANGEFULL, 0, reinterpret_cast<sptr_t>(&range));
+		return QString::fromUtf8(bytes.constData());
+	}
+	return QString(); // VAR_NOT_RECOGNIZED — copied through verbatim by the caller
+}
+
+// expandNppEnvironmentStrs of the original: unknown or unclosed $(...) survive
+// literally, exactly as upstream.
+QString expandVariables(const QString &input, DocumentPage *page)
+{
+	static const QRegularExpression pattern(QStringLiteral(R"re(\$\(([A-Z_]+)\))re"));
+	QString result = input;
+	int offset = 0;
+	for (;;)
+	{
+		const auto match = pattern.match(result, offset);
+		if (!match.hasMatch())
+			break;
+		const QString name = match.captured(1);
+		static const QSet<QString> known{QStringLiteral("FULL_CURRENT_PATH"), QStringLiteral("CURRENT_DIRECTORY"),
+			QStringLiteral("FILE_NAME"), QStringLiteral("NAME_PART"), QStringLiteral("EXT_PART"),
+			QStringLiteral("CURRENT_WORD"), QStringLiteral("NPP_DIRECTORY"), QStringLiteral("NPP_FULL_FILE_PATH"),
+			QStringLiteral("CURRENT_LINE"), QStringLiteral("CURRENT_COLUMN"), QStringLiteral("CURRENT_LINESTR")};
+		if (!known.contains(name))
+		{
+			offset = static_cast<int>(match.capturedEnd());
+			continue;
+		}
+		const QString value = variableValue(name, page);
+		result.replace(static_cast<int>(match.capturedStart()), static_cast<int>(match.capturedLength()), value);
+		offset = static_cast<int>(match.capturedStart()) + value.size();
+	}
+	return result;
+}
+
+// Command::extractArgs of the original: the program token ends at the first
+// space OUTSIDE double quotes, quotes toggle but stay in the token. The rest
+// is the argument string, trimmed of surrounding spaces.
+inline std::pair<QString, QString> extractProgramArgs(const QString &cmdline)
+{
+	bool quoted = false;
+	int i = 0;
+	for (; i < cmdline.size(); ++i)
+	{
+		if (cmdline[i] == u' ' && !quoted)
+			break;
+		if (cmdline[i] == u'"')
+			quoted = !quoted;
+	}
+	QString program = cmdline.left(i);
+	QString args;
+	if (i < cmdline.size())
+	{
+		while (i < cmdline.size() && cmdline[i] == u' ')
+			++i;
+		args = cmdline.mid(i);
+		while (args.endsWith(u' '))
+			args.chop(1);
+	}
+	return {program, args};
+}
+
+// The documented Linux argument model of this port: there is no shell at all,
+// so nothing in the substituted values can ever become another command or a
+// shell expansion. Tokens are separated by unquoted whitespace; double quotes
+// group (inside them a backslash escapes only the quote and the backslash
+// itself), outside quotes a backslash makes the next character literal. A path
+// with spaces or cyrillic therefore travels as exactly one argument when the
+// user wrote it quoted — the same authoring rule the original documents.
+QStringList parseArguments(const QString &input)
+{
+	QStringList result;
+	QString current;
+	bool inToken = false, quoted = false;
+	for (int i = 0; i < input.size(); ++i)
+	{
+		const QChar c = input[i];
+		if (!quoted && c.isSpace())
+		{
+			if (inToken)
+			{
+				result.append(current);
+				current.clear();
+				inToken = false;
+			}
+			continue;
+		}
+		inToken = true;
+		if (c == u'"')
+		{
+			quoted = !quoted;
+			continue;
+		}
+		if (c == u'\\' && i + 1 < input.size() && (!quoted || input[i + 1] == u'"' || input[i + 1] == u'\\'))
+		{
+			current.append(input[++i]);
+			continue;
+		}
+		current.append(c);
+	}
+	if (inToken)
+		result.append(current);
+	return result;
+}
+
+inline QString stripQuotes(const QString &token)
+{
+	return parseArguments(token).value(0, token);
+}
+
+} // namespace NppRun
+namespace {
+
+QString boolYesNo(bool value)
+{
+	return value ? QStringLiteral("yes") : QStringLiteral("no");
+}
+
+} // namespace
+
+// The profile shortcuts.xml next to the other user configuration. Loading is
+// tolerant exactly like the original: a missing file simply means no user
+// commands, a broken one loads nothing and — crucially — is never overwritten
+// by the save path below.
+void PreviewWindow::loadUserCommands()
+{
+	_shortcutsLoadAttempted = true;
+	const QString path = QFileInfo(_preferences.fileName()).absolutePath() + QStringLiteral("/shortcuts.xml");
+	_userCommands.clear();
+	_shortcutsBaseline.clear();
+	QFile file(path);
+	if (!file.exists())
+		return;
+	if (!file.open(QIODevice::ReadOnly))
+		return;
+	const QByteArray bytes = file.readAll();
+	_shortcutsBaseline = QString::fromLatin1(QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex());
+	QDomDocument doc;
+	if (!doc.setContent(bytes))
+		return; // broken file: no commands, and the save path will refuse to clobber it
+	// The original refuses user commands from a shortcuts.xml whose content is
+	// not the one the user last confirmed (HMAC in config.xml). The port keeps
+	// the confirmed sha256 in its own settings; a file written by hand or by a
+	// foreign tool loads no commands until "Validate shortcuts.xml" confirms it.
+	const QString trusted = _preferences.value(QStringLiteral("run/shortcutsTrustedHash")).toString();
+	if (trusted != _shortcutsBaseline)
+	{
+		_shortcutsUntrusted = true;
+		return;
+	}
+	const auto root = doc.documentElement();
+	for (auto section = root.firstChildElement(QStringLiteral("UserDefinedCommands")); !section.isNull(); section = QDomElement())
+	{
+		for (auto node = section.firstChildElement(QStringLiteral("Command")); !node.isNull();
+			node = node.nextSiblingElement(QStringLiteral("Command")))
+		{
+			RunUserCommand command;
+			command.name = node.attribute(QStringLiteral("name"));
+			command.ctrl = node.attribute(QStringLiteral("Ctrl")) == QStringLiteral("yes");
+			command.alt = node.attribute(QStringLiteral("Alt")) == QStringLiteral("yes");
+			command.shift = node.attribute(QStringLiteral("Shift")) == QStringLiteral("yes");
+			command.key = node.attribute(QStringLiteral("Key")).toInt();
+			command.cmdline = node.text();
+			if (!command.name.isEmpty() && !command.cmdline.isEmpty())
+				_userCommands.append(command);
+		}
+	}
+}
+
+// Writing preserves everything the file already carries: the document is
+// re-read fresh at save time and only the Command elements inside
+// UserDefinedCommands are replaced — foreign sections (Macros, PluginCommands,
+// ScintillaKeys, InternalCommands) and any unknown nodes survive byte-wise
+// structurally. Two protections are hard requirements: a corrupted file is
+// never overwritten, and a file that changed on disk since this instance
+// loaded or last wrote it (a second instance's edit) is never clobbered —
+// the save is refused with a visible reason instead.
+bool PreviewWindow::saveUserCommands(QString *errorOut)
+{
+	const QString path = QFileInfo(_preferences.fileName()).absolutePath() + QStringLiteral("/shortcuts.xml");
+	QString error;
+	QFile file(path);
+	const bool exists = file.exists();
+	QByteArray current;
+	if (exists)
+	{
+		if (!file.open(QIODevice::ReadOnly))
+			error = QStringLiteral("shortcuts.xml cannot be read");
+		else
+			current = file.readAll();
+	}
+	if (error.isEmpty() && exists)
+	{
+		const QString hash = QString::fromLatin1(QCryptographicHash::hash(current, QCryptographicHash::Sha256).toHex());
+		QDomDocument probe;
+		if (!probe.setContent(current))
+			error = QStringLiteral("shortcuts.xml is corrupted — refusing to overwrite it");
+		else if (!_shortcutsBaseline.isEmpty() && hash != _shortcutsBaseline)
+			error = QStringLiteral("shortcuts.xml was modified outside this instance — refusing to overwrite the other edit");
+	}
+	if (!error.isEmpty())
+	{
+		if (errorOut)
+			*errorOut = error;
+		return false;
+	}
+	QDomDocument doc;
+	if (exists)
+		doc.setContent(current);
+	QDomElement root = doc.documentElement();
+	if (root.isNull() || root.tagName() != QStringLiteral("NotepadPlus"))
+	{
+		doc.clear();
+		root = doc.createElement(QStringLiteral("NotepadPlus"));
+		doc.appendChild(root);
+	}
+	QDomElement section = root.firstChildElement(QStringLiteral("UserDefinedCommands"));
+	if (section.isNull())
+	{
+		section = doc.createElement(QStringLiteral("UserDefinedCommands"));
+		root.appendChild(section);
+	}
+	for (auto node = section.firstChildElement(QStringLiteral("Command")); !node.isNull();)
+	{
+		auto next = node.nextSiblingElement(QStringLiteral("Command"));
+		section.removeChild(node);
+		node = next;
+	}
+	for (const auto &command : std::as_const(_userCommands))
+	{
+		auto node = doc.createElement(QStringLiteral("Command"));
+		node.setAttribute(QStringLiteral("name"), command.name);
+		node.setAttribute(QStringLiteral("Ctrl"), boolYesNo(command.ctrl));
+		node.setAttribute(QStringLiteral("Alt"), boolYesNo(command.alt));
+		node.setAttribute(QStringLiteral("Shift"), boolYesNo(command.shift));
+		node.setAttribute(QStringLiteral("Key"), command.key);
+		node.appendChild(doc.createTextNode(command.cmdline));
+		section.appendChild(node);
+	}
+	QSaveFile out(path);
+	if (!out.open(QIODevice::WriteOnly))
+	{
+		if (errorOut)
+			*errorOut = QStringLiteral("shortcuts.xml cannot be written");
+		return false;
+	}
+	const QByteArray bytes = doc.toByteArray(2);
+	out.write(bytes);
+	if (!out.commit())
+	{
+		if (errorOut)
+			*errorOut = QStringLiteral("shortcuts.xml write failed");
+		return false;
+	}
+	_shortcutsBaseline = QString::fromLatin1(QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex());
+	_preferences.setValue(QStringLiteral("run/shortcutsTrustedHash"), _shortcutsBaseline);
+	_shortcutsUntrusted = false;
+	return true;
+}
+
+// The user commands live in the Run menu after the Validate entry, exactly
+// where the original inserts them, each with its own shortcut.
+void PreviewWindow::rebuildRunMenu()
+{
+	for (auto *action : _userCommandActions)
+		delete action;
+	_userCommandActions.clear();
+	auto *anchor = _menus.command(IDM_EXECUTE);
+	if (!anchor)
+		return;
+	auto *menu = qobject_cast<QMenu *>(anchor->parent());
+	if (!menu)
+		return;
+	if (!_shortcutsLoadAttempted)
+		loadUserCommands();
+	if (_userCommands.isEmpty())
+		return;
+	menu->addSeparator();
+	for (int i = 0; i < _userCommands.size(); ++i)
+	{
+		const auto &command = _userCommands.at(i);
+		auto *action = menu->addAction(command.name);
+		const auto sequence = command.sequence();
+		if (!sequence.isEmpty())
+			action->setShortcut(sequence);
+		connect(action, &QAction::triggered, this, [this, i] {
+			if (i < _userCommands.size())
+				runCommandLine(_userCommands.at(i).cmdline);
+		});
+		_userCommandActions.append(action);
+	}
+}
+
+// Command::run of the original: split the program token from the argument
+// string BEFORE expansion, expand the variables in both, then execute. The
+// Linux execution is a direct process spawn — no shell anywhere in the path,
+// so a substituted file name or selection can never become another command;
+// the argument string is tokenized by the documented quote rules.
+bool PreviewWindow::runCommandLine(const QString &cmdline, bool reportError)
+{
+	// The Linux execution model is stronger than the inherited flat command
+	// line: tokenization happens BEFORE variable expansion, so a substituted
+	// file name or selection can never split into extra arguments or re-toggle
+	// the user's quotes — whatever a variable expands to stays inside exactly
+	// the argument the user wrote it in. There is no shell anywhere in the
+	// path, so nothing can become another command either.
+	auto split = NppRun::extractProgramArgs(cmdline);
+	QString program = NppRun::expandVariables(NppRun::stripQuotes(split.first), currentDocument());
+	const QStringList tokens = NppRun::parseArguments(split.second);
+	QStringList arguments;
+	for (const auto &token : tokens)
+		arguments.append(NppRun::expandVariables(token, currentDocument()));
+	if (program.isEmpty())
+		return false;
+	qint64 pid = 0;
+	const bool started = QProcess::startDetached(program, arguments, QStringLiteral("."), &pid);
+	if (!started && reportError)
+	{
+		// The failure text of the original: command, arguments and the reason.
+		const QString text = NppUiLanguage::port("run.run-failed")
+			.arg(program, arguments.join(u' '), QStringLiteral("start failed"));
+		QMessageBox::information(this, NppUiLanguage::port("run.run-failed-title"), text);
+	}
+	return started;
+}
+
+void PreviewWindow::showRunDialog()
+{
+	if (!_shortcutsLoadAttempted)
+		loadUserCommands();
+	QDialog dialog(this);
+	dialog.setObjectName(QStringLiteral("runDialog"));
+	dialog.setWindowTitle(NppUiLanguage::commandCaption(IDM_EXECUTE));
+	auto *layout = new QVBoxLayout(&dialog);
+	auto *combo = new QComboBox(&dialog);
+	combo->setEditable(true);
+	combo->setObjectName(QStringLiteral("runCombo"));
+	layout->addWidget(combo);
+	auto *buttons = new QHBoxLayout;
+	auto *runButton = new QPushButton(NppUiLanguage::port("run.button-run"), &dialog);
+	auto *saveButton = new QPushButton(NppUiLanguage::port("run.button-save"), &dialog);
+	auto *cancelButton = new QPushButton(NppUiLanguage::port("run.button-cancel"), &dialog);
+	runButton->setObjectName(QStringLiteral("runRun"));
+	saveButton->setObjectName(QStringLiteral("runSave"));
+	cancelButton->setObjectName(QStringLiteral("runCancel"));
+	runButton->setDefault(true);
+	buttons->addWidget(runButton);
+	buttons->addWidget(saveButton);
+	buttons->addWidget(cancelButton);
+	layout->addLayout(buttons);
+	// Cancel is exactly the original's: nothing is executed, nothing is stored.
+	connect(cancelButton, &QPushButton::clicked, &dialog, &QDialog::reject);
+	connect(runButton, &QPushButton::clicked, &dialog, [this, &dialog, combo] {
+		const QString cmdline = combo->currentText();
+		if (cmdline.trimmed().isEmpty())
+			return;
+		if (runCommandLine(cmdline))
+		{
+			if (combo->findText(cmdline) == -1)
+				combo->addItem(cmdline);
+			dialog.accept();
+		}
+	});
+	connect(saveButton, &QPushButton::clicked, &dialog, [this, &dialog, combo] {
+		const QString cmdline = combo->currentText();
+		if (cmdline.trimmed().isEmpty())
+			return;
+		// The original's UserCommand dialog: a name and an optional shortcut.
+		QDialog saveDialog(&dialog);
+		saveDialog.setObjectName(QStringLiteral("userCommandDialog"));
+		saveDialog.setWindowTitle(NppUiLanguage::port("run.save-title"));
+		auto *form = new QFormLayout(&saveDialog);
+		auto *name = new QLineEdit(&saveDialog);
+		name->setObjectName(QStringLiteral("runName"));
+		auto *keys = new QKeySequenceEdit(&saveDialog);
+		keys->setObjectName(QStringLiteral("runKeys"));
+		form->addRow(NppUiLanguage::port("run.save-name"), name);
+		form->addRow(NppUiLanguage::port("run.save-keys"), keys);
+		auto *box = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &saveDialog);
+		form->addRow(box);
+		connect(box, &QDialogButtonBox::accepted, &saveDialog, &QDialog::accept);
+		connect(box, &QDialogButtonBox::rejected, &saveDialog, &QDialog::reject);
+		if (saveDialog.exec() != QDialog::Accepted || name->text().trimmed().isEmpty())
+			return;
+		RunUserCommand command;
+		command.name = name->text().trimmed();
+		command.cmdline = cmdline;
+		const auto sequence = keys->keySequence();
+		if (!sequence.isEmpty())
+		{
+			const auto combination = sequence[0];
+			const auto modifiers = combination.keyboardModifiers();
+			command.ctrl = modifiers.testFlag(Qt::ControlModifier);
+			command.alt = modifiers.testFlag(Qt::AltModifier);
+			command.shift = modifiers.testFlag(Qt::ShiftModifier);
+			command.key = vkFromQtKey(static_cast<int>(combination.key()));
+		}
+		_userCommands.append(command);
+		QString error;
+		if (!saveUserCommands(&error))
+		{
+			_userCommands.removeLast();
+			QMessageBox::warning(this, NppUiLanguage::port("run.save-title"), error);
+			return;
+		}
+		rebuildRunMenu();
+		dialog.accept();
+	});
+	combo->lineEdit()->selectAll();
 	dialog.exec();
 }
 
@@ -6301,6 +6840,43 @@ void PreviewWindow::addTabMenu()
 	onCommand(IDM_VIEW_LOAD_IN_NEW_INSTANCE, [this] { openInNewInstance(false); });
 	for (int id : {IDM_VIEW_IN_FIREFOX, IDM_VIEW_IN_CHROME, IDM_VIEW_IN_EDGE, IDM_VIEW_IN_IE})
 		onCommand(id, [this, id] { viewInBrowser(id); });
+	onCommand(IDM_EXECUTE, [this] { showRunDialog(); });
+	onCommand(IDM_EXECUTE_VALIDATE_SHORTCUTSXML, [this] {
+		// Validate shortcuts.xml of the original: the user has reviewed the
+		// current file content and confirms it — the content hash becomes the
+		// trusted one and the user commands load. Like the original this is
+		// silent on success; the appearing menu entries are the visible result.
+		const QString path = QFileInfo(_preferences.fileName()).absolutePath() + QStringLiteral("/shortcuts.xml");
+		QFile file(path);
+		if (!file.exists() || !file.open(QIODevice::ReadOnly))
+			return;
+		const QByteArray bytes = file.readAll();
+		QDomDocument doc;
+		if (!doc.setContent(bytes))
+		{
+			QMessageBox::warning(this, NppUiLanguage::commandCaption(IDM_EXECUTE_VALIDATE_SHORTCUTSXML),
+				NppUiLanguage::port("run.validate-bad"));
+			return;
+		}
+		_shortcutsBaseline = QString::fromLatin1(QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex());
+		_preferences.setValue(QStringLiteral("run/shortcutsTrustedHash"), _shortcutsBaseline);
+		_shortcutsUntrusted = false;
+		loadUserCommands();
+		rebuildRunMenu();
+	});
+	QTimer::singleShot(0, this, [this] {
+		rebuildRunMenu();
+		// The original opens the suspect file read-only for review and warns once.
+		if (_shortcutsUntrusted && !_shortcutsWarningShown)
+		{
+			_shortcutsWarningShown = true;
+			const QString path = QFileInfo(_preferences.fileName()).absolutePath() + QStringLiteral("/shortcuts.xml");
+			openPaths(QStringList() << path, true);
+			if (auto *page = currentDocument())
+				page->send(SCI_SETREADONLY, 1, 0);
+			QMessageBox::warning(this, NppUiLanguage::port("run.untrusted-title"), NppUiLanguage::port("run.untrusted"));
+		}
+	});
 	onCommand(IDM_VIEW_SWITCHTO_OTHER_VIEW, [this] {
 		auto *other = otherView(_tabs);
 		auto *focus = QApplication::focusWidget();

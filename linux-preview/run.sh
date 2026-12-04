@@ -97,7 +97,7 @@ mkdir -p -- "$work/tmp"
         "$tab_icons" -nt "$bridge" || "$scih" -nt "$bridge" || "$boosth" -nt "$bridge" || "$lexh" -nt "$bridge" || "$0" -nt "$bridge" ]]; then
         # An edit during compilation must still be newer than the published output.
         touch -- "$started"
-        pkg-config --cflags --libs Qt6Widgets Qt6Concurrent Qt6DBus Qt6PrintSupport xcb > "$work/qt-widgets.flags"
+        pkg-config --cflags --libs Qt6Widgets Qt6Concurrent Qt6DBus Qt6PrintSupport Qt6Xml xcb > "$work/qt-widgets.flags"
         # g_desktop_app_info_new is a gio-unix-2.0 API: that module — not the
         # plain gio-2.0 — owns gdesktopappinfo.h in a properly separated
         # pkg-config layout (gio-unix-2.0.pc Requires gio-2.0, so one query

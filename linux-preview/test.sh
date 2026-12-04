@@ -28,6 +28,7 @@ c++ -std=c++17 -fPIC -pthread -Wall -Wextra "$preview/tests/find-file-paths.cpp"
 python3 "$preview/tests/startup.py"
 "$preview/tests/documents.sh"
 "$preview/tests/documents.sh" line-sort
+"$preview/tests/documents.sh" run
 "$preview/tests/documents.sh" blank-operations
 "$preview/tests/documents.sh" comments
 "$preview/tests/documents.sh" autocompletion
