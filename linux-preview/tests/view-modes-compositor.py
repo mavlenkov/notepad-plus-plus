@@ -1020,58 +1020,68 @@ def scenario_wayland(root, env, probe):
     for n in ("DISPLAY", "XAUTHORITY", "QT_QPA_PLATFORM", "WAYLAND_DISPLAY", "XDG_SESSION_ID", "XDG_SEAT", "SESSION_MANAGER",
               "DBUS_SESSION_BUS_ADDRESS", "DBUS_STARTER_ADDRESS", "DBUS_STARTER_BUS_TYPE"):
         wl.pop(n, None)
-    runtime = Path(tempfile.mkdtemp(prefix="nppvm-wl-", dir="/tmp"))
-    runtime.chmod(0o700)
-    dbus, address, dbus_pid, dbus_sockdir = start_dbus(wl, root)
-    # KWin suppresses script print() output by default; the observer needs it.
-    wl.update(XDG_SESSION_TYPE="wayland", LIBGL_ALWAYS_SOFTWARE="1", QT_QUICK_BACKEND="software",
-              KWIN_COMPOSE="Q", GALLIUM_DRIVER="llvmpipe", NO_AT_BRIDGE="1",
-              QT_LOGGING_RULES="*.debug=true",
-              XDG_RUNTIME_DIR=str(runtime), DBUS_SESSION_BUS_ADDRESS=address)
-    wl.pop("LD_PRELOAD", None)
-    wl.pop("LD_LIBRARY_PATH", None)
-    socket = private_desktop.unique_socket_name("npp-vm-wl")
-    script = root / "vmobs.js"
-    script.write_text(SCRIPT)
-    kwin_log = (root / "kwin-wl.log").open("wb")
-    wm = private_desktop.spawn(["kwin_wayland", "--virtual", "--width", "1280", "--height", "800",
-                           "--no-lockscreen", "--no-global-shortcuts", "--no-kactivities",
-                           "--socket", socket], env=wl, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    # Ownership closes from the very first acquired resource: every handle
+    # starts empty and the finally below releases exactly what was created —
+    # a compositor binary that cannot even exec must not strand the already
+    # running private bus or the two directories.
     editors = []
     observer_output = []
-
-    # With the broad debug rule KWin writes far more than a pipe buffer holds;
-    # a foreground drain would deadlock the compositor, so a daemon thread
-    # reads it continuously.
-    def reader():
-        for line in wm.stdout:
-            observer_output.append(line.decode(errors="replace"))
-
-    reader_thread = threading.Thread(target=reader, daemon=True)
-    reader_thread.start()
-
-    def drain():
-        pass
-
-    def poll(stage=None, pid=None):
-        kwin_observe(wl, script, str(time.monotonic_ns() % 100000))
-        time.sleep(0.6)
-        drain()
-        # Windows are told apart by the PID of the editor process — immune to
-        # surface re-creation, byte-identical captions of twin stages and any
-        # title rewriting; a caption tag would prove the wrong window.
-        needle = "pid=%d " % pid if pid else None
-        for line in reversed(observer_output):
-            # KWin script print() arrives prefixed (qml/js debug category).
-            marker = line.find("VMOBS ")
-            if marker < 0:
-                continue
-            if needle is not None and needle not in line:
-                continue  # a different editor of this same private session
-            return line[marker:]
-        return None
-
+    runtime = None
+    dbus = None
+    dbus_sockdir = None
+    wm = None
+    kwin_log = None
+    reader_thread = None
     try:
+        runtime = Path(tempfile.mkdtemp(prefix="nppvm-wl-", dir="/tmp"))
+        runtime.chmod(0o700)
+        dbus, address, dbus_pid, dbus_sockdir = start_dbus(wl, root)
+        # KWin suppresses script print() output by default; the observer needs it.
+        wl.update(XDG_SESSION_TYPE="wayland", LIBGL_ALWAYS_SOFTWARE="1", QT_QUICK_BACKEND="software",
+                  KWIN_COMPOSE="Q", GALLIUM_DRIVER="llvmpipe", NO_AT_BRIDGE="1",
+                  QT_LOGGING_RULES="*.debug=true",
+                  XDG_RUNTIME_DIR=str(runtime), DBUS_SESSION_BUS_ADDRESS=address)
+        wl.pop("LD_PRELOAD", None)
+        wl.pop("LD_LIBRARY_PATH", None)
+        socket = private_desktop.unique_socket_name("npp-vm-wl")
+        script = root / "vmobs.js"
+        script.write_text(SCRIPT)
+        kwin_log = (root / "kwin-wl.log").open("wb")
+        wm = private_desktop.spawn(["kwin_wayland", "--virtual", "--width", "1280", "--height", "800",
+                               "--no-lockscreen", "--no-global-shortcuts", "--no-kactivities",
+                               "--socket", socket], env=wl, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+
+        # With the broad debug rule KWin writes far more than a pipe buffer holds;
+        # a foreground drain would deadlock the compositor, so a daemon thread
+        # reads it continuously.
+        def reader():
+            for line in wm.stdout:
+                observer_output.append(line.decode(errors="replace"))
+
+        reader_thread = threading.Thread(target=reader, daemon=True)
+        reader_thread.start()
+
+        def drain():
+            pass
+
+        def poll(stage=None, pid=None):
+            kwin_observe(wl, script, str(time.monotonic_ns() % 100000))
+            time.sleep(0.6)
+            drain()
+            # Windows are told apart by the PID of the editor process — immune to
+            # surface re-creation, byte-identical captions of twin stages and any
+            # title rewriting; a caption tag would prove the wrong window.
+            needle = "pid=%d " % pid if pid else None
+            for line in reversed(observer_output):
+                # KWin script print() arrives prefixed (qml/js debug category).
+                marker = line.find("VMOBS ")
+                if marker < 0:
+                    continue
+                if needle is not None and needle not in line:
+                    continue  # a different editor of this same private session
+                return line[marker:]
+            return None
+
         deadline = time.monotonic() + 10
         while not (runtime / socket).is_socket():
             if time.monotonic() > deadline or wm.poll() is not None:
@@ -1575,16 +1585,25 @@ def scenario_wayland(root, env, probe):
               "CLICKED" in absent_state and "CHECKED=0" in absent_state,
               absent_state.strip().replace("\n", " | ")[-110:])
     finally:
+        # Partial-startup safe: only the resources that were actually
+        # acquired are stopped/removed, the original exception is preserved.
         reaped = [stop(editor) for editor in editors]
-        reaped.append(stop(wm))
-        reaped.append(stop(dbus))
-        # The journal reader must finish once the compositor is gone: the
-        # pipe write end dies with KWin, so the thread sees EOF and exits.
-        reader_thread.join(5)
-        check("wayland teardown: own editors/KWin/private dbus reaped, journal reader stopped",
-              bool(reaped) and all(reaped) and not reader_thread.is_alive(),
-              f"{sum(reaped)}/{len(reaped)} reaped, reader alive={reader_thread.is_alive()}")
-        shutil.rmtree(runtime, ignore_errors=True)
+        if wm is not None:
+            reaped.append(stop(wm))
+        if dbus is not None:
+            reaped.append(stop(dbus))
+        if reader_thread is not None:
+            # The journal reader must finish once the compositor is gone: the
+            # pipe write end dies with KWin, so the thread sees EOF and exits.
+            reader_thread.join(5)
+        if kwin_log is not None:
+            kwin_log.close()
+        if wm is not None and dbus is not None:
+            check("wayland teardown: own editors/KWin/private dbus reaped, journal reader stopped",
+                  bool(reaped) and all(reaped) and not reader_thread.is_alive(),
+                  f"{sum(reaped)}/{len(reaped)} reaped, reader alive={reader_thread.is_alive()}")
+        if runtime is not None:
+            shutil.rmtree(runtime, ignore_errors=True)
         private_desktop.release(dbus_sockdir)
 
 
@@ -1601,16 +1620,22 @@ def scenario_wayland_nested(root, env, probe):
     dbus = None
     dbus_sockdir = None
     wm = None
-    log = (root / "xvfb-nested.log").open("w+b")
-    runtime = Path(tempfile.mkdtemp(prefix="nppvm-nest-", dir="/tmp"))
-    runtime.chmod(0o700)
+    log = None
+    runtime = None
     try:
+        log = (root / "xvfb-nested.log").open("w+b")
+        runtime = Path(tempfile.mkdtemp(prefix="nppvm-nest-", dir="/tmp"))
+        runtime.chmod(0o700)
         display = private_desktop.spawn([XVFB_BIN, "-displayfd", "1", "-screen", "0", "1400x900x24", "-nolisten", "tcp", "-noreset"],
             stdout=subprocess.PIPE, stderr=log, env=host)
-        number = display.stdout.readline().strip() if select.select([display.stdout], [], [], 10)[0] else b""
-        if not number.isdigit():
-            raise RuntimeError("nested-host Xvfb did not start")
-        host["DISPLAY"] = ":" + number.decode()
+        number = display.stdout.readline() if select.select([display.stdout], [], [], 10)[0] else b""
+        number = private_desktop.valid_display_number(number)
+        if number is None:
+            # Zero is rejected here exactly as for the first Xvfb — :0 is the
+            # real desktop; the Xvfb that reported it is reaped by the
+            # finally below before any bus or compositor is ever started.
+            raise RuntimeError("nested-host Xvfb did not start on a nonzero private display")
+        host["DISPLAY"] = ":" + number
         dbus, address, dbus_pid, dbus_sockdir = start_dbus(host, root)
         wl = dict(host, XDG_SESSION_TYPE="wayland", LIBGL_ALWAYS_SOFTWARE="1", QT_QUICK_BACKEND="software",
                   KWIN_COMPOSE="Q", GALLIUM_DRIVER="llvmpipe", NO_AT_BRIDGE="1",
@@ -1724,11 +1749,13 @@ def scenario_wayland_nested(root, env, probe):
             reaped.append(stop(dbus))
         if display is not None:
             reaped.append(stop(display))
-        log.close()
-        shutil.rmtree(runtime, ignore_errors=True)
+        if log is not None:
+            log.close()
+        if runtime is not None:
+            shutil.rmtree(runtime, ignore_errors=True)
         private_desktop.release(dbus_sockdir)
         check("wayland nested teardown: own editors/KWin/dbus/Xvfb reaped",
-              bool(reaped) and all(reaped), f"{sum(reaped)}/{len(reaped)} reaped")
+              all(reaped), f"{sum(reaped)}/{len(reaped)} reaped")
 
 
 def main():
@@ -1742,27 +1769,33 @@ def main():
         # compositor must never read the user's kwinrc or outputs config),
         # private runtime, scrubbed session pointers. Each scenario starts
         # and reaps its own real private bus on top.
-        env, runtime, harness_bus = private_desktop.prepare(root, with_bus=False)
-        env.update(QT_QPA_PLATFORMTHEME="generic")
-        subprocess.run([preview / "run.sh", "--build-only"], env=env, check=True)
-        scintilla = preview.parent / "scintilla"
-        probe = root / "libvm-probe.so"
-        subprocess.run(["c++", "-std=c++17", "-fPIC", "-shared", "-Wall", "-Wextra", "-DSCINTILLA_QT=1",
-                        "-I" + str(scintilla / "qt/ScintillaEditBase"), "-I" + str(scintilla / "include"),
-                        "-I" + str(scintilla / "src"), "-I" + str(preview.parent / "PowerEditor/src"),
-                        str(preview / "tests/view-modes-compositor.cpp"), "@" + str(work / "qt-widgets.flags"),
-                        "-o", probe], env=env, check=True)
-        pinbin = root / "vm-x11-pin"
-        subprocess.run(["c++", "-std=c++17", "-O2", "-o", str(pinbin),
-                        str(preview / "tests/vm-x11-pin.c"), "-lxcb"], env=env, check=True)
+        # The external build can fail before the first scenario starts; the
+        # prepared runtime (and bus when present) are owned from the moment
+        # prepare() returns, so the try opens immediately after it.
+        runtime = None
+        harness_bus = None
         try:
+            env, runtime, harness_bus = private_desktop.prepare(root, with_bus=False)
+            env.update(QT_QPA_PLATFORMTHEME="generic")
+            subprocess.run([preview / "run.sh", "--build-only"], env=env, check=True)
+            scintilla = preview.parent / "scintilla"
+            probe = root / "libvm-probe.so"
+            subprocess.run(["c++", "-std=c++17", "-fPIC", "-shared", "-Wall", "-Wextra", "-DSCINTILLA_QT=1",
+                            "-I" + str(scintilla / "qt/ScintillaEditBase"), "-I" + str(scintilla / "include"),
+                            "-I" + str(scintilla / "src"), "-I" + str(preview.parent / "PowerEditor/src"),
+                            str(preview / "tests/view-modes-compositor.cpp"), "@" + str(work / "qt-widgets.flags"),
+                            "-o", probe], env=env, check=True)
+            pinbin = root / "vm-x11-pin"
+            subprocess.run(["c++", "-std=c++17", "-O2", "-o", str(pinbin),
+                            str(preview / "tests/vm-x11-pin.c"), "-lxcb"], env=env, check=True)
             scenario_x11(root, env, probe, pinbin)
             scenario_wayland(root, env, probe)
             scenario_wayland_nested(root, env, probe)
         finally:
             private_desktop.stop(harness_bus)
-            import shutil as _shutil
-            _shutil.rmtree(runtime, ignore_errors=True)
+            if runtime is not None:
+                import shutil as _shutil
+                _shutil.rmtree(runtime, ignore_errors=True)
     if failures:
         print("FAIL view-modes-compositor:", failures, flush=True)
         return 1
