@@ -67,8 +67,17 @@ def start_dbus(env, root=None):
     # refuses to spawn buses), uses a socket path unique per run and a config
     # without service directories, so nothing can activate portal/secret/gvfs
     # services through it. The python-side pid is the daemon itself (--nofork).
-    proc, address = private_desktop.start_bus(env, Path(root) if root else Path.cwd())
-    return proc, address, proc.pid
+    # The socket directory is owned by this scenario: a short private npdbus-
+    # dir in /tmp, returned for the teardown to release by its exact path —
+    # sequential buses never share it, so their socket paths always differ.
+    sockdir = Path(tempfile.mkdtemp(prefix="npdbus-", dir="/tmp"))
+    sockdir.chmod(0o700)
+    try:
+        proc, address = private_desktop.start_bus(env, Path(root) if root else Path.cwd(), runtime=sockdir)
+    except Exception:
+        private_desktop.release(sockdir)
+        raise
+    return proc, address, proc.pid, sockdir
 
 
 SCRIPT = """var list = workspace.clientList ? workspace.clientList() : workspace.windowList();
@@ -368,6 +377,7 @@ def scenario_x11(root, env, probe, pinbin):
     # `finally`, including partial-startup failure paths.
     display = None
     dbus = None
+    dbus_sockdir = None
     kwin = None
     editors = []
     log = (root / "xvfb.log").open("w+b")
@@ -381,7 +391,7 @@ def scenario_x11(root, env, probe, pinbin):
         env["DISPLAY"] = ":" + number.decode()
         if env["DISPLAY"] in (":0", ":0.0"):
             raise RuntimeError("refusing zero X display target")
-        dbus, address, dbus_pid = start_dbus(env, root)
+        dbus, address, dbus_pid, dbus_sockdir = start_dbus(env, root)
         env["DBUS_SESSION_BUS_ADDRESS"] = address
         kwin_log = (root / "kwin-x11.log").open("wb")
         env.update(LIBGL_ALWAYS_SOFTWARE="1", GALLIUM_DRIVER="llvmpipe", NO_AT_BRIDGE="1")
@@ -998,6 +1008,7 @@ def scenario_x11(root, env, probe, pinbin):
         reaped.append(stop(dbus))
         reaped.append(stop(display))
         log.close()
+        private_desktop.release(dbus_sockdir)
         check("x11 teardown: own editors/kwin/private dbus/Xvfb all reaped",
               bool(reaped) and all(reaped),
               f"{sum(reaped)}/{len(reaped)} reaped")
@@ -1011,7 +1022,7 @@ def scenario_wayland(root, env, probe):
         wl.pop(n, None)
     runtime = Path(tempfile.mkdtemp(prefix="nppvm-wl-", dir="/tmp"))
     runtime.chmod(0o700)
-    dbus, address, dbus_pid = start_dbus(wl, root)
+    dbus, address, dbus_pid, dbus_sockdir = start_dbus(wl, root)
     # KWin suppresses script print() output by default; the observer needs it.
     wl.update(XDG_SESSION_TYPE="wayland", LIBGL_ALWAYS_SOFTWARE="1", QT_QUICK_BACKEND="software",
               KWIN_COMPOSE="Q", GALLIUM_DRIVER="llvmpipe", NO_AT_BRIDGE="1",
@@ -1574,6 +1585,7 @@ def scenario_wayland(root, env, probe):
               bool(reaped) and all(reaped) and not reader_thread.is_alive(),
               f"{sum(reaped)}/{len(reaped)} reaped, reader alive={reader_thread.is_alive()}")
         shutil.rmtree(runtime, ignore_errors=True)
+        private_desktop.release(dbus_sockdir)
 
 
 def scenario_wayland_nested(root, env, probe):
@@ -1587,6 +1599,7 @@ def scenario_wayland_nested(root, env, probe):
     editors = []
     display = None
     dbus = None
+    dbus_sockdir = None
     wm = None
     log = (root / "xvfb-nested.log").open("w+b")
     runtime = Path(tempfile.mkdtemp(prefix="nppvm-nest-", dir="/tmp"))
@@ -1598,7 +1611,7 @@ def scenario_wayland_nested(root, env, probe):
         if not number.isdigit():
             raise RuntimeError("nested-host Xvfb did not start")
         host["DISPLAY"] = ":" + number.decode()
-        dbus, address, dbus_pid = start_dbus(host, root)
+        dbus, address, dbus_pid, dbus_sockdir = start_dbus(host, root)
         wl = dict(host, XDG_SESSION_TYPE="wayland", LIBGL_ALWAYS_SOFTWARE="1", QT_QUICK_BACKEND="software",
                   KWIN_COMPOSE="Q", GALLIUM_DRIVER="llvmpipe", NO_AT_BRIDGE="1",
                   QT_LOGGING_RULES="*.debug=true",
@@ -1713,6 +1726,7 @@ def scenario_wayland_nested(root, env, probe):
             reaped.append(stop(display))
         log.close()
         shutil.rmtree(runtime, ignore_errors=True)
+        private_desktop.release(dbus_sockdir)
         check("wayland nested teardown: own editors/KWin/dbus/Xvfb reaped",
               bool(reaped) and all(reaped), f"{sum(reaped)}/{len(reaped)} reaped")
 
