@@ -4113,6 +4113,79 @@ bool PreviewWindow::runCommandLine(const QString &cmdline, bool reportError)
 	return started;
 }
 
+// --linux-run-picker: the file chooser of the Run dialog as a separate
+// process. The KDE native chooser (KFileWidget) crashes inside KIO's own
+// nested-event-loop machinery on some systems — a defect no application
+// code in the same process can survive. Running the chooser in this child
+// process keeps the editor, its dirty documents and the typed command
+// alive no matter what happens inside the platform libraries: the parent
+// only ever reads the result bytes. The protocol is deliberately exact:
+// stdout carries the selected path as raw filesystem bytes, no separators
+// (a file name may contain anything but NUL and slash), empty output means
+// cancellation; the exit code is 0 in both cases because any abnormal exit
+// IS the failure the parent must report. Usage is internal:
+//   npp-linux-preview --linux-run-picker <transient-winid-hex> <title>
+static int runFilePickerMain(int argc, char **argv)
+{
+	QApplication app(argc, argv);
+	const QString title = argc > 3 ? QString::fromLocal8Bit(argv[3]) : QString();
+	QFileDialog picker(nullptr, title);
+	picker.setFileMode(QFileDialog::ExistingFile);
+	picker.setObjectName(QStringLiteral("runFilePicker"));
+	// Bind the chooser to the Run dialog's window so the window manager
+	// stacks and focuses it with the application it belongs to. Cross-process
+	// transient-for exists on X11 (WM_TRANSIENT_FOR); on Wayland the
+	// compositor owns focus order and KWin already returns focus to the
+	// editor window when a child chooser closes — verified behaviour.
+	if (argc > 2 && QGuiApplication::platformName() == QLatin1String("xcb"))
+	{
+		bool numeric = false;
+		const xcb_window_t parent = static_cast<xcb_window_t>(QString::fromLatin1(argv[2]).toULongLong(&numeric, 16));
+		if (numeric && parent)
+		{
+			if (xcb_connection_t *connection = NppKwinAbove::X11::connection())
+			{
+				const xcb_window_t self = static_cast<xcb_window_t>(picker.winId());
+				const xcb_atom_t transientFor = NppKwinAbove::X11::atom(connection, "WM_TRANSIENT_FOR");
+				xcb_change_property(connection, XCB_PROP_MODE_REPLACE, self, transientFor,
+					XCB_ATOM_WINDOW, 32, 1, &parent);
+				xcb_flush(connection);
+			}
+		}
+	}
+	const int result = picker.exec();
+	if (result == QDialog::Accepted && !picker.selectedFiles().isEmpty())
+	{
+		const QByteArray path = QFile::encodeName(picker.selectedFiles().constFirst());
+		if (!path.isEmpty())
+		{
+			fwrite(path.constData(), 1, size_t(path.size()), stdout);
+			fflush(stdout);
+		}
+	}
+	return 0;
+}
+
+// The chooser runs out-of-process whenever the platform theme provides a
+// NATIVE dialog (KDE's KFileWidget being the important case): only then is
+// third-party code with nested event loops involved. With no native dialog
+// in play — offscreen test platforms, the generic theme — the fallback is
+// Qt's own widget dialog, which carries no such risk and stays in-process
+// exactly as before.
+static bool runPickerNeedsProcess()
+{
+	const QString platform = QGuiApplication::platformName();
+	if (platform != QLatin1String("xcb") && platform != QLatin1String("wayland"))
+		return false;
+	const QByteArray theme = qgetenv("QT_QPA_PLATFORMTHEME");
+	if (!theme.isEmpty())
+		return theme != "generic" && theme != "qt5ct" && theme != "qt6ct";
+	// Plasma and GTK sessions select their native theme automatically even
+	// without the variable; an empty desktop hint means a minimal session
+	// with no native chooser integration.
+	return !qgetenv("XDG_CURRENT_DESKTOP").isEmpty();
+}
+
 void PreviewWindow::showRunDialog()
 {
 	if (!_shortcutsLoadAttempted)
@@ -4245,16 +4318,73 @@ void PreviewWindow::showRunDialog()
 	// dialog (KDE shows the real KFileWidget). Cancelling the picker leaves
 	// the typed command untouched; a picked path replaces the combo content,
 	// quoted when it contains a space — exactly the upstream rule.
-	connect(browse, &QPushButton::clicked, &dialog, [&dialog, combo, addToCombo] {
-		QFileDialog picker(&dialog, NppUiLanguage::attribute("Run", "title", QStringLiteral("Run...")));
-		picker.setFileMode(QFileDialog::ExistingFile);
-		picker.setObjectName(QStringLiteral("runFilePicker"));
-		if (picker.exec() != QDialog::Accepted || picker.selectedFiles().isEmpty())
+	connect(browse, &QPushButton::clicked, &dialog, [this, &dialog, combo, addToCombo] {
+		const QString caption = NppUiLanguage::attribute("Run", "title", QStringLiteral("Run..."));
+		const auto applyPicked = [addToCombo](QString fn) {
+			if (fn.contains(u' '))
+				fn = u'"' + fn + u'"';
+			addToCombo(fn);
+		};
+		if (!runPickerNeedsProcess())
+		{
+			QFileDialog picker(&dialog, caption);
+			picker.setFileMode(QFileDialog::ExistingFile);
+			picker.setObjectName(QStringLiteral("runFilePicker"));
+			if (picker.exec() != QDialog::Accepted || picker.selectedFiles().isEmpty())
+				return;
+			applyPicked(picker.selectedFiles().constFirst());
 			return;
-		QString fn = picker.selectedFiles().constFirst();
-		if (fn.contains(u' '))
-			fn = u'"' + fn + u'"';
-		addToCombo(fn);
+		}
+		// Native chooser in a child process: the editor never enters the
+		// platform libraries' nested event loops, so even a fatal defect in
+		// KIO cannot take the document down. The wait is asynchronous — the
+		// Run dialog is disabled for the picker's lifetime, which is the
+		// modality the user sees, and re-enabled no matter how the child
+		// ends. Cancellation keeps the typed command untouched; a crash is
+		// reported once, executes nothing and the user may simply retry.
+		char selfPath[4096];
+		const ssize_t selfLength = ::readlink("/proc/self/exe", selfPath, sizeof(selfPath) - 1);
+		if (selfLength <= 0)
+			return;
+		selfPath[selfLength] = '\0';
+		auto *child = new QProcess(&dialog);
+		child->setObjectName(QStringLiteral("runFilePickerProcess"));
+		child->setProgram(QFile::decodeName(selfPath));
+		child->setArguments({QStringLiteral("--linux-run-picker"),
+			QString::number(static_cast<qulonglong>(dialog.winId()), 16), caption});
+		auto *failed = new bool(false);
+		connect(child, &QProcess::errorOccurred, &dialog,
+			[this, &dialog, child, failed, caption](QProcess::ProcessError error) {
+				*failed = true;
+				if (error != QProcess::FailedToStart)
+					return; // crashes also emit finished(), reported there
+				// FailedToStart never emits finished(): the chooser cannot
+				// even begin, so the dialog must be restored right here.
+				delete failed;
+				child->deleteLater();
+				dialog.setEnabled(true);
+				QMessageBox::warning(&dialog, caption, NppUiLanguage::port("run.picker-failed"));
+			});
+		connect(child, qOverload<int, QProcess::ExitStatus>(&QProcess::finished), &dialog,
+			[this, &dialog, child, failed, applyPicked, caption](int code, QProcess::ExitStatus status) {
+				const QByteArray out = child->readAllStandardOutput();
+				const bool broken = *failed || status != QProcess::NormalExit || code != 0;
+				delete failed;
+				child->deleteLater();
+				dialog.setEnabled(true);
+				dialog.raise();
+				dialog.activateWindow();
+				if (broken)
+				{
+					QMessageBox::warning(&dialog, caption, NppUiLanguage::port("run.picker-failed"));
+					return;
+				}
+				if (out.isEmpty())
+					return; // ordinary cancel: the typed command is untouched
+				applyPicked(QFile::decodeName(out));
+			});
+		dialog.setEnabled(false);
+		child->start();
 	});
 	// IDC_BUTTON_VARIABLES: the upstream popup lists the 11 variables in the
 	// resource order; choosing one appends $(NAME) at the END of the command
@@ -7417,8 +7547,11 @@ PreviewWindow::PreviewWindow(TrackEdit track, EditorGone editorGone, ForgetDocum
 }
 }
 
+
 extern "C" int open_window(int argc, char **argv, TrackEdit track, EditorGone editorGone, ForgetDocument forget, ExportSpellings exportSpellings, Load load, Restore restore, Save save, Search search, FindMatches matches, CollectStats stats, NppLineSort::Sort sort, FileLoader fileLoader)
 {
+	if (argc > 1 && std::strcmp(argv[1], "--linux-run-picker") == 0)
+		return runFilePickerMain(argc, argv);
 	const QLocale regionalFormats;
 	const auto &catalog = NppUiLanguage::catalog(QFile::decodeName(argv[0]));
 	if (!catalog.ready)

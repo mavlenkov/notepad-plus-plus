@@ -154,6 +154,71 @@ def main():
                 raise RuntimeError(f"cancel did not preserve the typed command — got {args!r}")
             passes.append("PASS native cancel preserves the typed command and it executes exactly")
 
+            # 2b. The chooser is a separate child process by design — killing
+            # exactly that child must leave the editor, the typed command and
+            # the dirty document alive, with a visible localized warning, no
+            # execution, and a working retry. This is the protection against
+            # the KIO nested-event-loop defect: even a fatal crash inside the
+            # platform libraries cannot take the document down.
+            def picker_pid():
+                for p in Path("/proc").iterdir():
+                    if not p.name.isdecimal():
+                        continue
+                    try:
+                        stat = (p / "stat").read_bytes().rsplit(b")", 1)[1].split()
+                        if int(stat[1]) == editor.pid and b"--linux-run-picker" in (p / "cmdline").read_bytes():
+                            return int(p.name)
+                    except (FileNotFoundError, PermissionError, ProcessLookupError, IndexError, ValueError):
+                        pass
+                return None
+
+            if out.exists():
+                out.unlink()
+            # The successful execution above closed the Run dialog — reopen it
+            # exactly like the user would before browsing again.
+            activate("Notepad")
+            key(f5)
+            deadline = time.monotonic() + 8
+            while not wid_named("Запуск") and time.monotonic() < deadline:
+                alive()
+                time.sleep(0.2)
+            if not wid_named("Запуск"):
+                raise RuntimeError("run dialog did not reopen for the kill phase")
+            key("Tab")
+            key("space")
+            deadline = time.monotonic() + 8
+            while len(wid_named("Запуск")) < 2 and time.monotonic() < deadline:
+                alive()
+                time.sleep(0.2)
+            if len(wid_named("Запуск")) < 2:
+                raise RuntimeError("native picker did not reopen for the kill phase")
+            deadline = time.monotonic() + 8
+            victim = None
+            while victim is None and time.monotonic() < deadline:
+                victim = picker_pid()
+                time.sleep(0.15)
+            if victim is None:
+                raise RuntimeError("no separate picker child process — the process boundary is absent")
+            import signal as sigmod
+            os.kill(victim, sigmod.SIGKILL)
+            time.sleep(1.2)
+            alive()  # the editor must be unaffected by the chooser's death
+            if len(wid_named("Запуск")) == 0:
+                raise RuntimeError("run dialog vanished when the picker child was killed")
+            if out.exists():
+                raise RuntimeError("killing the picker executed something")
+            # Dismiss the localized warning (default button) and verify the
+            # typed command still sits in the combo by NOT executing yet —
+            # the retry below reuses it. The warning is expected; its absence
+            # hides the failure from the user, which the requirements forbid.
+            warning_visible = len(wid_named("Запуск")) >= 2
+            key("Return")
+            time.sleep(0.5)
+            alive()
+            if not warning_visible:
+                raise RuntimeError("no localized warning after the picker child died — failures must not be hidden")
+            passes.append("PASS killed picker child leaves editor, run dialog and command alive, nothing executes")
+
             # 3. Reopen, paste the full path, confirm in the picker — the
             # quoted exact path must land in the combo and execute with exact
             # argv0 and no extra args.

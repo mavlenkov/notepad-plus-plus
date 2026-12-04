@@ -52,6 +52,7 @@
   "run.button-run": "&Run",
   "run.button-save": "&Save...",
   "run.run-failed": "An attempt was made to execute the below command.\n----------------------------------------------------------\nCommand: %1\nArguments: %2\nError: %3\n----------------------------------------------------------",
+  "run.picker-failed": "The program picker closed unexpectedly. Nothing was executed; the command is unchanged and you can try again.",
   "run.run-failed-title": "Run - ERROR",
   "run.save-keys": "Shortcut",
   "run.save-name": "Name",
