@@ -7885,7 +7885,20 @@ QString PreviewWindow::replaceFiles(const FindDialog::FileRequest &request)
 		DocumentInfo fileInfo{};
 		DocumentInfo *info = page ? &page->doc->info : &fileInfo;
 		if (page)
-			scratch.send(SCI_SETDOCPOINTER, 0, page->send(SCI_GETDOCPOINTER));
+		{
+			// The replacement is computed on a private copy of the open document, never on
+			// the shared document itself: the shared document is mutated only after the
+			// revision verification and the atomic write have both succeeded, so a refused
+			// or failed save leaves the buffer, its undo history and any enclosing macro
+			// playback group exactly as they were. An unconditional SCI_UNDO on the shared
+			// document would revert unrelated earlier steps of the same undo group.
+			const auto length = page->send(SCI_GETLENGTH, 0, 0);
+			QByteArray bytes(static_cast<qsizetype>(length) + 1, 0);
+			page->send(SCI_GETTEXT, length + 1, reinterpret_cast<sptr_t>(bytes.data()));
+			bytes.truncate(length);
+			if (!install_document(&scratch, bytes.constData(), static_cast<size_t>(length)))
+				continue;
+		}
 		else
 		{
 			const auto data = awaitSearchJob(QtConcurrent::run([loader = _fileLoader, path, options, cancelled] {
@@ -7924,14 +7937,9 @@ QString PreviewWindow::replaceFiles(const FindDialog::FileRequest &request)
 			const QByteArray digest(reinterpret_cast<const char *>(info->digest), sizeof(info->digest));
 			approved = NppFileStatus::stampWithDigest(stamp, digest);
 		}
-		const auto abandon = [&scratch, page] {
-			if (page)
-				scratch.send(SCI_UNDO);
-		};
 		if (approved.isEmpty())
 		{
-				recordFailure(path, NppUiLanguage::port("file.changed-during-save"));
-			abandon();
+			recordFailure(path, NppUiLanguage::port("file.changed-during-save"));
 			continue;
 		}
 		// Verifying can mean hashing the target again when metadata alone is ambiguous.
@@ -7942,23 +7950,35 @@ QString PreviewWindow::replaceFiles(const FindDialog::FileRequest &request)
 			return std::make_pair(NppFileStatus::matchesRevision(path, target, known), known);
 		}), progress);
 		if (!verification)
-		{
-			abandon();
 			break;
-		}
 		if (!verification->first)
 		{
 			recordFailure(path, NppUiLanguage::port("file.changed-during-save"));
-			abandon();
 			continue;
 		}
 		QString saveFailure;
-		if (saveReplacedFile(scratch, page, path, *info, verification->second, &saveFailure))
-			total += replaced;
-		else
+		if (!saveReplacedFile(scratch, page, path, *info, verification->second, &saveFailure))
 		{
 			recordFailure(path, saveFailure);
-			abandon();
+			continue;
+		}
+		total += replaced;
+		if (page)
+		{
+			// The write has already published the exact bytes computed on the private copy;
+			// replay the same deterministic pass on the live document so the editor shows
+			// the replacement with the usual per-occurrence undo structure. This in-memory
+			// pass cannot fail the save: the file is already written.
+			// The pass goes through the scratch view like the computation always did:
+			// replacement messages of a live recording session must not appear as
+			// spurious macro steps — only the page views report macro records.
+			scratch.send(SCI_SETDOCPOINTER, 0, page->send(SCI_GETDOCPOINTER));
+			intptr_t applied = 0;
+			_search(&scratch, static_cast<unsigned>(FindDialog::Action::ReplaceAll),
+				static_cast<unsigned>(request.mode), flags, needle.constData(), insert.constData(), &applied);
+			// The save engine marked the private copy saved; the published bytes are the
+			// live document's content now, so the document is at its save point as well.
+			scratch.send(SCI_SETSAVEPOINT, 0, 0);
 		}
 	}
 	progress.hide();

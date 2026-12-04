@@ -3,6 +3,7 @@
 #include <execinfo.h>
 #include <functional>
 #include <signal.h>
+#include <sys/stat.h>
 #include <unistd.h>
 static void crashTrace(int sig)
 {
@@ -254,6 +255,8 @@ void writeScanFixtures(bool includeOpen = true)
 // appears: they fire inside the nested exec() loop of the dialog itself, so
 // no persistent state can leak into a later stage. The sequence of the
 // notepad++ dialogs is driven exactly like the interactive user would.
+int g_errorBoxes = 0;
+
 void answerConfirmRound(bool accept, bool dismissErrors, int rounds, std::function<void()> beforeAnswer)
 {
 	QTimer::singleShot(rounds ? 5 : 0, [accept, dismissErrors, rounds, beforeAnswer = std::move(beforeAnswer)]() mutable {
@@ -271,6 +274,7 @@ void answerConfirmRound(bool accept, bool dismissErrors, int rounds, std::functi
 			// dismisses before continuing.
 			if (dismissErrors && box->button(QMessageBox::Ok))
 			{
+				++g_errorBoxes;
 				std::fprintf(stderr, "ERROR-BOX title=%s text=%s\n",
 					box->windowTitle().toUtf8().constData(), box->text().toUtf8().left(160).constData());
 				box->button(QMessageBox::Ok)->click();
@@ -1016,6 +1020,159 @@ void fileOperations(Editor &e)
 	closeScanTabs(e);
 	std::puts("PASS replace-in-files external modification protection");
 	fflush(stdout);
+
+	// ---- 6b. Composite macro: an ordinary type-1 insertion step followed by
+	// the type-3 replace-in-files block. A conflict refusal must roll back only
+	// the replacement of the conflicted file — never the earlier steps of the
+	// same playback group, never the user's pre-macro edit. ----
+	writeScanFixtures();
+	openScanFile(e, QStringLiteral("открытый.txt"));
+	openTab = qobject_cast<ScintillaEditBase *>(tabs3->currentWidget());
+	check(openTab, "open fixture tab re-acquired for the composite run");
+	const auto typeQ = [&] {
+		openTab->send(SCI_SETSEL, 0, 0);
+		openTab->sends(SCI_REPLACESEL, 0, "Q");
+	};
+	const auto bufferOf = [&] {
+		return QByteArray {reinterpret_cast<const char *>(openTab->send(SCI_GETCHARACTERPOINTER)), openTab->send(SCI_GETLENGTH)};
+	};
+	// After an external write the disk bytes diverge from everything the app
+	// knows; restoring through a save would hit the genuine external-change
+	// conflict dialog. A reopened tab starts with a fresh known revision, like
+	// a user closing the conflicted tab and opening the file again.
+	const auto reopenFixture = [&] {
+		openTab->send(SCI_SETSAVEPOINT);
+		closeScanTabs(e);
+		writeScanFixtures();
+		openScanFile(e, QStringLiteral("открытый.txt"));
+		openTab = qobject_cast<ScintillaEditBase *>(tabs3->currentWidget());
+		check(openTab, "open fixture tab re-acquired");
+		dirtyOpen();
+		typeQ();
+	};
+	dirtyOpen();
+	typeQ();
+	const QByteArray preMacro = "Q" + dirtyBuffer;
+	// Record the composite live: caret after Q, the underscore insertion is the
+	// ordinary Scintilla step; then the real dialog's replace-in-files block.
+	e.run(IDM_MACRO_STARTRECORDINGMACRO);
+	openTab->send(SCI_SETSEL, 1, 1);
+	openTab->sends(SCI_REPLACESEL, 0, "_");
+	e.run(IDM_SEARCH_FINDINFILES);
+	for (int i = 0; i < 80; ++i)
+		QCoreApplication::processEvents();
+	auto *mixDialog = visibleFindDialog();
+	check(mixDialog, "dialog open for the composite recording");
+	control<QComboBox>(mixDialog, "findWhat")->setEditText(needle);
+	control<QComboBox>(mixDialog, "replaceWith")->setEditText(insert);
+	control<QComboBox>(mixDialog, "findDirectory")->setEditText(folder);
+	control<QComboBox>(mixDialog, "findFilters")->setEditText(QStringLiteral("*.txt"));
+	control<QCheckBox>(mixDialog, "findSubfolders")->setChecked(true);
+	control<QCheckBox>(mixDialog, "findHiddenFolders")->setChecked(true);
+	driveConfirm(true);
+	control<QPushButton>(mixDialog, "replaceInFiles")->click();
+	pumpScan();
+	mixDialog->close();
+	for (int i = 0; i < 30; ++i)
+		QCoreApplication::processEvents();
+	e.run(IDM_MACRO_STOPRECORDINGMACRO);
+	const QByteArray mixedResult = "Q_" + expectedBuffer;
+	check(bufferOf() == mixedResult && !openTab->send(SCI_GETMODIFY), "live composite run exact and saved");
+	driveSaveSequence(QStringLiteral("mix-scan"));
+	e.run(IDM_MACRO_SAVECURRENTMACRO);
+	pumpEvents();
+	{
+		const QByteArray xml = readShortcuts();
+		const int at = xml.indexOf("mix-scan");
+		if (at < 0)
+			qFatal("mix-scan missing in xml");
+		const QByteArray block = xml.mid(at, 2600);
+		if (!block.contains("message=\"2170\"") || !block.contains("sParam=\"_\""))
+			qFatal("type-1 underscore step missing in mix-scan: %s", block.left(1200).constData());
+		if (!block.contains("lParam=\"1660\""))
+			qFatal("type-3 replace-in-files missing in mix-scan: %s", block.left(1200).constData());
+	}
+	std::puts("PASS composite type-1+type-3 live recording");
+	fflush(stdout);
+
+	// 6b-i. Conflict during the confirmation of the composite playback: the
+	// failed revision check reverts nothing in memory — the macro underscore
+	// and the manual Q survive, dirty is kept, foreign disk bytes are intact,
+	// the neighbor file is still replaced, the conflict warning was shown.
+	writeScanFixtures(false);
+	dirtyOpen();
+	typeQ();
+	const QByteArray foreignMix = QString::fromUtf8("чужая версия метка\r\n").toUtf8();
+	const int errorsBefore = g_errorBoxes;
+	driveConfirm(true, [&] {
+		writeFile(QStringLiteral("открытый.txt"), foreignMix);
+	}, true);
+	e.run(IDM_MACRO_PLAYBACKRECORDEDMACRO);
+	pumpScan();
+	for (int i = 0; i < 60; ++i)
+		QCoreApplication::processEvents();
+	check(readFile(QStringLiteral("открытый.txt")) == foreignMix, "composite conflict preserves the foreign disk bytes");
+	check(bufferOf() == "Q_" + dirtyBuffer, "composite conflict keeps the macro underscore and the manual Q");
+	check(openTab->send(SCI_GETMODIFY), "composite conflict keeps the buffer dirty");
+	check(readFile(QStringLiteral("закрытый.txt")) == expectedClosed, "composite conflict still replaces the neighbor file");
+	check(g_errorBoxes > errorsBefore, "composite conflict shows the revision warning");
+	openTab->send(SCI_UNDO);
+	check(bufferOf() == preMacro, "first undo after the conflict reverts only the macro underscore");
+	openTab->send(SCI_UNDO);
+	check(bufferOf() == dirtyBuffer, "second undo after the conflict reverts only the manual Q");
+	std::puts("PASS composite playback conflict preserves earlier steps");
+	fflush(stdout);
+
+	// 6b-ii. Accepted composite playback: one undo reverts the whole successful
+	// combination — replacements and the underscore — but not the manual Q.
+	reopenFixture();
+	driveConfirm(true);
+	e.run(IDM_MACRO_PLAYBACKRECORDEDMACRO);
+	pumpScan();
+	check(bufferOf() == mixedResult && !openTab->send(SCI_GETMODIFY), "accepted composite playback exact and saved");
+	check(readFile(QStringLiteral("открытый.txt")) == mixedResult, "accepted composite disk bytes exact");
+	openTab->send(SCI_UNDO);
+	check(bufferOf() == preMacro && openTab->send(SCI_GETMODIFY), "single undo reverts the whole composite playback");
+	openTab->send(SCI_REDO);
+	check(bufferOf() == mixedResult, "redo replays the composite combination exactly");
+	std::puts("PASS composite playback undo grouping");
+	fflush(stdout);
+
+	// 6b-iii. Refused confirmation: disk stays original everywhere and the
+	// already played underscore stays in memory.
+	reopenFixture();
+	driveConfirm(false);
+	e.run(IDM_MACRO_PLAYBACKRECORDEDMACRO);
+	pumpScan();
+	check(readFile(QStringLiteral("открытый.txt")) == openBytes && readFile(QStringLiteral("закрытый.txt")) == closedBytes,
+		"refused composite playback leaves the disk byte-exact");
+	check(bufferOf() == "Q_" + dirtyBuffer && openTab->send(SCI_GETMODIFY),
+		"refused composite playback keeps the preceding steps in memory");
+	std::puts("PASS composite playback refusal keeps memory and disk");
+	fflush(stdout);
+
+	// 6b-iv. Write error before publication: the target directory refuses the
+	// atomic temporary file. The disk version is never touched and the
+	// preceding in-memory steps — macro underscore and manual Q — survive.
+	reopenFixture();
+	const auto scanRootPath = scanRoot();
+	check(chmod(scanRootPath.toUtf8().constData(), 0555) == 0, "scan tree made read-only");
+	const int writeErrorsBefore = g_errorBoxes;
+	driveConfirm(true, {}, true);
+	e.run(IDM_MACRO_PLAYBACKRECORDEDMACRO);
+	pumpScan();
+	for (int i = 0; i < 60; ++i)
+		QCoreApplication::processEvents();
+	check(chmod(scanRootPath.toUtf8().constData(), 0755) == 0, "scan tree writable again");
+	check(readFile(QStringLiteral("открытый.txt")) == openBytes, "write error never touches the disk version");
+	check(readFile(QStringLiteral("закрытый.txt")) == closedBytes, "write error leaves the neighbor byte-exact");
+	check(bufferOf() == "Q_" + dirtyBuffer && openTab->send(SCI_GETMODIFY),
+		"write error preserves the macro step and the manual edit in memory");
+	check(g_errorBoxes > writeErrorsBefore, "write error is reported to the user");
+	std::puts("PASS composite playback write-error preservation");
+	fflush(stdout);
+	openTab->send(SCI_SETSAVEPOINT);
+	closeScanTabs(e);
 
 	// ---- 7. Replace/Find in Open Documents: live recording, confirmations,
 	// independent undo per tab and the unsaved draft surviving the batch. ----

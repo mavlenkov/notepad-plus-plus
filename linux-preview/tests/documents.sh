@@ -482,7 +482,7 @@ if [[ $probe == blank-operations ]]; then
 fi
 probe_timeout=30s
 if [[ $probe == macros ]]; then
-    probe_timeout=110s
+    probe_timeout=160s
 fi
 timeout "$probe_timeout" "${probe_env[@]}" "$preview/work/npp-linux-preview" -nosession second.txt unicode.txt
 if [[ $probe == file-history || $probe == find-history || $probe == column-editor || $probe == mark-styles || $probe == search-extras || $probe == macros ]]; then
