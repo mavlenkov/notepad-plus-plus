@@ -71,7 +71,24 @@ bytes in the C locale.
 `tests/rpm-package.py` proves on two real consecutive revisions, inside a
 bubblewrap namespace with a **copy** of the system rpmdb bound over
 `/var/lib/rpm` and symlink-merged writable replacements over the target
-directories (host `/usr` and the real database are never modified):
+directories (host `/usr` and the real database are never modified).
+Before any rpm transaction the driver proves the isolation itself: the
+mounted database is the private copy (`os.path.samefile` against the copy),
+a write probe into `/usr/bin` does not leak into the read-only host mirror,
+and the process runs as a namespaced root. The whole private layer lives at
+a fixed namespace location under a fresh tmpfs `/run`, so the documented
+command works unchanged from any checkout placement — a home clone or a
+clean clone under a space/cyrillic-named `/tmp` path alike (bind sources
+are resolved by bubblewrap against the host filesystem, while everything
+dereferenced inside the namespace uses the fixed path). If the copied
+database already carries the package — a host-installed instance or a seeded
+baseline of either revision — it is removed inside the private layer only
+(otherwise `rpm -U` of the older package would refuse as already-installed
+or a downgrade and prove nothing) and the exact starting state is restored
+afterwards when the baseline is a member of the pair under test. The payload
+paths of the package itself are never mirrored from the host — the private
+layer owns them, so a host-installed instance can neither conflict with the
+honest install nor be endangered by any transaction:
 
 * `rpm -Uvh` of the older RPM — the honest rpm transaction dependency check,
   never `--nodeps` (`--ignoresize` only skips free-space accounting, which is
