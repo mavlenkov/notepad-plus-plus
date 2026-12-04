@@ -83,6 +83,11 @@ def main():
     work = Path(__file__).resolve().parent.parent / "work"
     work.mkdir(exist_ok=True)
     scratch = Path(tempfile.mkdtemp(prefix="privdesk-", dir=work))
+    # The boundary hands this run a private /tmp namespace: every npprt-/
+    # npdbus- entry visible here belongs to this test, so the exact count
+    # before and after is a meaningful leak proof of the check itself.
+    artifact_count_before = len([p for p in Path("/tmp").iterdir()
+                                 if p.name.startswith(("npprt-", "npdbus-", "npdecoyrt-"))])
 
     # 1. Hostile input: the exact foreign pointers of the incident.
     hostile = dict(os.environ)
@@ -124,30 +129,75 @@ def main():
             if "nonzero private display" in line]
     check("parallel displays differ", len(set(disp)) == len(disp) and len(disp) == 2, str(disp))
 
-    # 4. SIGKILLed harness: the parent-death binding must collect the children.
-    victim_env = pd.scrubbed_env()
-    pd.private_profile(victim_env, scratch / "victim")
-    victim = subprocess.Popen([sys.executable, "-B", str(script), "--crashme"],
-                              env=dict(os.environ, **{pd.MARKER: victim_env[pd.MARKER]}),
+    # 4. SIGKILLed harness: the parent-death binding must collect the
+    # children. The victim runs inside this scratch, and the parent verifies
+    # exactly what the victim reports — the real marker, the real runtime
+    # and the real child pids — never assumptions of its own.
+    victim_runtime = None
+    victim = subprocess.Popen([sys.executable, "-B", str(script), "--crashme", str(scratch / "victim")],
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    runtime_line = victim.stdout.readline().decode()
-    victim_runtime = Path(runtime_line.split(None, 1)[1].strip()) if runtime_line.startswith("runtime ") else None
-    line = victim.stdout.readline().decode()  # child reports "ready" with xvfb up
-    check("crash victim started its server", line.strip() == "ready", line.strip()[:60])
-    victim.kill()
-    victim.wait(5)
-    remaining = pd.await_no_leftovers(victim_env, seconds=6)
-    check("SIGKILLed harness leaves no live test processes", not remaining, str(remaining[:4]))
-    # The victim itself can never clean up after a SIGKILL; the exact paths
-    # it reported are removed here — never a pattern, never a guess.
-    if victim_runtime is not None:
-        pd.release(victim_runtime)
+    try:
+        report = {}
+        for _ in range(4):
+            line = victim.stdout.readline().decode().strip()
+            key, _, value = line.partition(" ")
+            report[key] = value if value else key
+        victim_runtime = Path(report["runtime"]) if "runtime" in report else None
+        victim_marker = report.get("marker", "")
+        victim_children = [int(pid) for pid in report.get("children", "").split()]
+        check("crash victim started its server", report.get("ready") == "ready",
+              str(report.get("ready"))[:40])
+        check("crash victim reported real child pids", len(victim_children) == 2,
+              str(victim_children))
+        alive_before = [pid for pid in victim_children if Path("/proc", str(pid)).exists()]
+        check("at least one victim child visible before SIGKILL", bool(alive_before),
+              f"{len(alive_before)}/{len(victim_children)}")
+        victim.kill()
+        victim.wait(5)
+        # pdeathsig delivers SIGTERM to the exact children once the victim is
+        # gone; wait bounded for precisely those pids to disappear.
+        deadline = time.monotonic() + 6
+        surviving = [pid for pid in victim_children if Path("/proc", str(pid)).exists()]
+        while surviving and time.monotonic() < deadline:
+            time.sleep(0.1)
+            surviving = [pid for pid in victim_children if Path("/proc", str(pid)).exists()]
+        check("SIGKILLed harness: exact victim children are gone", not surviving, str(surviving))
+        remaining = pd.await_no_leftovers({pd.MARKER: victim_marker}, seconds=3)
+        check("SIGKILLed harness leaves no live test processes", not remaining, str(remaining[:4]))
+    finally:
+        if victim.poll() is None:
+            victim.kill()
+            victim.wait(5)
+        # The victim itself can never clean up after a SIGKILL; the exact
+        # runtime path it reported is removed here — never a pattern.
+        if victim_runtime is not None:
+            pd.release(victim_runtime)
     check("crash victim runtime dir removed by exact path",
           victim_runtime is not None and not victim_runtime.exists())
 
     # 5. Wayland socket uniqueness is structural.
     first_sock, second_sock = pd.unique_socket_name("wl"), pd.unique_socket_name("wl")
     check("wayland socket names unique per run", first_sock != second_sock)
+
+    # 5b. Bus startup failure on a decoy binary in a private directory:
+    # prepare() must release the owned runtime on the partial startup too.
+    decoy_bin = scratch / "decoy-bin"
+    decoy_bin.mkdir()
+    fake = decoy_bin / "dbus-daemon"
+    fake.write_text("#!/bin/sh\nexit 1\n")
+    fake.chmod(0o755)
+    fail_env = pd.scrubbed_env()
+    fail_env["PATH"] = str(decoy_bin) + ":" + fail_env.get("PATH", os.defpath)
+    npprt_before = sorted(p.name for p in Path("/tmp").iterdir() if p.name.startswith("npprt-"))
+    failed = False
+    try:
+        pd.prepare(scratch / "failcase", base=fail_env)
+    except Exception:
+        failed = True
+    check("decoy dbus-daemon fails the startup loudly", failed)
+    npprt_after = sorted(p.name for p in Path("/tmp").iterdir() if p.name.startswith("npprt-"))
+    check("failed bus startup releases the owned runtime", npprt_after == npprt_before,
+          f"before={len(npprt_before)} after={len(npprt_after)}")
 
     # 6. Hostile synthetic session as input to a REAL entry point: decoy
     # HOME with canary KDE configs, decoy XDG dirs, DISPLAY=:0, foreign bus
@@ -415,6 +465,11 @@ def main():
 
     shutil.rmtree(scratch, ignore_errors=True)
     shutil.rmtree(shell_runtime, ignore_errors=True)
+    artifact_count_after = len([p for p in Path("/tmp").iterdir()
+                                if p.name.startswith(("npprt-", "npdbus-", "npdecoyrt-"))])
+    check("no owned runtime/socket dirs leak inside the namespace",
+          artifact_count_after == artifact_count_before,
+          f"before={artifact_count_before} after={artifact_count_after}")
     if failures:
         print("FAIL private-desktop-check:", failures, flush=True)
         return 1
@@ -430,15 +485,21 @@ def lifecycle_subprocess():
 
 
 def crashme():
-    # Start a real server through the hardened primitive, report readiness,
-    # then never clean up — the parent is about to be SIGKILLed.
+    # Start real servers through the hardened primitives inside the root the
+    # parent handed over, report the marker, the runtime and the exact pids
+    # of the ACTUAL children — then never clean up: the parent is about to
+    # be SIGKILLed and verifies the parent-death binding against exactly
+    # these reports, nothing self-invented.
+    root = Path(sys.argv[2])
+    root.mkdir(parents=True, exist_ok=True)
     env = pd.scrubbed_env()
-    root = Path(tempfile.mkdtemp(prefix="crashme-", dir=Path(__file__).resolve().parent.parent / "work"))
     runtime = pd.private_profile(env, root)
     log = open(root / "x.log", "w+b")
-    display, _ = pd.start_xvfb(env, log)
+    server, _ = pd.start_xvfb(env, log)
     bus, _ = pd.start_bus(env, root, runtime=runtime)
+    print("marker " + env[pd.MARKER], flush=True)
     print("runtime " + str(runtime), flush=True)
+    print("children %d %d" % (server.pid, bus.pid), flush=True)
     print("ready", flush=True)
     time.sleep(120)
 

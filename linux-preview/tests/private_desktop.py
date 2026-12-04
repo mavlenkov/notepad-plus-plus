@@ -221,7 +221,12 @@ def prepare(root, base=None, with_bus=True):
     runtime = private_profile(env, root)
     bus = None
     if with_bus:
-        bus, _address = start_bus(env, root, runtime=runtime)
+        try:
+            bus, _address = start_bus(env, root, runtime=runtime)
+        except Exception:
+            # Partial startup must not leak the owned runtime either.
+            release(runtime)
+            raise
     return env, runtime, bus
 
 
