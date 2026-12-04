@@ -480,9 +480,13 @@ if [[ $probe == blank-operations ]]; then
     done
     exit 0
 fi
-timeout 30s "${probe_env[@]}" "$preview/work/npp-linux-preview" -nosession second.txt unicode.txt
+probe_timeout=30s
+if [[ $probe == macros ]]; then
+    probe_timeout=110s
+fi
+timeout "$probe_timeout" "${probe_env[@]}" "$preview/work/npp-linux-preview" -nosession second.txt unicode.txt
 if [[ $probe == file-history || $probe == find-history || $probe == column-editor || $probe == mark-styles || $probe == search-extras || $probe == macros ]]; then
-    timeout 30s "${probe_env[@]}" PREVIEW_TEST_RESTART=1 "$preview/work/npp-linux-preview" -nosession
+    timeout "$probe_timeout" "${probe_env[@]}" PREVIEW_TEST_RESTART=1 "$preview/work/npp-linux-preview" -nosession
 fi
 if [[ $probe == find-history ]]; then
     for limit in 0 30; do

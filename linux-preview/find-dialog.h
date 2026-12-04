@@ -53,6 +53,17 @@ public:
 		unsigned panels = 0;
 	};
 
+	// One serialized step of a type-3 (mtSavedSnR) macro sequence in the exact
+	// IDC numbering of FindReplaceDlg_rc.h — the portable form saveInMacro of
+	// the original posts through WM_FRSAVE_INT/WM_FRSAVE_STR.
+	struct MacroStepRecord
+	{
+		int message;
+		int numeric = 0;
+		QString text;
+		bool isText = false;
+	};
+
 	FindDialog(QWidget *owner, Handler handler, std::function<void()> focusEditor, std::function<qsizetype()> selectedCharacters, QSettings *prefs = nullptr);
 	void showTab(bool replace, const QString &selectedText = {}, std::optional<qsizetype> initialSelection = {})
 	{
@@ -68,6 +79,10 @@ public:
 	void showFiles(const QString &directory = {}, const QString &selectedText = {});
 	void showProjects(unsigned panels, const QString &selectedText = {});
 	void setProjectPanels(std::function<bool(int)> visible);
+	// The hook receives the steps a saveInMacro of the original would write
+	// for the operation about to run — after the user confirmed it, before
+	// execution, exactly like the isMacroRecording calls of the dialog.
+	void setMacroRecording(std::function<void(const QVector<MacroStepRecord> &)> hook) { _macroRecord = std::move(hook); }
 	void projectPanelsChanged() { refreshProjectChecks(); }
 	void repeat(bool backwards, Query query = Query::Field);
 	void findSelection(const QString &pattern, bool backwards, bool setFindText);
@@ -82,6 +97,7 @@ private:
 	Handler _handler;
 	QSettings *_prefs;
 	std::function<QString(const FileRequest &)> _fileSearch;
+	std::function<void(const QVector<MacroStepRecord> &)> _macroRecord;
 	std::function<QString()> _currentDirectory, _currentFilters;
 	bool _invalidFileDirectory = false;
 	std::function<bool(int)> _projectPanelVisible;
@@ -140,6 +156,11 @@ private:
 
 	FindHistoryField *makeField(const QString &caption, const char *name, FindHistoryField::History history);
 	void addFileControls();
+	// saveInMacro of the original: assembles the type-3 step sequence of the
+	// operation in the exact IDC/IDF numbering of FindReplaceDlg_rc.h and
+	// hands it to the recording hook. The opType bits mirror FR_OP_FIND/
+	// FR_OP_REPLACE/FR_OP_FIF/FR_OP_GLOBAL/FR_OP_FIP of FindReplaceDlg.h.
+	void saveInMacroLike(int cmd, int opType, const QString &folder = {}, const QString &type = {});
 	void runFileSearch(bool replace = false);
 	void runProjectSearch(bool replace);
 	void refreshProjectChecks();
@@ -240,8 +261,11 @@ inline FindDialog::FindDialog(QWidget *owner, Handler handler, std::function<voi
 	_replace = makeButton(label(IDREPLACE, "&Replace"));
 	_replaceAll = makeButton(label(IDREPLACEALL, "Replace &All"));
 	_findAllCurrent = makeButton(label(IDC_FINDALL_CURRENTFILE, "Find All in Current Document"), true);
+	_findAllCurrent->setObjectName("findAllCurrent");
 	_findAllOpen = makeButton(label(IDC_FINDALL_OPENEDFILES, "Find All in All &Opened Documents"), true);
+	_findAllOpen->setObjectName("findAllOpened");
 	_replaceAllOpen = makeButton(label(IDC_REPLACE_OPENEDFILES, "Replace All in All &Opened Documents"), true);
+	_replaceAllOpen->setObjectName("replaceAllOpened");
 	_confirmAll = new QCheckBox(this);
 	_confirmAll->setObjectName("confirmReplaceAllOpen");
 	_confirmAll->setToolTip(NppUiLanguage::misc("confirm-replace-in-all-open-docs-tip", "Confirm \"Replace All in All Opened Documents\" action"));
@@ -560,6 +584,48 @@ inline void FindDialog::showProjects(unsigned panels, const QString &selectedTex
 	refreshProjectChecks();
 }
 
+// The confirmation dialogs of the original (replaceInFilesConfirmCheck,
+// replaceInProjectsConfirmCheck, replaceInOpenDocsConfirmCheck) factored out
+// so the interactive dialog and the macro playback show the very same box.
+inline bool findConfirmReplaceInFiles(QWidget *parent, const QString &folder, const QString &type)
+{
+	const auto message = NppUiLanguage::misc("replace-in-files-confirm-directory", "Are you sure you want to replace all occurrences in:")
+		+ "\n\n" + folder + "\n\n" + NppUiLanguage::misc("replace-in-files-confirm-filetype", "For file type:") + "\n\n" + type;
+	QMessageBox confirm(QMessageBox::Question, NppUiLanguage::misc("replace-in-files-confirm-title", "Are you sure?"),
+		message, QMessageBox::Ok | QMessageBox::Cancel, parent);
+	confirm.setObjectName("replaceInFilesConfirm");
+	confirm.setTextFormat(Qt::PlainText);
+	confirm.setDefaultButton(QMessageBox::Cancel);
+	confirm.setEscapeButton(QMessageBox::Cancel);
+	return confirm.exec() == QMessageBox::Ok;
+}
+
+inline bool findConfirmReplaceInProjects(QWidget *parent)
+{
+	QMessageBox confirm(QMessageBox::Question, NppUiLanguage::misc("replace-in-projects-confirm-title", "Are you sure?"),
+		NppUiLanguage::misc("replace-in-projects-confirm-message", "Do you want to replace all occurrences in all documents in the selected Project Panel(s)?"),
+		QMessageBox::Ok | QMessageBox::Cancel, parent);
+	confirm.setObjectName("replaceInProjectsConfirm");
+	confirm.setTextFormat(Qt::PlainText);
+	confirm.setDefaultButton(QMessageBox::Cancel);
+	confirm.setEscapeButton(QMessageBox::Cancel);
+	return confirm.exec() == QMessageBox::Ok;
+}
+
+inline bool findConfirmReplaceInOpenDocs(QWidget *parent)
+{
+	// The explicit box of the other confirmations: the static convenience form
+	// does not expose objectName and behaves differently as a window-modal sheet.
+	QMessageBox confirm(QMessageBox::Question, NppUiLanguage::misc("replace-in-open-docs-confirm-title", "Are you sure?"),
+		NppUiLanguage::misc("replace-in-open-docs-confirm-message", "Are you sure you want to replace all occurrences in all open documents?"),
+		QMessageBox::Ok | QMessageBox::Cancel, parent);
+	confirm.setObjectName("replaceInOpenDocsConfirm");
+	confirm.setTextFormat(Qt::PlainText);
+	confirm.setDefaultButton(QMessageBox::Cancel);
+	confirm.setEscapeButton(QMessageBox::Cancel);
+	return confirm.exec() == QMessageBox::Ok;
+}
+
 inline bool FindDialog::needsDefaultFilter(const QString &filters)
 {
 	// The filter parser splits on whitespace in the C locale.
@@ -572,6 +638,65 @@ inline void FindDialog::fileDirectoryChecked(bool valid)
 	_invalidFileDirectory = !valid;
 	if (valid && needsDefaultFilter(_filters->currentText()))
 		_filters->setEditText(QStringLiteral("*.*"));
+}
+
+inline void FindDialog::saveInMacroLike(int cmd, int opType, const QString &folder, const QString &type)
+{
+	if (!_macroRecord)
+		return;
+	// FR_OP_* of FindReplaceDlg.h.
+	constexpr int OpFind = 1, OpReplace = 2, OpFif = 4, OpGlobal = 8, OpFip = 16;
+	QVector<MacroStepRecord> steps;
+	const auto pushInt = [&steps](int message, int value) { steps.append({message, value, {}, false}); };
+	const auto pushStr = [&steps](int message, const QString &value) { steps.append({message, 0, value, true}); };
+	pushInt(IDC_FRCOMMAND_INIT, 0);
+	pushStr(IDFINDWHAT, _find->currentText());
+	int booleans = 0;
+	if (_wholeWord->isChecked())
+		booleans |= IDF_WHOLEWORD;
+	if (_matchCase->isChecked())
+		booleans |= IDF_MATCHCASE;
+	if (_dotNewline->isChecked())
+		booleans |= IDF_REDOTMATCHNL;
+	pushInt(IDNORMAL, searchMode() == Mode::Extended ? 1 : searchMode() == Mode::Regex ? 2 : 0);
+	if (opType & OpReplace)
+		pushStr(IDREPLACEWITH, _replacement->currentText());
+	if (opType & OpFif)
+	{
+		pushStr(IDD_FINDINFILES_DIR_COMBO, folder);
+		pushStr(IDD_FINDINFILES_FILTERS_COMBO, type);
+		if (_subfolders->isChecked())
+			booleans |= IDF_FINDINFILES_RECURSIVE_CHECK;
+		if (_hiddenFolders->isChecked())
+			booleans |= IDF_FINDINFILES_INHIDDENDIR_CHECK;
+	}
+	if (opType & OpFip)
+	{
+		pushStr(IDD_FINDINFILES_FILTERS_COMBO, type);
+		if (_projectChecks[0]->isChecked())
+			booleans |= IDF_FINDINFILES_PROJECT1_CHECK;
+		if (_projectChecks[1]->isChecked())
+			booleans |= IDF_FINDINFILES_PROJECT2_CHECK;
+		if (_projectChecks[2]->isChecked())
+			booleans |= IDF_FINDINFILES_PROJECT3_CHECK;
+	}
+	else if (!(opType & OpGlobal))
+	{
+		if (_inSelection->isChecked())
+			booleans |= IDF_IN_SELECTION_CHECK;
+		if (_wrap->isChecked())
+			booleans |= IDF_WRAP;
+		if (!_backwards->isChecked())
+			booleans |= IDF_WHICH_DIRECTION; // set means DIR_DOWN upstream
+	}
+	else if (opType == OpFind + OpGlobal)
+	{
+		if (_inSelection->isChecked())
+			booleans |= IDF_IN_SELECTION_CHECK;
+	}
+	pushInt(IDC_FRCOMMAND_BOOLEANS, booleans);
+	pushInt(IDC_FRCOMMAND_EXEC, cmd);
+	_macroRecord(steps);
 }
 
 inline void FindDialog::runFileSearch(bool replace)
@@ -599,15 +724,7 @@ inline void FindDialog::runFileSearch(bool replace)
 		if (replace)
 		{
 			const auto type = needsDefaultFilter(filters) ? QStringLiteral("*.*") : filters;
-			const auto message = NppUiLanguage::misc("replace-in-files-confirm-directory", "Are you sure you want to replace all occurrences in:")
-				+ "\n\n" + folder + "\n\n" + NppUiLanguage::misc("replace-in-files-confirm-filetype", "For file type:") + "\n\n" + type;
-			QMessageBox confirm(QMessageBox::Question, NppUiLanguage::misc("replace-in-files-confirm-title", "Are you sure?"),
-				message, QMessageBox::Ok | QMessageBox::Cancel, this);
-			confirm.setObjectName("replaceInFilesConfirm");
-			confirm.setTextFormat(Qt::PlainText);
-			confirm.setDefaultButton(QMessageBox::Cancel);
-			confirm.setEscapeButton(QMessageBox::Cancel);
-			if (confirm.exec() != QMessageBox::Ok)
+			if (!findConfirmReplaceInFiles(this, folder, type))
 				return;
 			_replacement->remember();
 		}
@@ -621,6 +738,8 @@ inline void FindDialog::runFileSearch(bool replace)
 			flags |= DotNewline;
 		_invalidFileDirectory = false;
 		const auto type = needsDefaultFilter(filters) ? QStringLiteral("*.*") : filters;
+		saveInMacroLike(replace ? IDD_FINDINFILES_REPLACEINFILES : IDD_FINDINFILES_FIND_BUTTON,
+			(replace ? 2 : 1) | 4, folder, filters); // FR_OP_REPLACE/FR_OP_FIND + FR_OP_FIF
 		setStatus(_fileSearch({pattern, replacement, type, QDir().absoluteFilePath(folder), mode, flags,
 			_subfolders->isChecked(), _hiddenFolders->isChecked(), replace}));
 		if (!_invalidFileDirectory)
@@ -654,14 +773,7 @@ inline void FindDialog::runProjectSearch(bool replace)
 	_filters->remember();
 	if (replace)
 	{
-		QMessageBox confirm(QMessageBox::Question, NppUiLanguage::misc("replace-in-projects-confirm-title", "Are you sure?"),
-			NppUiLanguage::misc("replace-in-projects-confirm-message", "Do you want to replace all occurrences in all documents in the selected Project Panel(s)?"),
-			QMessageBox::Ok | QMessageBox::Cancel, this);
-		confirm.setObjectName("replaceInProjectsConfirm");
-		confirm.setTextFormat(Qt::PlainText);
-		confirm.setDefaultButton(QMessageBox::Cancel);
-		confirm.setEscapeButton(QMessageBox::Cancel);
-		if (confirm.exec() != QMessageBox::Ok)
+		if (!findConfirmReplaceInProjects(this))
 			return;
 		_replacement->remember();
 	}
@@ -672,6 +784,8 @@ inline void FindDialog::runProjectSearch(bool replace)
 	if (mode == Mode::Regex && _dotNewline->isChecked())
 		flags |= DotNewline;
 	const auto type = needsDefaultFilter(filters) ? QStringLiteral("*.*") : filters;
+	saveInMacroLike(replace ? IDD_FINDINFILES_REPLACEINPROJECTS : IDD_FINDINFILES_FINDINPROJECTS,
+		(replace ? 2 : 1) | 16, {}, filters); // FR_OP_REPLACE/FR_OP_FIND + FR_OP_FIP
 	setStatus(_fileSearch({pattern, replacement, type, {}, mode, flags, true, true, replace, true, panels}));
 }
 
@@ -1003,10 +1117,7 @@ inline void FindDialog::findSelection(const QString &pattern, bool backwards, bo
 inline void FindDialog::run(Action action, Query query)
 {
 	const auto pattern = query == Query::Last ? _lastSearch : _find->currentText();
-	if (action == Action::ReplaceAllOpen && _confirmAll->isChecked()
-		&& QMessageBox::question(this, NppUiLanguage::misc("replace-in-open-docs-confirm-title", "Are you sure?"),
-			NppUiLanguage::misc("replace-in-open-docs-confirm-message", "Are you sure you want to replace all occurrences in all open documents?"),
-			QMessageBox::Ok | QMessageBox::Cancel, QMessageBox::Cancel) != QMessageBox::Ok)
+	if (action == Action::ReplaceAllOpen && _confirmAll->isChecked() && !findConfirmReplaceInOpenDocs(this))
 		return;
 	const auto replacement = _replacement->currentText();
 	const bool usesPattern = action != Action::ClearMarks && action != Action::CopyMarked;
@@ -1054,6 +1165,12 @@ inline void FindDialog::run(Action action, Query query)
 		if (_inSelection->isChecked() && _inSelection->isEnabled())
 			flags |= InSelection;
 	}
+	if (action == Action::FindAllCurrent)
+		saveInMacroLike(IDC_FINDALL_CURRENTFILE, 1 | 8); // FR_OP_FIND + FR_OP_GLOBAL
+	else if (action == Action::FindAllOpen)
+		saveInMacroLike(IDC_FINDALL_OPENEDFILES, 1 | 8);
+	else if (action == Action::ReplaceAllOpen)
+		saveInMacroLike(IDC_REPLACE_OPENEDFILES, 2 | 8); // FR_OP_REPLACE + FR_OP_GLOBAL
 	QString hint;
 	bool markSucceeded = false;
 	const auto message = _handler(action, mode, flags, pattern, replacement, hint, markSucceeded);

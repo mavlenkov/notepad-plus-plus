@@ -1036,6 +1036,10 @@ private:
 		const std::shared_ptr<std::atomic_bool> &cancelled);
 	QString findFiles(const FindDialog::FileRequest &request);
 	QString replaceFiles(const FindDialog::FileRequest &request);
+	// replaceAllInOpenedDocs of the original: every writable open document
+	// gets its own ReplaceAll pass — the search engine wraps each document in
+	// its own undo action, so the replacement can be undone per tab.
+	QString replaceAllInOpenedDocs(const QByteArray &needle, const QByteArray &insert, unsigned mode, unsigned flags, intptr_t *countOut);
 	QList<ProjectPanel::FileEntry> projectFiles(unsigned panels) const;
 	bool isWorkspaceFile(const QString &path) const;
 	bool saveReplacedFile(ScintillaEditBase &editor, DocumentPage *page, const QString &path, DocumentInfo &info,
@@ -3292,10 +3296,16 @@ void PreviewWindow::execSavedMacroCommand(const NppMacro::Step &step, NppMacro::
 		case 1702: // IDC_FRCOMMAND_BOOLEANS
 			snr.booleans = static_cast<unsigned>(step.lParam);
 			return;
+		case 1652: // IDD_FINDINFILES_FILTERS_COMBO — the file-type masks
+			snr.filters = step.sParam;
+			return;
+		case 1653: // IDD_FINDINFILES_DIR_COMBO — the directory of a file scan
+			snr.directory = step.sParam;
+			return;
 		case 1701: // IDC_FRCOMMAND_EXEC — the command is in the numeric payload
 			break;
 		default:
-			return; // directory/filter/project fields of file operations: unused here
+			return;
 	}
 	auto *page = currentDocument();
 	if (!page)
@@ -3347,6 +3357,76 @@ void PreviewWindow::execSavedMacroCommand(const NppMacro::Step &step, NppMacro::
 	if (command == 1633) // IDC_CLEAR_ALL — the interactive clearing path
 	{
 		NppMark::clear(*page, inSelection != 0, bookmarkLine != 0);
+		return;
+	}
+	// The multi-document and file-scan commands of execSavedCommand of the
+	// original (FindReplaceDlg.cpp:4760-4804). They run through the very same
+	// interactive implementations of the port, including their confirmations.
+	if (command == 1636 || command == 1641) // IDC_FINDALL_OPENEDFILES / IDC_FINDALL_CURRENTFILE
+	{
+		unsigned findFlags = flags;
+		if (!(inSelection && command == 1641))
+			findFlags &= ~FindDialog::InSelection;
+		findAll(snr.find, mode, findFlags, command == 1636);
+		return;
+	}
+	if (command == 1635) // IDC_REPLACE_OPENEDFILES — gated by the same setting as the dialog checkbox
+	{
+		if (_preferences.value("Search/ConfirmReplaceAllOpen", true).toBool() && !findConfirmReplaceInOpenDocs(this))
+			return;
+		intptr_t replaced = 0;
+		auto message = replaceAllInOpenedDocs(snr.find, snr.replace, mode, flags, &replaced);
+		message.replace(QStringLiteral("$INT_REPLACE$"), QString::number(replaced));
+		if (!message.isEmpty())
+			statusBar()->showMessage(message, 3000);
+		return;
+	}
+	if (command == 1656 || command == 1660 || command == 1665 || command == 1666)
+	{
+		// IDD_FINDINFILES_FIND_BUTTON / REPLACEINFILES / REPLACEINPROJECTS /
+		// FINDINPROJECTS: the file-scan operations. The recorded directory,
+		// filters, recursion, hidden-folder and panel bits of the saved
+		// environment select the scope, exactly like execSavedCommand reading
+		// them back into _env.
+		const bool project = command == 1665 || command == 1666;
+		const bool replace = command == 1660 || command == 1665;
+		const QString folder = QString::fromUtf8(snr.directory);
+		const QString type = QString::fromUtf8(snr.filters);
+		if (replace)
+		{
+			const bool confirmed = project ? findConfirmReplaceInProjects(this)
+				: findConfirmReplaceInFiles(this, folder, type.isEmpty() ? QStringLiteral("*.*") : type);
+			if (!confirmed)
+				return;
+		}
+		FindDialog::FileRequest request;
+		request.pattern = QString::fromUtf8(snr.find);
+		request.replacement = QString::fromUtf8(snr.replace);
+		request.filters = type;
+		request.directory = folder.isEmpty() ? folder : QDir().absoluteFilePath(folder);
+		request.mode = static_cast<FindDialog::Mode>(mode);
+		request.flags = flags;
+		request.recursive = (snr.booleans & 32) != 0;  // IDF_FINDINFILES_RECURSIVE_CHECK
+		request.hidden = (snr.booleans & 64) != 0;     // IDF_FINDINFILES_INHIDDENDIR_CHECK
+		request.replace = replace;
+		request.project = project;
+		if (project)
+		{
+			// The panel bits share their numeric values with the
+			// in-selection/wrap/direction bits of the in-document operations —
+			// the command selects the reading, like in the original.
+			if (snr.booleans & 128)
+				request.panels |= 1; // IDF_FINDINFILES_PROJECT1_CHECK
+			if (snr.booleans & 256)
+				request.panels |= 2; // IDF_FINDINFILES_PROJECT2_CHECK
+			if (snr.booleans & 512)
+				request.panels |= 4; // IDF_FINDINFILES_PROJECT3_CHECK
+			request.recursive = true;
+			request.hidden = true;
+		}
+		const auto message = replace ? replaceFiles(request) : findFiles(request);
+		if (!message.isEmpty())
+			statusBar()->showMessage(message, 3000);
 		return;
 	}
 	unsigned action;
@@ -7493,6 +7573,28 @@ QString textForFind(ScintillaEditBase &editor, bool limitToFindField)
 	return QString::fromUtf8(text.constData(), size);
 }
 
+QString PreviewWindow::replaceAllInOpenedDocs(const QByteArray &needle, const QByteArray &insert, unsigned mode, unsigned flags, intptr_t *countOut)
+{
+	intptr_t count = 0;
+	const auto whole = (flags | FindDialog::Wrap) & ~FindDialog::InSelection;
+	for (auto *page : uniqueDocuments())
+	{
+		if (page->send(SCI_GETREADONLY))
+			continue;
+		intptr_t replaced = 0;
+		const auto result = _search(page, static_cast<unsigned>(FindDialog::Action::ReplaceAll),
+			mode, whole, needle.constData(), insert.constData(), &replaced);
+		if (replaced < 0)
+		{
+			*countOut = count;
+			return NppSearchMessages::text(result);
+		}
+		count += replaced;
+	}
+	*countOut = count;
+	return NppUiLanguage::misc(count == 1 ? "find-status-replaceinopenedfiles-1-replaced" : "find-status-replaceinopenedfiles-nb-replaced");
+}
+
 QString PreviewWindow::findAll(const QByteArray &needle, unsigned mode, unsigned flags, bool allDocuments)
 {
 	_results->beginSearch(QString::fromUtf8(needle));
@@ -7826,7 +7928,7 @@ QString PreviewWindow::replaceFiles(const FindDialog::FileRequest &request)
 		};
 		if (approved.isEmpty())
 		{
-			recordFailure(path, NppUiLanguage::port("file.changed-during-save"));
+				recordFailure(path, NppUiLanguage::port("file.changed-during-save"));
 			abandon();
 			continue;
 		}
@@ -8044,23 +8146,9 @@ void PreviewWindow::addSearchMenu()
 		}
 		else if (action == FindDialog::Action::ReplaceAllOpen)
 		{
-			const auto whole = (flags | FindDialog::Wrap) & ~FindDialog::InSelection;
-			for (auto *page : uniqueDocuments())
-			{
-				if (page->send(SCI_GETREADONLY))
-					continue;
-				intptr_t replaced = 0;
-				const auto result = _search(page, static_cast<unsigned>(FindDialog::Action::ReplaceAll),
-					static_cast<unsigned>(mode), whole, needle.constData(), insert.constData(), &replaced);
-				if (replaced < 0)
-				{
-					message = NppSearchMessages::text(result);
-					break;
-				}
-				count += replaced;
-			}
-			if (message.isEmpty())
-				message = NppUiLanguage::misc(count == 1 ? "find-status-replaceinopenedfiles-1-replaced" : "find-status-replaceinopenedfiles-nb-replaced");
+			intptr_t replaced = 0;
+			message = replaceAllInOpenedDocs(needle, insert, static_cast<unsigned>(mode), flags, &replaced);
+			count = replaced;
 		}
 		else
 		{
@@ -8083,6 +8171,27 @@ void PreviewWindow::addSearchMenu()
 			editor->setFocus();
 	}, selectedCharacters, &_preferences);
 	_findDialog = dialog;
+	// saveInMacro of the original lives in the dialog: it hands over the
+	// exact step sequence of a file/project/global operation — after the
+	// user's confirmation, before execution. Steps land in the recording only
+	// while it is active, mirroring isMacroRecording of the original.
+	dialog->setMacroRecording([this](const QVector<FindDialog::MacroStepRecord> &records) {
+		if (!_recordingMacro)
+			return;
+		for (const auto &record : records)
+		{
+			NppMacro::Step step;
+			step.type = 3;
+			step.message = record.message;
+			step.lParam = record.numeric;
+			if (record.isText)
+			{
+				step.lParam = 0;
+				step.sParam = record.text.toUtf8();
+			}
+			_macro.append(step);
+		}
+	});
 	dialog->setFileSearch([this](const FindDialog::FileRequest &request) { return request.replace ? replaceFiles(request) : findFiles(request); }, [this] {
 		const auto *page = currentDocument();
 		if (!page || page->doc->source != Source::File || !QFileInfo(page->doc->path).isFile())

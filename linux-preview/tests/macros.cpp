@@ -1,12 +1,32 @@
 // Live-editor checks of macro recording, playback, repetition and the
 // shortcuts.xml compatibility of named macros.
+#include <execinfo.h>
+#include <functional>
+#include <signal.h>
+#include <unistd.h>
+static void crashTrace(int sig)
+{
+	void *frames[48];
+	const int n = backtrace(frames, 48);
+	backtrace_symbols_fd(frames, n, STDERR_FILENO);
+	(void)sig;
+	::_exit(128 + sig);
+}
+static void installCrashTrace()
+{
+	::signal(SIGABRT, crashTrace);
+	::signal(SIGSEGV, crashTrace);
+}
+
 #include "menuCmdID.h"
+#include "../project-panel.h"
 #include "ScintillaEditBase.h"
 
 #include <QAction>
 #include <QApplication>
 #include <QCryptographicHash>
 #include <QFile>
+#include <QFileDialog>
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QMessageBox>
@@ -20,8 +40,15 @@
 #include <QMenu>
 #include <QSettings>
 #include <QTabWidget>
+#include <QTabBar>
+#include <QTreeWidget>
+#include <QDockWidget>
 #include <QTest>
 #include <QTimer>
+#include <QCheckBox>
+#include <QComboBox>
+#include <QDir>
+#include <QTreeView>
 #include <cstdio>
 #include <csignal>
 #include <sys/resource.h>
@@ -128,10 +155,15 @@ void driveSaveSequence(const QString &name)
 				return;
 			}
 		}
-		// A plain warning box without a line edit: dismiss it.
+		// A plain warning box without a line edit: dismiss it — but only as
+		// part of the save sequence (after the name accept). Stray dialogs of
+		// later stages must never be swallowed by this driver.
+		if (*state != 1)
+			return;
 		for (auto *button : dialog->findChildren<QAbstractButton *>())
 			if (button->isVisible())
 			{
+				std::fprintf(stderr, "SAVE-DRIVER-DISMISS title=%s\n", dialog->windowTitle().toUtf8().constData());
 				button->click();
 				return;
 			}
@@ -173,6 +205,183 @@ void writeShortcuts(const QByteArray &bytes)
 	settings.setValue(QStringLiteral("run/shortcutsTrustedHash"),
 		QString::fromLatin1(QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex()));
 	settings.sync();
+}
+
+// ---- File-operation macro fixtures -------------------------------------
+// All artificial documents of this probe live in the private macroscan tree
+// of the scratch directory — never anywhere else.
+
+QString scanRoot() { return QDir::current().absoluteFilePath(QStringLiteral("macroscan")); }
+
+const QByteArray closedBytes = QByteArray("\xef\xbb\xbf") + QString::fromUtf8("метка один\r\n").toUtf8()
+	+ QByteArray("\0\0", 2) + QString::fromUtf8("метка два\r\nконец\r\n").toUtf8();
+const QByteArray openBytes = QString::fromUtf8("метка открытая\r\n").toUtf8();
+
+void writeFile(const QString &relative, const QByteArray &bytes)
+{
+	const QString path = scanRoot() + u'/' + relative;
+	QDir().mkpath(QFileInfo(path).absolutePath());
+	QFile file(path);
+	if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate))
+		qFatal("fixture %s not writable", qPrintable(path));
+	if (file.write(bytes) != bytes.size())
+		qFatal("fixture %s short write", qPrintable(path));
+	file.close();
+}
+
+QByteArray readFile(const QString &relative)
+{
+	QFile file(scanRoot() + u'/' + relative);
+	if (!file.open(QIODevice::ReadOnly))
+		qFatal("fixture %s unreadable", qPrintable(relative));
+	return file.readAll();
+}
+
+void writeScanFixtures(bool includeOpen = true)
+{
+	writeFile(QStringLiteral("закрытый.txt"), closedBytes);
+	if (includeOpen)
+		writeFile(QStringLiteral("открытый.txt"), openBytes);
+	writeFile(QStringLiteral("исключён.log"), QString::fromUtf8("метка лог\r\n").toUtf8());
+	writeFile(QStringLiteral("подпапка/вложенный.txt"), QString::fromUtf8("метка вложенная\n").toUtf8());
+	writeFile(QStringLiteral(".скрытая/тайный.txt"), QString::fromUtf8("метка тайная\n").toUtf8());
+}
+
+// The confirmation boxes of file/project/open-document replacements are
+// modal; a repeating timer answers them. accept picks OK, otherwise Cancel —
+// the safe default upstream. The driver retires once the modal sequence ends.
+// One-shot confirmation answerers, rescheduling themselves until the modal
+// appears: they fire inside the nested exec() loop of the dialog itself, so
+// no persistent state can leak into a later stage. The sequence of the
+// notepad++ dialogs is driven exactly like the interactive user would.
+void answerConfirmRound(bool accept, bool dismissErrors, int rounds, std::function<void()> beforeAnswer)
+{
+	QTimer::singleShot(rounds ? 5 : 0, [accept, dismissErrors, rounds, beforeAnswer = std::move(beforeAnswer)]() mutable {
+		auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+		if (!box)
+		{
+			if (rounds < 1400)
+				answerConfirmRound(accept, dismissErrors, rounds + 1, std::move(beforeAnswer));
+			return;
+		}
+		const bool choice = box->button(QMessageBox::Ok) && box->button(QMessageBox::Cancel);
+		if (!choice)
+		{
+			// The batch failure report: a plain warning the interactive user
+			// dismisses before continuing.
+			if (dismissErrors && box->button(QMessageBox::Ok))
+			{
+				std::fprintf(stderr, "ERROR-BOX title=%s text=%s\n",
+					box->windowTitle().toUtf8().constData(), box->text().toUtf8().left(160).constData());
+				box->button(QMessageBox::Ok)->click();
+			}
+			return;
+		}
+		if (beforeAnswer)
+		{
+			const auto hook = std::move(beforeAnswer);
+			beforeAnswer = nullptr;
+			hook();
+		}
+		if (auto *button = box->button(accept ? QMessageBox::Ok : QMessageBox::Cancel))
+		{
+			std::fprintf(stderr, "CONFIRM-ANSWER %s\n", accept ? "ok" : "cancel");
+			button->click();
+		}
+		if (dismissErrors)
+			answerConfirmRound(accept, true, rounds + 1, {});
+	});
+}
+
+void driveConfirm(bool accept, const std::function<void()> &beforeAnswer = {}, bool dismissErrors = false)
+{
+	answerConfirmRound(accept, dismissErrors, 0, beforeAnswer);
+}
+
+// Closes every tab holding an artificial scan fixture; they are never dirty
+// at the points the probe calls this, so closing is silent.
+void closeScanTabs(Editor &e)
+{
+	auto *tabs = e.window.findChild<QTabWidget *>(QStringLiteral("mainDocumentTabs"));
+	for (;;)
+	{
+		int found = -1;
+		for (int i = 0; i < tabs->count(); ++i)
+		{
+			const QString title = tabs->tabText(i);
+			if (title.contains(QStringLiteral("закрытый")) || title.contains(QStringLiteral("открытый"))
+				|| title.contains(QStringLiteral("вложенный")) || title.contains(QStringLiteral("тайный"))
+				|| title.contains(QStringLiteral("исключён")) || title.contains(QStringLiteral("проектный"))
+				|| title.contains(QStringLiteral("чужой")))
+			{
+				found = i;
+				break;
+			}
+		}
+		if (found < 0)
+			break;
+		tabs->setCurrentIndex(found);
+		QCoreApplication::processEvents();
+		e.run(IDM_FILE_CLOSE);
+		for (int i = 0; i < 20; ++i)
+			QCoreApplication::processEvents();
+	}
+}
+
+// Opens one artificial fixture through the real Open file dialog.
+void openScanFile(Editor &e, const QString &relative)
+{
+	const QString path = scanRoot() + u'/' + relative;
+	QTimer::singleShot(0, [path] {
+		auto *dialog = qobject_cast<QFileDialog *>(QApplication::activeModalWidget());
+		if (!dialog)
+			return;
+		if (auto *name = dialog->findChild<QLineEdit *>(QStringLiteral("fileNameEdit")))
+		{
+			name->setText(path);
+			QMetaObject::invokeMethod(dialog, "accept", Qt::DirectConnection);
+		}
+	});
+	e.run(IDM_FILE_OPEN);
+	for (int i = 0; i < 40; ++i)
+		QCoreApplication::processEvents();
+	auto *tabs = e.window.findChild<QTabWidget *>(QStringLiteral("mainDocumentTabs"));
+	check(tabs->currentWidget() && tabs->tabText(tabs->currentIndex()).contains(QFileInfo(relative).baseName().left(6)),
+		"fixture opened as the current tab");
+}
+
+QDialog *visibleFindDialog()
+{
+	for (auto *top : QApplication::topLevelWidgets())
+		if (auto *dialog = qobject_cast<QDialog *>(top); dialog && dialog->isVisible() && dialog->objectName() == QStringLiteral("findDialog"))
+			return dialog;
+	return nullptr;
+}
+
+template <typename T>
+T *control(QWidget *owner, const char *name)
+{
+	auto *item = owner->findChild<T *>(QString::fromLatin1(name));
+	if (!item)
+		qFatal("macros: missing control %s", name);
+	return item;
+}
+
+void pumpScan()
+{
+	for (int i = 0; i < 600; ++i)
+	{
+		QCoreApplication::processEvents();
+		QTest::qWait(2);
+		if (!QApplication::activeModalWidget())
+		{
+			// The progress dialog may open and close inside the scan; wait for
+			// a quiet scan-results state by simply pumping some more.
+			break;
+		}
+	}
+	for (int i = 0; i < 120; ++i)
+		QCoreApplication::processEvents();
 }
 
 // Records a small macro through real key events, then replays it in the same
@@ -533,6 +742,548 @@ void repetition(Editor &e)
 	if (!dirBlock.contains("lParam=\"768\"") && !dirBlock.contains("lParam=\"512\""))
 		qFatal("direction-down bit missing in recorded flags: %s", dirBlock.left(800).constData());
 	std::puts("PASS count recording and direction-bit semantics");
+	fflush(stdout);
+}
+
+// File-operation macros of type 3: find-in-files, replace-in-files,
+// replace-in-all-opened, find-all scopes and project-panel scans — recorded
+// through the real dialog and replayed through the saved environment, on
+// artificial documents inside the private macroscan tree only.
+void fileOperations(Editor &e)
+{
+	writeScanFixtures();
+	const QString folder = scanRoot();
+	const auto needle = QString::fromUtf8("метка");
+	const auto insert = QString::fromUtf8("итог");
+
+	// ---- 1. Live recording of Find in Files through the real dialog. ----
+	e.run(IDM_MACRO_STARTRECORDINGMACRO);
+	e.run(IDM_SEARCH_FINDINFILES);
+	for (int i = 0; i < 80; ++i)
+		QCoreApplication::processEvents();
+	auto *filesDialog = visibleFindDialog();
+	check(filesDialog, "find-in-files dialog open for recording");
+	control<QComboBox>(filesDialog, "findWhat")->setEditText(needle);
+	control<QComboBox>(filesDialog, "findDirectory")->setEditText(folder);
+	control<QComboBox>(filesDialog, "findFilters")->setEditText(QStringLiteral("*.txt"));
+	control<QCheckBox>(filesDialog, "findSubfolders")->setChecked(true);
+	control<QCheckBox>(filesDialog, "findHiddenFolders")->setChecked(true);
+	control<QPushButton>(filesDialog, "findFilesAll")->click();
+	pumpScan();
+	filesDialog->close();
+	for (int i = 0; i < 30; ++i)
+		QCoreApplication::processEvents();
+	e.run(IDM_MACRO_STOPRECORDINGMACRO);
+	// The scan ran live: the results panel lists hits in the filtered files —
+	// recursive and hidden included, the .log file excluded.
+	auto *resultsDock = e.window.findChild<QWidget *>(QStringLiteral("searchResults"));
+	check(resultsDock && resultsDock->isVisible(), "live find-in-files shows the results panel");
+	auto *resultsTree = resultsDock->findChild<QTreeView *>();
+	check(resultsTree, "results tree present");
+	auto *model = resultsTree->model();
+	check(model && model->rowCount() > 0, "live scan produced a result group");
+	QStringList hitFiles;
+	for (int f = 0; f < model->rowCount(model->index(0, 0)); ++f)
+		hitFiles << model->data(model->index(f, 0, model->index(0, 0))).toString();
+	const auto joined = hitFiles.join(u'|');
+	check(joined.contains(QString::fromUtf8("закрытый.txt")), "scan covers the closed file");
+	check(joined.contains(QString::fromUtf8("вложенный.txt")), "recursion reaches the subfolder");
+	check(joined.contains(QString::fromUtf8("тайный.txt")), "hidden folder inclusion bit works live");
+	check(!joined.contains(QString::fromUtf8("исключён.log")), "the .log file stays excluded by the *.txt filter");
+
+	// Persist and inspect the recorded serialization: 1653 directory, 1652
+	// filters, recursion/hidden bits and the 1656 exec of the original.
+	driveSaveSequence(QStringLiteral("fif-scan"));
+	e.run(IDM_MACRO_SAVECURRENTMACRO);
+	pumpEvents();
+	{
+		const QByteArray xml = readShortcuts();
+		const int at = xml.indexOf("fif-scan");
+		if (at < 0)
+			qFatal("fif-scan missing in xml");
+		const QByteArray block = xml.mid(at, 2400);
+		if (!block.contains("message=\"1653\"") || !block.contains("message=\"1652\""))
+			qFatal("directory/filters steps missing in fif recording: %s", block.left(1200).constData());
+		if (!block.contains("lParam=\"1656\""))
+			qFatal("find-in-files exec 1656 missing: %s", block.left(1200).constData());
+		if (!block.contains("sParam=\"" + QString::fromUtf8("метка").toUtf8() + "\""))
+			qFatal("1601 sParam missing in fif recording: %s", block.left(1200).constData());
+		// recursive 32 + hidden 64 in the booleans payload of 1702.
+		if (!block.contains("lParam=\"96\"") && !block.contains("lParam=\"352\"") && !block.contains("lParam=\"864\""))
+			qFatal("recursive/hidden bits missing in fif booleans: %s", block.left(1200).constData());
+	}
+	std::puts("PASS find-in-files live recording and serialization");
+	fflush(stdout);
+
+	// ---- 2. Playback of the recorded scan: results refresh, the jump path
+	// opens the hit file in a tab and selects the match. ----
+	e.run(IDM_MACRO_PLAYBACKRECORDEDMACRO);
+	pumpScan();
+	check(model->rowCount() > 0, "playback of the scan refreshed the results panel");
+	// The jump path of the panel: the Go to Next Found command of the Search
+	// menu lands on hits through the very same visit() of the results tree —
+	// the opened file becomes the current document with the match selected.
+	auto *tabs = e.window.findChild<QTabWidget *>(QStringLiteral("mainDocumentTabs"));
+	check(tabs, "main tabs present");
+	bool landed = false;
+	QByteArray content;
+	ScintillaEditBase *current = nullptr;
+	for (int hops = 0; hops < 40 && !landed; ++hops)
+	{
+		e.run(IDM_SEARCH_GOTONEXTFOUND);
+		for (int i = 0; i < 60; ++i)
+			QCoreApplication::processEvents();
+		current = qobject_cast<ScintillaEditBase *>(tabs->currentWidget());
+		if (!current)
+			continue;
+		content = {reinterpret_cast<const char *>(current->send(SCI_GETCHARACTERPOINTER)), current->send(SCI_GETLENGTH)};
+		if (content == openBytes)
+			landed = true;
+	}
+	if (!landed)
+	{
+		QStringList names;
+		for (int i = 0; i < tabs->count(); ++i)
+			names << tabs->tabText(i);
+		qFatal("jump never landed in the open fixture; tabs: %s", qPrintable(names.join(u'|')));
+	}
+	{
+		const sptr_t selStart = current->send(SCI_GETSELECTIONSTART), selEnd = current->send(SCI_GETSELECTIONEND);
+		check(selEnd > selStart && content.mid(selStart, selEnd - selStart) == needle.toUtf8(),
+			"jump selects the matched text in the opened file");
+	}
+	std::puts("PASS find-in-files playback, results and jump path");
+	fflush(stdout);
+
+	// ---- 3. Live recording of Replace in Files through the real dialog.
+	// Sequencing matters: fixtures are written BEFORE any scan file is open
+	// in a tab, exactly like a user editing files nobody else touches. The
+	// open buffer is then dirtied with an unsaved draft — the batch must use
+	// the buffer and save it wholesale, draft included. ----
+	closeScanTabs(e);
+	writeScanFixtures();
+	openScanFile(e, QStringLiteral("открытый.txt"));
+	auto *tabs3 = e.window.findChild<QTabWidget *>(QStringLiteral("mainDocumentTabs"));
+	auto *openTab = qobject_cast<ScintillaEditBase *>(tabs3->currentWidget());
+	check(openTab, "open fixture tab present");
+	const QByteArray dirtyExtra = QString::fromUtf8("черновик метка\r\n").toUtf8();
+	const QByteArray dirtyBuffer = openBytes + dirtyExtra;
+	auto dirtyOpen = [&] {
+		// Restore through the editor like a user would: type the original
+		// content back, save through the real command so the disk revision is
+		// the app's own, then type the draft without saving.
+		openTab->send(SCI_SETUNDOCOLLECTION, 0);
+		openTab->send(SCI_CLEARALL);
+		openTab->send(SCI_SETUNDOCOLLECTION, 1);
+		// The insertion is collected so the document really counts as modified
+		// against its savepoint — with collection off Scintilla never raises it.
+		openTab->sends(SCI_ADDTEXT, openBytes.size(), openBytes.constData());
+		tabs3->setCurrentWidget(openTab);
+		QCoreApplication::processEvents();
+		e.run(IDM_FILE_SAVE);
+		for (int i = 0; i < 20; ++i)
+			QCoreApplication::processEvents();
+		const QByteArray onDisk = readFile(QStringLiteral("открытый.txt"));
+		if (onDisk != openBytes)
+			qFatal("open fixture restored through a real save: got %lld bytes [%s] want %lld",
+				static_cast<long long>(onDisk.size()), onDisk.toHex().left(120).constData(),
+				static_cast<long long>(openBytes.size()));
+		openTab->send(SCI_SETSEL, openTab->send(SCI_GETLENGTH), openTab->send(SCI_GETLENGTH));
+		openTab->sends(SCI_REPLACESEL, 0, dirtyExtra.constData());
+		check(openTab->send(SCI_GETMODIFY), "open fixture buffer dirty with an unsaved draft");
+	};
+	dirtyOpen();
+	e.run(IDM_MACRO_STARTRECORDINGMACRO);
+	e.run(IDM_SEARCH_FINDINFILES);
+	for (int i = 0; i < 80; ++i)
+		QCoreApplication::processEvents();
+	auto *replaceDialog = visibleFindDialog();
+	check(replaceDialog, "dialog open for replace-in-files recording");
+	control<QComboBox>(replaceDialog, "findWhat")->setEditText(needle);
+	control<QComboBox>(replaceDialog, "replaceWith")->setEditText(insert);
+	control<QComboBox>(replaceDialog, "findDirectory")->setEditText(folder);
+	control<QComboBox>(replaceDialog, "findFilters")->setEditText(QStringLiteral("*.txt"));
+	control<QCheckBox>(replaceDialog, "findSubfolders")->setChecked(true);
+	control<QCheckBox>(replaceDialog, "findHiddenFolders")->setChecked(true);
+	driveConfirm(true);
+	control<QPushButton>(replaceDialog, "replaceInFiles")->click();
+	pumpScan();
+	replaceDialog->close();
+	for (int i = 0; i < 30; ++i)
+		QCoreApplication::processEvents();
+	e.run(IDM_MACRO_STOPRECORDINGMACRO);
+	// The live interactive run is itself the reference behavior: exact bytes.
+	auto expectedBuffer = dirtyBuffer;
+	expectedBuffer.replace("метка", insert.toUtf8());
+	auto expectedClosed = closedBytes;
+	expectedClosed.replace("метка", insert.toUtf8());
+	{
+		const QByteArray buffer {reinterpret_cast<const char *>(openTab->send(SCI_GETCHARACTERPOINTER)), openTab->send(SCI_GETLENGTH)};
+		check(buffer == expectedBuffer, "live run replaces in the dirty buffer");
+		check(readFile(QStringLiteral("открытый.txt")) == expectedBuffer, "live run saves the buffer including the unsaved draft");
+		check(!openTab->send(SCI_GETMODIFY), "live run leaves the open buffer saved");
+		check(readFile(QStringLiteral("закрытый.txt")) == expectedClosed, "live run rewrote the closed fixture byte-exact");
+		check(!readFile(QStringLiteral("исключён.log")).contains("итог"), "live run honors the filter exclusion");
+	}
+	driveSaveSequence(QStringLiteral("rif-scan"));
+	e.run(IDM_MACRO_SAVECURRENTMACRO);
+	pumpEvents();
+	{
+		const QByteArray xml = readShortcuts();
+		const int at = xml.indexOf("rif-scan");
+		if (at < 0)
+			qFatal("rif-scan missing in xml");
+		const QByteArray block = xml.mid(at, 2600);
+		if (!block.contains("lParam=\"1660\""))
+			qFatal("replace-in-files exec 1660 missing: %s", block.left(1400).constData());
+		if (!block.contains("message=\"1653\"") || !block.contains("message=\"1652\""))
+			qFatal("directory/filters steps missing in rif recording: %s", block.left(1400).constData());
+		if (!block.contains("sParam=\"" + insert.toUtf8() + "\""))
+			qFatal("replace string missing in rif recording: %s", block.left(1400).constData());
+	}
+	std::puts("PASS replace-in-files live recording and serialization");
+	fflush(stdout);
+
+	// ---- 4. Playback with Cancel: nothing changes anywhere. ----
+	// The open fixture is never rewritten externally while its tab is open —
+	// that would be a genuine external modification the port is obliged to
+	// protect against; only the closed fixtures reset here.
+	writeScanFixtures(false);
+	dirtyOpen();
+	driveConfirm(false);
+	e.run(IDM_MACRO_PLAYBACKRECORDEDMACRO);
+	pumpScan();
+	check(readFile(QStringLiteral("закрытый.txt")) == closedBytes, "cancelled playback leaves the closed file byte-exact");
+	check(readFile(QStringLiteral("открытый.txt")) == openBytes, "cancelled playback leaves the open file on disk byte-exact");
+	check(readFile(QStringLiteral("подпапка/вложенный.txt")).contains("метка"), "cancelled playback leaves the nested file untouched");
+	{
+		const QByteArray buffer {reinterpret_cast<const char *>(openTab->send(SCI_GETCHARACTERPOINTER)), openTab->send(SCI_GETLENGTH)};
+		check(buffer == dirtyBuffer && openTab->send(SCI_GETMODIFY), "cancelled playback leaves the dirty buffer untouched");
+	}
+	std::puts("PASS replace-in-files playback cancel safety");
+	fflush(stdout);
+
+	// ---- 5. Playback with OK: exact bytes everywhere. ----
+	driveConfirm(true);
+	e.run(IDM_MACRO_PLAYBACKRECORDEDMACRO);
+	pumpScan();
+	{
+		const QByteArray closedNow = readFile(QStringLiteral("закрытый.txt"));
+		if (closedNow != expectedClosed)
+			qFatal("closed file bytes: got [%s] want [%s]", closedNow.toHex().constData(), expectedClosed.toHex().constData());
+	}
+	check(!readFile(QStringLiteral("исключён.log")).contains("итог"), "excluded .log file untouched by playback");
+	check(readFile(QStringLiteral("подпапка/вложенный.txt")).contains("итог"), "nested file replaced by playback");
+	check(readFile(QStringLiteral(".скрытая/тайный.txt")).contains("итог"), "hidden-folder file replaced by playback");
+	{
+		const QByteArray buffer {reinterpret_cast<const char *>(openTab->send(SCI_GETCHARACTERPOINTER)), openTab->send(SCI_GETLENGTH)};
+		if (buffer != expectedBuffer)
+			qFatal("open buffer after playback: got [%s] want [%s]", buffer.toHex().left(300).constData(), expectedBuffer.toHex().left(300).constData());
+		check(readFile(QStringLiteral("открытый.txt")) == expectedBuffer, "disk file includes the unsaved draft like Notepad++");
+		check(!openTab->send(SCI_GETMODIFY), "open buffer is saved by the batch replacement");
+		check(openTab->send(SCI_CANUNDO), "batch replacement undoable in the open tab");
+		openTab->send(SCI_UNDO);
+		const QByteArray reverted {reinterpret_cast<const char *>(openTab->send(SCI_GETCHARACTERPOINTER)), openTab->send(SCI_GETLENGTH)};
+		check(reverted == dirtyBuffer && openTab->send(SCI_GETMODIFY), "undo restores the pre-replacement dirty buffer");
+		openTab->send(SCI_REDO);
+	}
+	std::puts("PASS replace-in-files playback exact bytes, BOM/CRLF/NUL, exclusion and undo");
+	fflush(stdout);
+
+	// ---- 6. External modification of the open file behind the confirmation.
+	// The scan must refuse to overwrite it, report the failure, and leave both
+	// the external bytes on disk and the buffer content intact; the remaining
+	// files are still replaced. ----
+	writeScanFixtures(false);
+	dirtyOpen();
+	const QByteArray foreign = QString::fromUtf8("чужая правка метка\r\n").toUtf8();
+	driveConfirm(true, [&] {
+		writeFile(QStringLiteral("открытый.txt"), foreign);
+	}, true);
+	e.run(IDM_MACRO_PLAYBACKRECORDEDMACRO);
+	pumpScan();
+	for (int i = 0; i < 60; ++i)
+		QCoreApplication::processEvents();
+	check(readFile(QStringLiteral("открытый.txt")) == foreign, "externally modified file is not overwritten");
+	{
+		const QByteArray buffer {reinterpret_cast<const char *>(openTab->send(SCI_GETCHARACTERPOINTER)), openTab->send(SCI_GETLENGTH)};
+		check(buffer == dirtyBuffer, "buffer of the externally modified file keeps its content");
+	}
+	check(readFile(QStringLiteral("закрытый.txt")) == expectedClosed, "other files still replaced when one is refused");
+	// The tab is sacrificed like a user closing without saving: the savepoint
+	// mark clears the dirty state, closeScanTabs then drops it silently.
+	openTab->send(SCI_SETSAVEPOINT);
+	closeScanTabs(e);
+	std::puts("PASS replace-in-files external modification protection");
+	fflush(stdout);
+
+	// ---- 7. Replace/Find in Open Documents: live recording, confirmations,
+	// independent undo per tab and the unsaved draft surviving the batch. ----
+	const auto newDocument = [&e](const QByteArray &content) -> ScintillaEditBase * {
+		e.run(IDM_FILE_NEW);
+		for (int i = 0; i < 15; ++i)
+			QCoreApplication::processEvents();
+		auto *tabs = e.window.findChild<QTabWidget *>(QStringLiteral("mainDocumentTabs"));
+		auto *page = qobject_cast<ScintillaEditBase *>(tabs->currentWidget());
+		page->sends(SCI_ADDTEXT, content.size(), content.constData());
+		return page;
+	};
+	const QByteArray contentA = QString::fromUtf8("метка первая\nметка вторая\n").toUtf8();
+	const QByteArray contentB = QString::fromUtf8("метка третья\n").toUtf8();
+	auto *docA = newDocument(contentA);
+	auto *docB = newDocument(contentB);
+	const auto documentText = [](ScintillaEditBase *page) {
+		return QByteArray {reinterpret_cast<const char *>(page->send(SCI_GETCHARACTERPOINTER)), page->send(SCI_GETLENGTH)};
+	};
+	e.run(IDM_MACRO_STARTRECORDINGMACRO);
+	e.run(IDM_SEARCH_REPLACE);
+	for (int i = 0; i < 80; ++i)
+		QCoreApplication::processEvents();
+	auto *openDialog = visibleFindDialog();
+	check(openDialog, "dialog open for replace-in-opened recording");
+	control<QComboBox>(openDialog, "findWhat")->setEditText(needle);
+	control<QComboBox>(openDialog, "replaceWith")->setEditText(insert);
+	driveConfirm(true);
+	control<QPushButton>(openDialog, "replaceAllOpened")->click();
+	for (int i = 0; i < 80; ++i)
+		QCoreApplication::processEvents();
+	openDialog->close();
+	for (int i = 0; i < 20; ++i)
+		QCoreApplication::processEvents();
+	e.run(IDM_MACRO_STOPRECORDINGMACRO);
+	// The live run is the reference: both buffers replaced exactly once per match.
+	auto expectedA = contentA, expectedB = contentB;
+	expectedA.replace("метка", insert.toUtf8());
+	expectedB.replace("метка", insert.toUtf8());
+	check(documentText(docA) == expectedA && documentText(docB) == expectedB, "live replace-in-opened rewrites every open buffer");
+	driveSaveSequence(QStringLiteral("rao-scan"));
+	e.run(IDM_MACRO_SAVECURRENTMACRO);
+	pumpEvents();
+	{
+		const QByteArray xml = readShortcuts();
+		const int at = xml.indexOf("rao-scan");
+		if (at < 0)
+			qFatal("rao-scan missing in xml");
+		const QByteArray block = xml.mid(at, 1800);
+		if (!block.contains("lParam=\"1635\""))
+			qFatal("replace-in-opened exec 1635 missing: %s", block.left(1200).constData());
+	}
+	// Retype the originals as unsaved edits: the buffers stay dirty, no files involved.
+	const auto retype = [&](ScintillaEditBase *page, const QByteArray &content) {
+		page->send(SCI_SETSEL, 0, page->send(SCI_GETLENGTH));
+		page->sends(SCI_REPLACESEL, 0, content.constData());
+	};
+	retype(docA, contentA);
+	retype(docB, contentB);
+	driveConfirm(false);
+	e.run(IDM_MACRO_PLAYBACKRECORDEDMACRO);
+	for (int i = 0; i < 40; ++i)
+		QCoreApplication::processEvents();
+	check(documentText(docA) == contentA && documentText(docB) == contentB, "cancelled replace-in-opened leaves every buffer untouched");
+	driveConfirm(true);
+	e.run(IDM_MACRO_PLAYBACKRECORDEDMACRO);
+	for (int i = 0; i < 60; ++i)
+		QCoreApplication::processEvents();
+	check(documentText(docA) == expectedA && documentText(docB) == expectedB, "replace-in-opened playback rewrites every buffer");
+	// Per-tab undo independence: undoing in docA must not revert docB.
+	auto *tabs7 = e.window.findChild<QTabWidget *>(QStringLiteral("mainDocumentTabs"));
+	tabs7->setCurrentWidget(docA);
+	QCoreApplication::processEvents();
+	docA->send(SCI_UNDO);
+	check(documentText(docA) == contentA && documentText(docB) == expectedB, "undo in one tab leaves the other replaced");
+	tabs7->setCurrentWidget(docB);
+	QCoreApplication::processEvents();
+	docB->send(SCI_UNDO);
+	check(documentText(docB) == contentB, "the second tab undoes its own replacement");
+	std::puts("PASS replace-in-opened recording, confirmation, exact buffers and per-tab undo");
+	fflush(stdout);
+
+	// ---- 8. Find All in Open Documents via the recorded macro: the results
+	// list the actual matches of every open document holding them. ----
+	docA->send(SCI_SETSAVEPOINT);
+	docB->send(SCI_SETSAVEPOINT);
+	retype(docA, contentA);
+	retype(docB, contentB);
+	e.run(IDM_MACRO_STARTRECORDINGMACRO);
+	e.run(IDM_SEARCH_REPLACE);
+	for (int i = 0; i < 80; ++i)
+		QCoreApplication::processEvents();
+	openDialog = visibleFindDialog();
+	check(openDialog, "dialog open for find-in-opened recording");
+	control<QComboBox>(openDialog, "findWhat")->setEditText(needle);
+	control<QPushButton>(openDialog, "findAllOpened")->click();
+	for (int i = 0; i < 60; ++i)
+		QCoreApplication::processEvents();
+	openDialog->close();
+	for (int i = 0; i < 20; ++i)
+		QCoreApplication::processEvents();
+	e.run(IDM_MACRO_STOPRECORDINGMACRO);
+	driveSaveSequence(QStringLiteral("fao-scan"));
+	e.run(IDM_MACRO_SAVECURRENTMACRO);
+	pumpEvents();
+	{
+		const QByteArray xml = readShortcuts();
+		const int at = xml.indexOf("fao-scan");
+		if (at < 0)
+			qFatal("fao-scan missing in xml");
+		const QByteArray block = xml.mid(at, 1600);
+		if (!block.contains("lParam=\"1636\""))
+			qFatal("find-in-opened exec 1636 missing: %s", block.left(1200).constData());
+	}
+	// Playback regenerates the results: count hit rows in the results tree.
+	e.run(IDM_MACRO_PLAYBACKRECORDEDMACRO);
+	for (int i = 0; i < 60; ++i)
+		QCoreApplication::processEvents();
+	{
+		auto *resultsDock = e.window.findChild<QWidget *>(QStringLiteral("searchResults"));
+		check(resultsDock && resultsDock->isVisible(), "find-in-opened playback shows the results panel");
+		auto *view = resultsDock->findChild<QTreeView *>();
+		check(view && view->model(), "results view present");
+		auto *model = view->model();
+		int hitRows = 0;
+		const std::function<void(const QModelIndex &)> countHits = [&](const QModelIndex &parent) {
+			for (int r = 0; r < model->rowCount(parent); ++r)
+			{
+				const QModelIndex at = model->index(r, 0, parent);
+				if (model->data(at).toString().contains(QStringLiteral("метка")))
+					++hitRows;
+				countHits(at);
+			}
+		};
+		countHits(model->index(0, 0));
+		countHits({});
+		check(hitRows >= 3, "find-in-opened playback lists the hits of every open document");
+	}
+	std::puts("PASS find-in-opened recording and playback results");
+	fflush(stdout);
+
+	// ---- 9. Project panels: the recorded selection of panels limits the
+	// replacement exactly like the interactive command. ----
+	writeFile(QStringLiteral("../macroproj/панель-а.txt"), QString::fromUtf8("метка панель\n").toUtf8());
+	writeFile(QStringLiteral("../macroproj/панель-б.txt"), QString::fromUtf8("метка панель\n").toUtf8());
+	// Project workspaces in the Notepad++ XML shape, one file each.
+	const auto workspaceXml = [](const QString &name, const QString &file) {
+		return QStringLiteral("<?xml version=\"1.0\" encoding=\"utf-8\"?><NotepadPlus><Project name=\"%1\"><Folder name=\"%1\"><File name=\"%2\"/></Folder></Project></NotepadPlus>")
+			.arg(name, file);
+	};
+	const QString projDir = QDir::current().absoluteFilePath(QStringLiteral("macroproj"));
+	writeFile(QStringLiteral("../macroproj/панель-1.xml"), workspaceXml(QStringLiteral("Проект А"), projDir + QStringLiteral("/панель-а.txt")).toUtf8());
+	writeFile(QStringLiteral("../macroproj/панель-2.xml"), workspaceXml(QStringLiteral("Проект Б"), projDir + QStringLiteral("/панель-б.txt")).toUtf8());
+	// Open the first two panels and load the workspaces.
+	for (int id : {IDM_VIEW_PROJECT_PANEL_1, IDM_VIEW_PROJECT_PANEL_2})
+	{
+		e.run(id);
+		for (int i = 0; i < 20; ++i)
+			QCoreApplication::processEvents();
+	}
+	auto loadWorkspace = [&](int index, const QString &relative) {
+		auto *dock = e.window.findChild<QDockWidget *>(QStringLiteral("projectPanel%1").arg(index));
+		check(dock, "project panel dock present");
+		auto *panelWidget = static_cast<ProjectPanel *>(dock);
+		check(panelWidget, "project panel widget type");
+		check(panelWidget->openWorkspace(scanRoot() + QStringLiteral("/../macroproj/") + relative, true), "workspace XML loaded");
+	};
+	loadWorkspace(1, QStringLiteral("панель-1.xml"));
+	loadWorkspace(2, QStringLiteral("панель-2.xml"));
+	for (int i = 0; i < 30; ++i)
+		QCoreApplication::processEvents();
+	e.run(IDM_MACRO_STARTRECORDINGMACRO);
+	e.run(IDM_SEARCH_FINDINFILES);
+	for (int i = 0; i < 80; ++i)
+		QCoreApplication::processEvents();
+	auto *projectDialog = visibleFindDialog();
+	check(projectDialog, "dialog open for projects recording");
+	// No dedicated command opens the projects page upstream either — the user
+	// clicks the tab of the same dialog.
+	if (auto *pages = projectDialog->findChild<QTabBar *>())
+		pages->setCurrentIndex(3);
+	for (int i = 0; i < 30; ++i)
+		QCoreApplication::processEvents();
+	control<QComboBox>(projectDialog, "findWhat")->setEditText(needle);
+	control<QComboBox>(projectDialog, "replaceWith")->setEditText(insert);
+	control<QComboBox>(projectDialog, "findFilters")->setEditText(QStringLiteral("*.txt"));
+	control<QCheckBox>(projectDialog, "findProject1")->setChecked(true);
+	control<QCheckBox>(projectDialog, "findProject2")->setChecked(false);
+	driveConfirm(true);
+	control<QPushButton>(projectDialog, "replaceInProjects")->click();
+	pumpScan();
+	projectDialog->close();
+	for (int i = 0; i < 30; ++i)
+		QCoreApplication::processEvents();
+	e.run(IDM_MACRO_STOPRECORDINGMACRO);
+	// Interactive reference: only the checked panel is touched.
+	check(readFile(QStringLiteral("../macroproj/панель-а.txt")).contains("итог"), "live replace-in-projects rewrites the checked panel");
+	check(readFile(QStringLiteral("../macroproj/панель-б.txt")).contains("метка"), "live replace-in-projects skips the unchecked panel");
+	driveSaveSequence(QStringLiteral("rip-scan"));
+	e.run(IDM_MACRO_SAVECURRENTMACRO);
+	pumpEvents();
+	{
+		const QByteArray xml = readShortcuts();
+		const int at = xml.indexOf("rip-scan");
+		if (at < 0)
+			qFatal("rip-scan missing in xml");
+		const QByteArray block = xml.mid(at, 2000);
+		if (!block.contains("lParam=\"1665\""))
+			qFatal("replace-in-projects exec 1665 missing: %s", block.left(1400).constData());
+	}
+	// Playback: reset both fixtures, cancel leaves them, accept rewrites panel 1 only.
+	writeFile(QStringLiteral("../macroproj/панель-а.txt"), QString::fromUtf8("метка панель\n").toUtf8());
+	writeFile(QStringLiteral("../macroproj/панель-б.txt"), QString::fromUtf8("метка панель\n").toUtf8());
+	driveConfirm(false);
+	e.run(IDM_MACRO_PLAYBACKRECORDEDMACRO);
+	pumpScan();
+	check(readFile(QStringLiteral("../macroproj/панель-а.txt")).contains("метка"), "cancelled project playback leaves the checked panel untouched");
+	driveConfirm(true);
+	e.run(IDM_MACRO_PLAYBACKRECORDEDMACRO);
+	pumpScan();
+	check(readFile(QStringLiteral("../macroproj/панель-а.txt")).contains("итог"), "project playback rewrites the checked panel file");
+	check(readFile(QStringLiteral("../macroproj/панель-б.txt")).contains("метка"), "project playback skips the unchecked panel file");
+	std::puts("PASS replace-in-projects recording, confirmation and panel selection");
+	fflush(stdout);
+
+	// ---- 10. Disk-search preference: with FiF_ignoreunsavedChangesInOpenedFiles
+	// the playback scans the disk bytes even for open documents; the unsaved
+	// draft neither takes part nor survives on disk. ----
+	writeScanFixtures();
+	openScanFile(e, QStringLiteral("открытый.txt"));
+	auto *tabs10 = e.window.findChild<QTabWidget *>(QStringLiteral("mainDocumentTabs"));
+	openTab = qobject_cast<ScintillaEditBase *>(tabs10->currentWidget());
+	openTab->send(SCI_SETSEL, openTab->send(SCI_GETLENGTH), openTab->send(SCI_GETLENGTH));
+	openTab->sends(SCI_REPLACESEL, 0, dirtyExtra.constData());
+	check(openTab->send(SCI_GETMODIFY), "buffer dirty for the disk-preference check");
+	{
+		QSettings prefs(QSettings::IniFormat, QSettings::UserScope, "notepad-plus-plus", "linux-preview");
+		prefs.setValue(QStringLiteral("Search/FiF_ignoreunsavedChangesInOpenedFiles"), true);
+		prefs.sync();
+	}
+	// The in-memory recording is the projects macro by now — replay rif-scan
+	// through its menu entry like a user invoking the saved macro.
+	QAction *rifItem = nullptr;
+	for (auto *menu : e.window.findChildren<QMenu *>())
+		for (auto *item : menu->actions())
+			if (item->text() == QStringLiteral("rif-scan"))
+				rifItem = item;
+	check(rifItem, "rif-scan appears in the macro menu");
+	driveConfirm(true);
+	rifItem->trigger();
+	pumpScan();
+	{
+		// The rif-scan macro replays here: disk mode writes the disk content
+		// without the draft, the buffer keeps its unsaved edit.
+		auto expectedDisk = openBytes;
+		expectedDisk.replace("метка", insert.toUtf8());
+		check(readFile(QStringLiteral("открытый.txt")) == expectedDisk, "disk preference scans disk bytes without the draft");
+		const QByteArray buffer {reinterpret_cast<const char *>(openTab->send(SCI_GETCHARACTERPOINTER)), openTab->send(SCI_GETLENGTH)};
+		check(buffer == dirtyBuffer && openTab->send(SCI_GETMODIFY), "disk preference leaves the dirty buffer untouched");
+	}
+	{
+		QSettings prefs(QSettings::IniFormat, QSettings::UserScope, "notepad-plus-plus", "linux-preview");
+		prefs.remove(QStringLiteral("Search/FiF_ignoreunsavedChangesInOpenedFiles"));
+		prefs.sync();
+	}
+	openTab->send(SCI_SETSAVEPOINT);
+	closeScanTabs(e);
+	std::puts("PASS replace-in-files disk-search preference");
 	fflush(stdout);
 }
 
@@ -937,6 +1688,33 @@ void legacyChecks(Editor &e)
 // the enlarged shortcuts.xml fail partway through. The original bytes and
 // the trust must survive intact, the user keeps the recording for a retry,
 // and the retry — limit lifted — publishes exactly one new macro.
+// After the restart the macros recorded in the first stage live only in the
+// XML: playing rif-scan by its menu entry must run the very same confirmed
+// replacement, proving the serialized form is fully sufficient on its own.
+void restartFileMacroChecks(Editor &e)
+{
+	QAction *rifItem = nullptr;
+	for (auto *menu : e.window.findChildren<QMenu *>())
+		for (auto *item : menu->actions())
+			if (item->text() == QStringLiteral("rif-scan"))
+				rifItem = item;
+	check(rifItem, "recorded rif-scan macro appears in the menu after restart");
+	writeScanFixtures();
+	auto expectedClosed = closedBytes;
+	const QByteArray insert = QString::fromUtf8("итог").toUtf8();
+	expectedClosed.replace("метка", insert);
+	driveConfirm(true);
+	rifItem->trigger();
+	pumpScan();
+	for (int i = 0; i < 40; ++i)
+		QCoreApplication::processEvents();
+	check(readFile(QStringLiteral("закрытый.txt")) == expectedClosed, "restart playback of rif-scan rewrites the closed fixture byte-exact");
+	check(readFile(QStringLiteral("подпапка/вложенный.txt")).contains("итог"), "restart playback reaches the nested file");
+	check(!readFile(QStringLiteral("исключён.log")).contains("итог"), "restart playback honors the exclusion");
+	std::puts("PASS restart playback of the recorded file-scan macro");
+	fflush(stdout);
+}
+
 void shortwriteChecks(Editor &e)
 {
 	// Enlarge the confirmed content so the limit can bite mid-write.
@@ -1013,6 +1791,7 @@ void shortwriteChecks(Editor &e)
 
 void verify()
 {
+	installCrashTrace();
 	for (auto *widget : QApplication::topLevelWidgets())
 		if (auto *window = qobject_cast<QMainWindow *>(widget))
 		{
@@ -1023,6 +1802,7 @@ void verify()
 			if (qEnvironmentVariableIsSet("PREVIEW_TEST_RESTART"))
 			{
 				legacyChecks(editor);
+				restartFileMacroChecks(editor);
 				shortwriteChecks(editor);
 				::_exit(0);
 			}
@@ -1039,6 +1819,7 @@ void verify()
 			recordPlayback(editor);
 			repetition(editor);
 			writeLegacyFixture();
+			fileOperations(editor);
 			// Marker for the harness: the first stage completed and the restart
 			// stage may now verify the freshly written fixture.
 			std::puts("PASS macro first stage, fixture written");

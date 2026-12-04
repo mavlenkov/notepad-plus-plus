@@ -136,6 +136,10 @@ struct SavedSnR
 	bool active = false;
 	QByteArray find;
 	QByteArray replace;
+	// IDD_FINDINFILES_DIR_COMBO/IDD_FINDINFILES_FILTERS_COMBO of the original:
+	// the file-operation fields accumulate exactly like the dialog inputs.
+	QByteArray directory;
+	QByteArray filters;
 	int searchType = 0; // 0 normal, 1 extended, 2 regex — the IDNORMAL value
 	unsigned booleans = 0;
 	void reset()
@@ -143,6 +147,8 @@ struct SavedSnR
 		active = true;
 		find.clear();
 		replace.clear();
+		directory.clear();
+		filters.clear();
 		searchType = 0;
 		booleans = 0;
 	}
