@@ -61,8 +61,13 @@ def editor_length(data):
 
 
 def run(binary, profile_dir, stage, *args, extra_env=None, timeout=180):
-    env = dict(os.environ)
-    env.update(profile_dir.env)
+    # The editor inherits ONLY the fully prepared profile dictionary: the
+    # scrubbed harness env, the private bus/display of this run and the
+    # per-profile XDG homes. Starting from os.environ would re-attach every
+    # excluded pointer of the invoking session (XAUTHORITY, DISPLAY,
+    # WAYLAND_DISPLAY, DBUS_STARTER_*, SESSION_MANAGER) wherever the
+    # prepared dict does not override the key — proven in a clean clone.
+    env = dict(profile_dir.env)
     env["NPP_SESSION_TEST_STAGE"] = stage
     if extra_env:
         env.update(extra_env)
@@ -205,8 +210,7 @@ def scenarios(root, env, binary, big, label):
     crash_editor = big[3:] + b"\r\nCRASH-MARK"
     p = Profile(root / f"{label}-large-crash", env)
     (p.directory / BIG).write_bytes(big)
-    env_run = dict(os.environ)
-    env_run.update(p.env)
+    env_run = dict(p.env)
     env_run["NPP_SESSION_TEST_STAGE"] = "large-crash"
     env_run["NPP_LARGE_LEN"] = str(big_len)
     log = (p.directory / "large-crash.log").open("wb")
@@ -244,6 +248,70 @@ def scenarios(root, env, binary, big, label):
     require_exact((p.directory / BIG).read_bytes(), big, "original file untouched before an explicit save")
     print(f"PASS {label} large-crash/recovered: whole snapshot, SIGKILL, byte-exact recovery, original intact", flush=True)
 
+
+
+def profile_control(root, env, binary, small, label):
+    """The focused isolation regression: only the two editor branches the
+    environment inheritance was proven leaky in — one normal run and the
+    crash-draft pair — on a small fixture. The byte mechanics are identical
+    to the full scenarios; what is under test here is WHICH environment the
+    child editor carries, and the harness outside scans /proc for it."""
+    small_len = editor_length(small)
+    p = Profile(root / f"{label}-large-edit", env)
+    (p.directory / BIG).write_bytes(small)
+    run(binary, p, "large-edit", "-nosession", BIG,
+        extra_env={"NPP_LARGE_LEN": str(small_len)})
+    print(f"PASS {label} profile-control large-edit: normal branch on the prepared env only", flush=True)
+
+    crash_editor = small[3:] + b"\r\nCRASH-MARK"
+    p = Profile(root / f"{label}-large-crash", env)
+    (p.directory / BIG).write_bytes(small)
+    env_run = dict(p.env)
+    env_run["NPP_SESSION_TEST_STAGE"] = "large-crash"
+    env_run["NPP_LARGE_LEN"] = str(small_len)
+    log = (p.directory / "large-crash.log").open("wb")
+    app = subprocess.Popen([binary, BIG], cwd=p.directory, env=env_run, stdout=log, stderr=subprocess.STDOUT)
+    try:
+        # Hold the editor alive a little past the snapshot, so the harness
+        # outside can read its /proc environ in the running state.
+        deadline = time.monotonic() + 120
+        backed_up = False
+        while time.monotonic() < deadline:
+            if app.poll() is not None:
+                raise RuntimeError(f"profile-control large-crash: editor exited early rc={app.returncode}")
+            try:
+                manifest = ElementTree.parse(p.session / "session.xml")
+                for entry in manifest.findall("./Session/mainView/File"):
+                    name = entry.get("backupFilePath")
+                    if entry.get("filename") == str(p.directory / BIG) and name and Path(name).name == name:
+                        if (p.session / name).read_bytes() == crash_editor:
+                            backed_up = True
+            except (FileNotFoundError, ElementTree.ParseError):
+                pass
+            if backed_up:
+                break
+            time.sleep(0.2)
+        assert backed_up, "profile-control large-crash: snapshot never appeared"
+        time.sleep(2)
+        app.kill()
+        assert app.wait(timeout=10) == -signal.SIGKILL
+    finally:
+        log.close()
+        if app.poll() is None:
+            app.kill()
+            app.wait()
+    run(binary, p, "large-recovered", BIG,
+        extra_env={"NPP_LARGE_LEN3": str(small_len + len(b"\r\nCRASH-MARK")),
+                   **write_expectations(root, label, "large-recovered", editor=crash_editor)})
+    print(f"PASS {label} profile-control large-crash/recovered: crash-draft branch on the prepared env only", flush=True)
+
+
+def x11_control_exercise(binary, small):
+    def exercise(root, env):
+        compile_injector(root / "libwritefault.so")
+        env = dict(env, LD_PRELOAD="libsession-probe.so libwritefault.so")
+        profile_control(root, env, str(binary), small, "x11")
+    return exercise
 
 
 def negative_probe_control(root, env, binary, big, label):
@@ -328,6 +396,22 @@ def wayland(root, env, binary, big):
     print("PASS wayland: same large-file scenarios through the installed binary", flush=True)
 
 
+def control_main():
+    """Focused regression entry (--profile-control): real installed editor,
+    real private X11, small fixture, only the two branches the inherited
+    environment leak lived in. NOT a replacement for the full 48 MiB suite."""
+    small = big_content(1024 * 1024)
+    scratch = work / "large-files-control"
+    scratch.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="large-control-", dir=scratch) as temp:
+        root = Path(temp)
+        tarball = packaging.build_package()
+        _, binary, _ = packaging.install_isolated(tarball, root / "install-root")
+        sessions.main(x11_control_exercise(binary, small), preview / "tests/large-files.cpp",
+                      scratch, binary=binary)
+    print("PASS large-files profile-control: both formerly leaky branches verified", flush=True)
+
+
 def main():
     big = big_content(48 * 1024 * 1024)
     print(f"large fixture: {len(big)} bytes, sha256={sha256(big)}", flush=True)
@@ -361,4 +445,7 @@ def main():
 
 
 if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "--profile-control":
+        control_main()
+        sys.exit(0)
     main()

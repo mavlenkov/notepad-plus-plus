@@ -324,6 +324,95 @@ def main():
           neighbour.returncode == 0 and b"FAIL" not in nout,
           nout.decode(errors="replace").strip().splitlines()[-1][:90] if nout.strip() else "no output")
 
+    # 8. large-files --profile-control: the exact branches whose editor
+    # processes were caught carrying the invoking session's pointers in a
+    # clean clone (dict(os.environ) re-attaching XAUTHORITY/DISPLAY/
+    # WAYLAND_DISPLAY/DBUS_STARTER_*/SESSION_MANAGER). Real installed
+    # editor, real private X11, hostile synthetic input with LISTENING
+    # decoys again — every large-* editor process visible in /proc during
+    # the run must carry zero foreign variables, and the decoys zero
+    # contacts.
+    ctl_runtime = Path(tempfile.mkdtemp(prefix="npdecoyrt-", dir="/tmp"))
+    ctl_listeners = []
+    ctl_contacts = []
+    for name in ("bus", "wayland-0"):
+        listener = sockmod.socket(sockmod.AF_UNIX, sockmod.SOCK_STREAM)
+        listener.bind(str(ctl_runtime / name))
+        listener.listen(4)
+        ctl_listeners.append(listener)
+    ctl_stop = threading.Event()
+
+    def ctl_watch():
+        while not ctl_stop.is_set():
+            for listener in ctl_listeners:
+                listener.settimeout(0.2)
+                try:
+                    conn, _ = listener.accept()
+                    ctl_contacts.append("contact")
+                    conn.close()
+                except sockmod.timeout:
+                    pass
+                except OSError:
+                    return
+
+    ctl_watcher = threading.Thread(target=ctl_watch, daemon=True)
+    ctl_watcher.start()
+    ctl_env = dict(os.environ)
+    ctl_env.update(
+        DISPLAY=":0", XAUTHORITY=str(ctl_runtime / "xauth"), WAYLAND_DISPLAY="wayland-0",
+        DBUS_SESSION_BUS_ADDRESS="unix:path=" + str(ctl_runtime / "bus"),
+        DBUS_STARTER_ADDRESS="unix:path=" + str(ctl_runtime / "bus"),
+        DBUS_STARTER_BUS_TYPE="session", SESSION_MANAGER="foreign/ice")
+    foreign_markers = {
+        "XAUTHORITY": str(ctl_runtime / "xauth"),
+        "DISPLAY": ":0",
+        "WAYLAND_DISPLAY": "wayland-0",
+        "DBUS_STARTER_ADDRESS": "unix:path=" + str(ctl_runtime / "bus"),
+        "DBUS_STARTER_BUS_TYPE": "session",
+        "SESSION_MANAGER": "foreign/ice",
+    }
+    control = subprocess.Popen([sys.executable, "-B", str(Path(__file__).resolve().parent / "large-files.py"),
+                                "--profile-control"],
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=ctl_env)
+    seen_editor_envs = {}
+    while control.poll() is None:
+        for proc_entry in Path("/proc").iterdir():
+            if not proc_entry.name.isdecimal():
+                continue
+            try:
+                if proc_entry.stat().st_uid != os.getuid():
+                    continue
+                environ = (proc_entry / "environ").read_bytes().split(b"\0")
+                if any(item.startswith(b"NPP_SESSION_TEST_STAGE=large-") for item in environ):
+                    pid = int(proc_entry.name)
+                    if pid not in seen_editor_envs:
+                        seen_editor_envs[pid] = dict(
+                            item.split(b"=", 1) for item in environ if b"=" in item)
+            except (FileNotFoundError, PermissionError, ProcessLookupError):
+                pass
+        time.sleep(0.3)
+    out, _ = control.communicate()
+    ctl_stop.set()
+    for listener in ctl_listeners:
+        listener.close()
+    ctl_watcher.join(3)
+    ctl_text = out.decode(errors="replace")
+    check("large-files profile-control passes under hostile input",
+          control.returncode == 0 and "PASS" in ctl_text,
+          (ctl_text.strip().splitlines() or ["no output"])[-1][:110])
+    check("large-* editor processes observed in /proc", len(seen_editor_envs) >= 2,
+          str(sorted(seen_editor_envs)))
+    tainted = []
+    for pid, environ in seen_editor_envs.items():
+        for var, foreign in foreign_markers.items():
+            if environ.get(var.encode()) == foreign.encode():
+                tainted.append(f"{pid}:{var}")
+    check("zero foreign session variables in large-* editor processes",
+          not tainted, str(tainted[:4]))
+    check("zero contacts with the decoy sockets during large-files",
+          not ctl_contacts, str(len(ctl_contacts)))
+    shutil.rmtree(ctl_runtime, ignore_errors=True)
+
     shutil.rmtree(scratch, ignore_errors=True)
     shutil.rmtree(shell_runtime, ignore_errors=True)
     if failures:
