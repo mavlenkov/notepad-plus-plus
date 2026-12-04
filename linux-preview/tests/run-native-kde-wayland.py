@@ -81,6 +81,12 @@ def main():
     from dbus.mainloop.glib import DBusGMainLoop
     from gi.repository import GLib
 
+    def term_exit(signum, _frame):
+        raise SystemExit(128 + signum)
+
+    signal.signal(signal.SIGTERM, term_exit)
+    signal.signal(signal.SIGINT, term_exit)
+
     root = Path(tempfile.mkdtemp(prefix="run-native-wl-", dir=work))
     env, runtime, bus = private_desktop.prepare(root)
     procs = []
@@ -88,6 +94,8 @@ def main():
     helper_fd = None
     mainloop = None
     receiver = None
+    bus_name = None
+    sys_bus = None
     scripting_name = "npp-run-picker-seat"
     try:
         env.update(KWIN_COMPOSE="Q", QT_QUICK_BACKEND="software", LIBGL_ALWAYS_SOFTWARE="1",
@@ -407,12 +415,28 @@ report();
             os.close(helper_fd)
         for proc in reversed(procs):
             private_desktop.stop(proc)
+        # Owned D-Bus objects first, while the private bus is still alive:
+        # the exported object, the well-known name and then the connection
+        # itself. Releasing them after the daemon is gone is what produced
+        # the BusName.__del__ disconnection noise on the normal path.
         if receiver is not None:
             try:
                 receiver.remove_from_connection()
             except Exception:
                 pass
+            receiver = None
+        if bus_name is not None:
+            try:
+                del bus_name
+            except Exception:
+                pass
+            bus_name = None
+        try:
+            sys_bus.close()
+        except Exception:
+            pass
         private_desktop.stop(bus)
+        private_desktop.release(runtime)
         if failure is None:
             shutil.rmtree(root, ignore_errors=True)
         else:

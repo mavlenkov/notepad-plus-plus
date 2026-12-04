@@ -23,6 +23,7 @@ PORTING.md) must not be hidden behind a red test, nor mistaken for one.
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -36,6 +37,12 @@ work = preview / "work"
 
 
 def main():
+    def term_exit(signum, _frame):
+        raise SystemExit(128 + signum)
+
+    signal.signal(signal.SIGTERM, term_exit)
+    signal.signal(signal.SIGINT, term_exit)
+
     root = Path(tempfile.mkdtemp(prefix="run-native-", dir=work))
     env, runtime, bus = private_desktop.prepare(root)
     display = kwin = editor = None
@@ -57,7 +64,7 @@ def main():
         with (root / "kwin.log").open("w+b") as log:
             kwin = private_desktop.spawn(["kwin_x11", "--no-kactivities"], env=env, stdout=log,
                                          stderr=subprocess.STDOUT)
-        procs += [kwin, display]
+        procs += [display, kwin]
         time.sleep(4)
 
         home = Path(env["HOME"])
@@ -75,7 +82,7 @@ def main():
         log = open(root / "editor.log", "w+b")
         editor = private_desktop.spawn([work / "npp-linux-preview", "-nosession", str(doc)],
                                        env=ce, stdout=log, stderr=subprocess.STDOUT)
-        procs.insert(0, editor)
+        procs.append(editor)
         time.sleep(4)
 
         f5 = str(x11_keys.native_keycode(env["DISPLAY"], 0xFFC2))
@@ -294,13 +301,21 @@ def main():
             print(line, flush=True)
         print("PASS run native KDE picker behavior", flush=True)
     finally:
-        for proc in procs + ([bus] if bus else []):
+        for proc in reversed(procs):
             try:
                 private_desktop.stop(proc)
             except Exception:
                 pass
+        if bus is not None:
+            try:
+                private_desktop.stop(bus)
+            except Exception:
+                pass
         private_desktop.release(runtime)
         shutil.rmtree(root, ignore_errors=True)
+        leftover = private_desktop.await_no_leftovers(env)
+        if leftover:
+            raise SystemExit("test processes survived teardown: " + repr(leftover[:6]))
 
 
 if __name__ == "__main__":

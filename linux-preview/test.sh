@@ -44,6 +44,7 @@ python3 -B "$preview/tests/private-desktop-check.py"
 "$preview/tests/documents.sh" run
 python3 -B "$preview/tests/run-native-kde.py"
 python3 -B "$preview/tests/run-native-kde-wayland.py"
+python3 -B "$preview/tests/run-native-lifecycle.py"
 "$preview/tests/documents.sh" blank-operations
 "$preview/tests/documents.sh" comments
 "$preview/tests/documents.sh" autocompletion
