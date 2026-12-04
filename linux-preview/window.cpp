@@ -1042,8 +1042,8 @@ private:
 	QString replaceAllInOpenedDocs(const QByteArray &needle, const QByteArray &insert, unsigned mode, unsigned flags, intptr_t *countOut);
 	QList<ProjectPanel::FileEntry> projectFiles(unsigned panels) const;
 	bool isWorkspaceFile(const QString &path) const;
-	bool saveReplacedFile(ScintillaEditBase &editor, DocumentPage *page, const QString &path, DocumentInfo &info,
-		const QString &approved, QString *failureReason);
+	bool saveReplacedFile(ScintillaEditBase &editor, const QString &path, DocumentInfo &info,
+		const QString &approved, QString *failureReason, NppFileStatus::Observation *written = nullptr);
 	QString finishFindAll(qsizetype filesSearched);
 	void showFindFiles(const QString &directory = {});
 	QString markAll(const QByteArray &needle, unsigned mode, unsigned flags, QString &hint, bool &succeeded);
@@ -7770,8 +7770,8 @@ QString PreviewWindow::findFiles(const FindDialog::FileRequest &request)
 }
 
 
-bool PreviewWindow::saveReplacedFile(ScintillaEditBase &editor, DocumentPage *page, const QString &path, DocumentInfo &info,
-	const QString &approved, QString *failureReason)
+bool PreviewWindow::saveReplacedFile(ScintillaEditBase &editor, const QString &path, DocumentInfo &info,
+	const QString &approved, QString *failureReason, NppFileStatus::Observation *written)
 {
 	auto disk = NppFileStatus::inspect(path);
 	if (disk.state != NppFileStatus::State::Present || disk.readOnly)
@@ -7799,18 +7799,15 @@ bool PreviewWindow::saveReplacedFile(ScintillaEditBase &editor, DocumentPage *pa
 		}
 		return false;
 	}
-	if (page)
-	{
-		page->doc->savedEncoding = info.encoding;
-		page->doc->rememberDecoder(-1);
-		page->doc->recordDiskRevision(destination.written);
-		setDiskReadOnly(page, NppFileStatus::inspect(path).readOnly);
-		_retirePrevious = true;
-		updateCaption(page, false);
-		if (currentDocument() && page->doc == currentDocument()->doc)
-			updateActiveInfo(currentDocument());
-		periodicSnapshot();
-	}
+	// The page finalization is deliberately NOT here: for an open document the
+	// replacement is applied to the live document only after this write succeeds,
+	// and the session snapshot must never publish the intermediate state in which
+	// the disk already holds the replacement while the dirty buffer still shows
+	// the pre-replacement bytes — a crash recovery would trust that stale backup
+	// over the correct published file. replaceFiles finalizes the page after the
+	// live document matches the published bytes and reaches its save point.
+	if (written)
+		*written = destination.written;
 	return true;
 }
 
@@ -7957,7 +7954,8 @@ QString PreviewWindow::replaceFiles(const FindDialog::FileRequest &request)
 			continue;
 		}
 		QString saveFailure;
-		if (!saveReplacedFile(scratch, page, path, *info, verification->second, &saveFailure))
+		NppFileStatus::Observation written;
+		if (!saveReplacedFile(scratch, path, *info, verification->second, &saveFailure, &written))
 		{
 			recordFailure(path, saveFailure);
 			continue;
@@ -7979,6 +7977,19 @@ QString PreviewWindow::replaceFiles(const FindDialog::FileRequest &request)
 			// The save engine marked the private copy saved; the published bytes are the
 			// live document's content now, so the document is at its save point as well.
 			scratch.send(SCI_SETSAVEPOINT, 0, 0);
+			// Only now — the disk bytes, the live document and the save point agree —
+			// the page state is finalized and the session snapshot published. Every
+			// snapshot after this point captures either a clean document matching the
+			// disk or the user's genuinely newer edits, never the pre-replacement text.
+			page->doc->savedEncoding = info->encoding;
+			page->doc->rememberDecoder(-1);
+			page->doc->recordDiskRevision(written);
+			setDiskReadOnly(page, NppFileStatus::inspect(path).readOnly);
+			_retirePrevious = true;
+			updateCaption(page, false);
+			if (currentDocument() && page->doc == currentDocument()->doc)
+				updateActiveInfo(currentDocument());
+			periodicSnapshot();
 		}
 	}
 	progress.hide();

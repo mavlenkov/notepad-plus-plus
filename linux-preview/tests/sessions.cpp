@@ -4,6 +4,9 @@
 #include <QAbstractButton>
 #include <QAction>
 #include <QApplication>
+#include <QCheckBox>
+#include <QComboBox>
+#include <QPushButton>
 #include <QDir>
 #include <QEventLoop>
 #include <QElapsedTimer>
@@ -18,6 +21,7 @@
 #include <QTabWidget>
 #include <QTimer>
 #include <initializer_list>
+#include <unistd.h>
 
 namespace {
 const QString cleanName = QStringLiteral("внешний.txt");
@@ -703,6 +707,156 @@ void selectionStage(QTabWidget &tabs, bool prepare)
 	}
 }
 
+// Batch replacement crash consistency: a successful Replace in Files publishes
+// the disk bytes, applies them to the live document and reaches the save point
+// before the session snapshot — a crash right after the command must restart
+// into exactly that state, never into the pre-replacement backup.
+const QByteArray scanOriginal = QByteArray(u8"метка первая\r\n") + '\0' + u8"метка вторая\r\n";
+const QString scanDirName = QStringLiteral("скан");
+const QString scanTargetName = scanDirName + u'/' + QStringLiteral("замена.txt");
+
+template <typename T> T *scanControl(QWidget *root, const char *name)
+{
+	auto *control = root->findChild<T *>(QString::fromUtf8(name));
+	require(control, "scan dialog control exists");
+	return control;
+}
+
+void answerReplaceConfirmRound(int rounds)
+{
+	QTimer::singleShot(rounds ? 5 : 0, [rounds] {
+		auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+		if (!box)
+		{
+			if (rounds < 1400)
+				answerReplaceConfirmRound(rounds + 1);
+			return;
+		}
+		// The batch confirmation offers both choices; anything else is left alone.
+		if (box->button(QMessageBox::Ok) && box->button(QMessageBox::Cancel))
+			box->button(QMessageBox::Ok)->click();
+	});
+}
+
+void answerReplaceConfirm()
+{
+	answerReplaceConfirmRound(0);
+}
+
+void pumpBatch()
+{
+	for (int i = 0; i < 400; ++i)
+	{
+		QCoreApplication::processEvents();
+		if (!QApplication::activeModalWidget())
+			break;
+		QThread::msleep(2);
+	}
+	for (int i = 0; i < 120; ++i)
+		QCoreApplication::processEvents();
+}
+
+QByteArray replacedScan()
+{
+	auto expected = scanOriginal;
+	expected.replace(u8"метка", u8"итог");
+	return expected;
+}
+
+void replaceCrashPrepare(QMainWindow &window, QTabWidget &tabs)
+{
+	require(tabs.count() == 1 && tabs.tabText(0) == QStringLiteral("замена.txt"), "scan target open from the command line");
+	auto *page = qobject_cast<ScintillaEditBase *>(tabs.currentWidget());
+	require(page, "scan target editor");
+	require(text(*page) == scanOriginal, "scan target loads without the byte order mark");
+	const auto typeQ = [&] {
+		page->send(SCI_SETSEL, 0, 0);
+		page->sends(SCI_REPLACESEL, 0, "Q");
+	};
+	typeQ();
+	// The unrelated unsaved neighbor draft that must survive everything.
+	command(window, IDM_FILE_NEW);
+	for (int i = 0; i < 15; ++i)
+		QCoreApplication::processEvents();
+	auto *draftPage = qobject_cast<ScintillaEditBase *>(tabs.currentWidget());
+	require(draftPage && draftPage != page, "untitled neighbor draft");
+	draftPage->sends(SCI_REPLACESEL, 0, "!");
+	tabs.setCurrentWidget(page);
+	QCoreApplication::processEvents();
+	// Record the file replacement exactly like a user, through the real dialog.
+	command(window, IDM_MACRO_STARTRECORDINGMACRO);
+	command(window, IDM_SEARCH_FINDINFILES);
+	for (int i = 0; i < 80; ++i)
+		QCoreApplication::processEvents();
+	QWidget *dialog = nullptr;
+	for (auto *widget : QApplication::topLevelWidgets())
+		if (auto *candidate = qobject_cast<QDialog *>(widget))
+			if (candidate->findChild<QComboBox *>(QStringLiteral("findWhat")))
+				dialog = candidate;
+	require(dialog, "find-in-files dialog open");
+	scanControl<QComboBox>(dialog, "findWhat")->setEditText(QString::fromUtf8("метка"));
+	scanControl<QComboBox>(dialog, "replaceWith")->setEditText(QString::fromUtf8("итог"));
+	scanControl<QComboBox>(dialog, "findDirectory")->setEditText(QDir::current().absoluteFilePath(scanDirName));
+	scanControl<QComboBox>(dialog, "findFilters")->setEditText(QStringLiteral("*.txt"));
+	answerReplaceConfirm();
+	scanControl<QPushButton>(dialog, "replaceInFiles")->click();
+	pumpBatch();
+	dialog->close();
+	for (int i = 0; i < 30; ++i)
+		QCoreApplication::processEvents();
+	command(window, IDM_MACRO_STOPRECORDINGMACRO);
+	// Reset the fixture through the editor like a user retyping the original:
+	// the save publishes a disk revision the application itself knows.
+	page->send(SCI_SETUNDOCOLLECTION, 0);
+	page->send(SCI_CLEARALL);
+	page->send(SCI_SETUNDOCOLLECTION, 1);
+	page->sends(SCI_ADDTEXT, scanOriginal.size(), scanOriginal.constData());
+	tabs.setCurrentWidget(page);
+	QCoreApplication::processEvents();
+	command(window, IDM_FILE_SAVE);
+	for (int i = 0; i < 20; ++i)
+		QCoreApplication::processEvents();
+	require(bytes(scanTargetName) == "\xef\xbb\xbf" + scanOriginal, "fixture restored through a real save");
+	typeQ();
+	// The actual test: accepted batch replacement of the recorded macro, then
+	// an immediate hard exit — no further event processing, no cleanup.
+	answerReplaceConfirm();
+	command(window, IDM_MACRO_PLAYBACKRECORDEDMACRO);
+	pumpBatch();
+	const auto editorExpected = "Q" + replacedScan();
+	require(text(*page) == editorExpected, "editor shows the exact replacement synchronously");
+	require(!page->send(SCI_GETMODIFY), "document clean after the successful batch replacement");
+	require(bytes(scanTargetName) == "\xef\xbb\xbf" + editorExpected, "published disk bytes exact");
+	require(bytes(scanDirName + u'/' + QStringLiteral("соседний.txt")).contains(u8"итог"), "neighbor file replaced");
+	std::puts("PASS batch-replacement consistent return before the crash");
+	fflush(stdout);
+	::_exit(0);
+}
+
+void replaceCrashVerify(QMainWindow &window, QTabWidget &tabs)
+{
+	int fileTab = -1, draftTab = -1;
+	for (int i = 0; i < tabs.count(); ++i)
+	{
+		const QString title = tabs.tabText(i);
+		if (title.contains(QStringLiteral("замена.txt")))
+			fileTab = i;
+		else if (title.contains(QStringLiteral("новый")))
+			draftTab = i;
+	}
+	require(fileTab >= 0, "scan target tab restored");
+	require(!tabs.tabText(fileTab).contains(u'*'), "restored scan target is clean, not pre-replacement dirty");
+	auto &page = pageAt(tabs, fileTab);
+	require(text(page) == "Q" + replacedScan(), "restored text is the published replacement, not the stale backup");
+	require(!page.send(SCI_GETMODIFY), "restored scan target unmodified");
+	require(draftTab >= 0, "unrelated draft tab restored");
+	require(tabs.tabText(draftTab).contains(u'*'), "unrelated draft keeps its unsaved indicator");
+	require(text(pageAt(tabs, draftTab)) == "!", "unrelated draft bytes exact");
+	std::puts("PASS batch-replacement crash recovery is the published state");
+	fflush(stdout);
+	::_exit(0);
+}
+
 void verify()
 {
 	QMainWindow *window = nullptr;
@@ -733,6 +887,16 @@ void verify()
 		viewportStage(*window, *tabs, stage);
 	else if (stage == "selections-save" || stage == "selections-open")
 		selectionStage(*tabs, stage == "selections-save");
+	else if (stage == "replcrash-prepare")
+	{
+		replaceCrashPrepare(*window, *tabs);
+		return;
+	}
+	else if (stage == "replcrash-verify")
+	{
+		replaceCrashVerify(*window, *tabs);
+		return;
+	}
 	else if (stage == "clear-history-crash")
 	{
 		require(tabs->count() == 2 && tabs->tabText(1) == bomName, "clean neighbor and the UTF-8 BOM file opened");

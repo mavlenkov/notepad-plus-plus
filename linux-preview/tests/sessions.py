@@ -158,6 +158,21 @@ def exercise(root, env):
     assert alias_file.read_bytes() == "ⅰ!".encode()
     print("PASS CP932 original spellings survive restart recovery, save and explicit UTF-8 conversion")
 
+    # Batch replacement crash consistency: the successful Replace in Files
+    # publishes disk bytes, the live document and the save point before any
+    # session snapshot — an immediate hard exit must recover exactly that.
+    repl = Profile(root / "replcrash", env)
+    scan = repl.directory / "скан"
+    scan.mkdir()
+    scan_original = "метка первая\r\n".encode() + b"\0" + "метка вторая\r\n".encode()
+    (scan / "замена.txt").write_bytes(b"\xef\xbb\xbf" + scan_original)
+    (scan / "соседний.txt").write_bytes("метка соседняя\r\n".encode())
+    repl.run("replcrash-prepare", "скан/замена.txt")
+    repl.run("replcrash-verify")
+    expected_disk = b"\xef\xbb\xbf" + b"Q" + scan_original.replace("метка".encode(), "итог".encode())
+    assert (scan / "замена.txt").read_bytes() == expected_disk, "published bytes survive the crash"
+    print("PASS batch-replacement crash recovery: published state restored, unrelated draft kept, disk exact")
+
     mixed = Profile(root / "spellings", env)
     (mixed.directory / "mixed.txt").write_bytes(bytes.fromhex("eeeffa4061"))
     mixed.run("spell-edit", "mixed.txt")
