@@ -7541,8 +7541,22 @@ PreviewWindow::PreviewWindow(TrackEdit track, EditorGone editorGone, ForgetDocum
 		if (auto *editor = currentDocument())
 			editor->setFocus();
 	};
-	centralLayout->addWidget(_incrementalFind);
-	centralLayout->addWidget(_splitter, 1);
+	// NPPM_INTERNAL_INCSEARCHBARPOSITION of the original: the bar is docked above
+	// or below the editor area and the position persists in the find history.
+	if (_incrementalFind->atTop())
+	{
+		centralLayout->addWidget(_incrementalFind);
+		centralLayout->addWidget(_splitter, 1);
+	}
+	else
+	{
+		centralLayout->addWidget(_splitter, 1);
+		centralLayout->addWidget(_incrementalFind);
+	}
+	_incrementalFind->relocate = [this, centralLayout](bool atTop) {
+		centralLayout->removeWidget(_incrementalFind);
+		centralLayout->insertWidget(atTop ? 0 : 1, _incrementalFind);
+	};
 	setCentralWidget(central);
 	for (auto *view : _views)
 	{

@@ -9,6 +9,9 @@
 #include <QDialog>
 #include <QFile>
 #include <QKeyEvent>
+#include <QLayout>
+#include <QSettings>
+#include <QTest>
 #include <QLabel>
 #include <QLineEdit>
 #include <QMainWindow>
@@ -195,12 +198,111 @@ void incremental(Editor &e)
 			counted = true;
 	check(counted, "count checkbox reports the total of two matches");
 
+	// Unchecking Highlight all must remove its marks immediately while leaving the
+	// search itself alive; the checkbox decides between painting and clearing.
+	highlightAll->setChecked(false);
+	check(e.page.send(SCI_INDICATORVALUEAT, incIndicator, 1) == 0, "unchecking highlight-all clears the incremental indicator");
+	check(e.page.send(SCI_INDICATORVALUEAT, incIndicator, 6) == 0, "unchecking highlight-all clears the second match too");
+
+	// Count follows document edits with the bar still open: a third beta added to
+	// the text must be counted on the next search, nothing is cached across runs.
+	{
+		const QByteArray extra = " beta";
+		e.page.send(SCI_APPENDTEXT, extra.size(), reinterpret_cast<sptr_t>(extra.constData()));
+		QKeyEvent again(QEvent::KeyPress, Qt::Key_Return, Qt::NoModifier);
+		field->setFocus();
+		QCoreApplication::sendEvent(field, &again);
+		bool three = false;
+		for (auto *label : incBar(e.window)->findChildren<QLabel *>())
+			if (label->text().contains(QStringLiteral("/3")))
+				three = true;
+		check(three, "count recounts after the document edit");
+	}
+
+	// Count belongs to the active document: switching tabs and re-running the
+	// search reports the matches of the newly active editor, whatever they are.
+	{
+		const int current = e.tabs.currentIndex();
+		const int other = (current + 1) % e.tabs.count();
+		auto *otherPage = qobject_cast<ScintillaEditBase *>(e.tabs.widget(other));
+		check(otherPage, "second tab is a real editor");
+		// Seed the neighbor with a controlled fixture through the same pristine-load
+		// technique, so the expected count does not depend on earlier stages.
+		const QByteArray fixture = "beta uno beta dos beta tres beta";
+		otherPage->send(SCI_SETUNDOCOLLECTION, 0);
+		otherPage->send(SCI_CLEARALL);
+		otherPage->sends(SCI_ADDTEXT, fixture.size(), fixture.constData());
+		otherPage->send(SCI_EMPTYUNDOBUFFER);
+		const auto chflags = otherPage->send(SCI_GETCHANGEHISTORY);
+		otherPage->send(SCI_SETCHANGEHISTORY, 0);
+		otherPage->send(SCI_SETCHANGEHISTORY, chflags);
+		otherPage->send(SCI_SETSAVEPOINT);
+		otherPage->send(SCI_SETUNDOCOLLECTION, 1);
+		int occurrences = 0;
+		for (int at = 0; (at = fixture.indexOf("beta", at)) >= 0; at += 4)
+			++occurrences;
+		check(occurrences == 4, "fixture has four betas");
+		e.tabs.setCurrentIndex(other);
+		QCoreApplication::processEvents();
+		QKeyEvent again(QEvent::KeyPress, Qt::Key_Return, Qt::NoModifier);
+		field->setFocus();
+		QCoreApplication::sendEvent(field, &again);
+		const QString expected = QStringLiteral("/%1").arg(occurrences);
+		bool belongs = false;
+		for (auto *label : incBar(e.window)->findChildren<QLabel *>())
+			if (label->text().contains(expected))
+				belongs = true;
+		check(belongs, "count belongs to the active tab after switching");
+		e.tabs.setCurrentIndex(current);
+		QCoreApplication::processEvents();
+	}
+
+	// F3/Shift+F3 inside the bar drive the incremental query itself rather than
+	// the application-wide repeat-search command.
+	{
+		e.reset("x alpha y alpha z alpha");
+		e.caret(0);
+		field = incBar(e.window)->findChild<QLineEdit *>();
+		field->setText(QStringLiteral("alpha"));
+		const auto firstAlpha = 2, secondAlpha = 10;
+		check(e.pos() == firstAlpha + 5, "typing seeds the first alpha");
+		field->setFocus();
+		QTest::keyClick(field, Qt::Key_F3);
+		check(e.pos() == secondAlpha + 5 && e.anchor() == secondAlpha, "F3 inside the bar advances the incremental query");
+		QTest::keyClick(field, Qt::Key_F3, Qt::ShiftModifier);
+		check(e.pos() == firstAlpha && e.anchor() == firstAlpha + 5, "Shift+F3 inside the bar reverses the incremental query");
+	}
+
+	// The up/down toggle moves the bar below/above the editor area without
+	// losing the query, the selection or the options, and persists for restart.
+	{
+		QAbstractButton *move = nullptr;
+		for (auto *button : incBar(e.window)->findChildren<QAbstractButton *>())
+			if (button->text() == QStringLiteral("˄") || button->text() == QStringLiteral("˅"))
+				move = button;
+		check(move, "up/down toggle button exists");
+		auto *layout = incBar(e.window)->parentWidget()->layout();
+		const int before = layout->indexOf(incBar(e.window));
+		check(before >= 0, "bar is docked in the central layout");
+		const auto posBefore = e.pos(), anchorBefore = e.anchor();
+		move->click();
+		const int after = layout->indexOf(incBar(e.window));
+		check(after >= 0 && after != before, "toggle redocks the bar to the other edge");
+		check(field->text() == QStringLiteral("alpha"), "moving the bar keeps the query");
+		check(e.pos() == posBefore && e.anchor() == anchorBefore, "moving the bar keeps the selection");
+		check(countBox->isChecked() && !highlightAll->isChecked(), "moving the bar keeps the options");
+		// Finish the stage docked at the top so the restart stage verifies persistence.
+		if (layout->indexOf(incBar(e.window)) != 0)
+			move->click();
+		check(layout->indexOf(incBar(e.window)) == 0, "bar left docked at the top for the restart stage");
+	}
+
 	// Escape closes: indicator cleared, focus returns to the editor, bytes unchanged.
 	QKeyEvent escape(QEvent::KeyPress, Qt::Key_Escape, Qt::NoModifier);
 	QCoreApplication::sendEvent(field, &escape);
 	check(!incBar(e.window)->isVisible(), "Escape hides the bar");
 	check(e.page.send(SCI_INDICATORVALUEAT, incIndicator, 1) == 0, "closing clears the incremental indicator");
-	check(e.text() == "Beta beta", "incremental search never modifies the document");
+	check(e.text() == "x alpha y alpha z alpha", "incremental search never modifies the document");
 
 	// Russian needle in a CRLF document.
 	e.reset(QString::fromUtf8("привет\r\nмир привет\r\nпривет").toUtf8());
@@ -527,12 +629,31 @@ void verify()
 			auto *page = tabs ? qobject_cast<ScintillaEditBase *>(tabs->currentWidget()) : nullptr;
 			check(page, "real editor");
 			Editor editor{*window, *tabs, *page};
-					incremental(editor);
-					findChars(editor);
-					changeHistory(editor);
-					bothViews(editor);
-					std::puts("PASS incremental search, find-characters-in-range and change history");
+			if (qEnvironmentVariableIsSet("PREVIEW_TEST_RESTART"))
+			{
+				// The previous stage left the bar docked at the top; the persisted
+				// position must rebuild the layout the same way after a restart.
+				QWidget *bar = nullptr;
+				for (auto *entry : window->findChildren<QLineEdit *>())
+					if (entry->parentWidget() && entry->parentWidget()->findChild<QCheckBox *>())
+						bar = entry->parentWidget();
+				check(bar, "restart: incremental bar exists");
+				check(bar->parentWidget()->layout()->indexOf(bar) == 0,
+					"restart: persisted incrementalSearchBarAtTop rebuilds the bar above the editor");
+				std::puts("PASS incremental bar position persisted across restart");
+				fflush(stdout);
+				::_exit(0);
+			}
+			incremental(editor);
+			findChars(editor);
+			changeHistory(editor);
+			bothViews(editor);
+			std::puts("PASS incremental search, find-characters-in-range and change history");
 			fflush(stdout);
+			// Same-process QSettings objects on one file share the backing store, so
+			// syncing this sibling instance flushes the product's pending writes
+			// (the bar position) even though the probe exits without destructors.
+			QSettings(QSettings::IniFormat, QSettings::UserScope, "notepad-plus-plus", "linux-preview").sync();
 			// The probe leaves dirty documents on purpose (dirty-state protection
 			// checks); quitting through the event loop would block on the very
 			// save prompts the test just proved correct.

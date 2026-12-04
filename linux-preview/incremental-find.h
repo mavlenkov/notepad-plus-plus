@@ -11,6 +11,7 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QSettings>
+#include <QShortcut>
 #include <QToolButton>
 
 #include "mark.h"
@@ -34,50 +35,6 @@ inline QByteArray encode(const ScintillaEditBase &editor, const QString &text)
 	return bytes;
 }
 
-// Returns the start of the match or -1, mirroring the native FirstIncremental/NextIncremental zones.
-inline sptr_t findOnce(ScintillaEditBase &editor, const QByteArray &needle, bool forward, bool advance, bool matchCase,
-	sptr_t *matchEnd = nullptr)
-{
-	if (needle.isEmpty())
-		return -1;
-	const auto length = editor.send(SCI_GETLENGTH);
-	const auto anchor = editor.send(SCI_GETANCHOR);
-	const auto caret = editor.send(SCI_GETCURRENTPOS);
-	const sptr_t selMin = std::min(anchor, caret), selMax = std::max(anchor, caret);
-	sptr_t start, end;
-	if (forward)
-	{
-		start = advance ? selMin + 1 : selMin;
-		end = length;
-	}
-	else
-	{
-		start = advance ? selMax - 1 : selMax;
-		end = 0;
-	}
-	editor.send(SCI_SETSEARCHFLAGS, matchCase ? SCFIND_MATCHCASE : 0);
-	const auto positionOf = [&](sptr_t from, sptr_t to) -> sptr_t {
-		editor.send(SCI_SETTARGETSTART, from);
-		editor.send(SCI_SETTARGETEND, to);
-		return editor.send(SCI_SEARCHINTARGET, needle.size(), reinterpret_cast<sptr_t>(needle.constData()));
-	};
-	sptr_t found = positionOf(start, end);
-	bool wrapped = false;
-	if (found < 0)
-	{
-		// Incremental search always wraps, reporting the boundary crossing in the status line.
-		found = positionOf(forward ? 0 : length, forward ? start : end);
-		wrapped = found >= 0;
-	}
-	if (found < 0)
-		return -1;
-	if (matchEnd)
-		*matchEnd = editor.send(SCI_GETTARGETEND);
-	return found;
-}
-
-inline int findStatusWrapped(bool forward) { return forward ? 2 : 1; } // 1: top reached, 2: end reached
-
 struct Result
 {
 	sptr_t start = -1, end = -1;
@@ -88,7 +45,6 @@ inline Result search(ScintillaEditBase &editor, const QByteArray &needle, bool f
 {
 	Result result;
 	sptr_t end = -1;
-	// findOnce hides whether the wrap happened; reproduce the zone logic to report it.
 	const auto length = editor.send(SCI_GETLENGTH);
 	const auto anchor = editor.send(SCI_GETANCHOR);
 	const auto caret = editor.send(SCI_GETCURRENTPOS);
@@ -193,11 +149,14 @@ public:
 		_label = new QLabel(this);
 		_field = new QLineEdit(this);
 		_field->installEventFilter(this);
+		// IDC_GOUPDOWN_TOGGLE_BUTTON of the original: the glyph shows where the bar
+		// will move, so the docked-at-top bar carries the down arrow.
+		_moveUpDown = new QToolButton(this);
 		_previous = new QToolButton(this);
-		_previous->setText(QStringLiteral("▲"));
+		_previous->setText(QStringLiteral("<"));
 		_previous->setToolTip(NppUiLanguage::menu("Commands", QString::number(4309))); // Find Previous fallback below
 		_next = new QToolButton(this);
-		_next->setText(QStringLiteral("▼"));
+		_next->setText(QStringLiteral(">"));
 		_matchCase = new QCheckBox(this);
 		_highlightAll = new QCheckBox(this);
 		_count = new QCheckBox(this);
@@ -207,6 +166,7 @@ public:
 		_close = new QToolButton(this);
 		_close->setText(QStringLiteral("✕"));
 		_close->setAutoRaise(true);
+		layout->addWidget(_moveUpDown);
 		layout->addWidget(_label);
 		layout->addWidget(_field, 1);
 		layout->addWidget(_previous);
@@ -222,26 +182,52 @@ public:
 			_matchCase->setChecked(_settings->value(QStringLiteral("Search/incrementalMatchCase"), false).toBool());
 			_highlightAll->setChecked(_settings->value(QStringLiteral("Search/incrementalHighlightAll"), false).toBool());
 			_count->setChecked(_settings->value(QStringLiteral("Search/incrementalCount"), false).toBool());
+			// FindHistory._incrementalSearchBarAtTop of the original defaults to the bottom.
+			_atTop = _settings->value(QStringLiteral("Search/incrementalSearchBarAtTop"), false).toBool();
 		}
-		connect(_field, &QLineEdit::textChanged, this, [this] { run(false, forward(), true); });
+		_moveUpDown->setText(_atTop ? QStringLiteral("˅") : QStringLiteral("˄"));
+		connect(_moveUpDown, &QToolButton::clicked, this, [this] {
+			_atTop = !_atTop;
+			_moveUpDown->setText(_atTop ? QStringLiteral("˅") : QStringLiteral("˄"));
+			if (_settings)
+				_settings->setValue(QStringLiteral("Search/incrementalSearchBarAtTop"), _atTop);
+			// Moving the bar must not disturb the query, the selection, the focus or the options.
+			if (relocate)
+				relocate(_atTop);
+		});
+		// F3/Shift+F3 inside the bar belong to the incremental query, mirroring the
+		// accelerator table the original installs for its increment dialog
+		// (processIncrFindAccel): they must win over the application-wide find-next keys.
+		auto *forward3 = new QShortcut(QKeySequence(Qt::Key_F3), this);
+		forward3->setContext(Qt::WidgetWithChildrenShortcut);
+		connect(forward3, &QShortcut::activated, this, [this] { run(true, true); });
+		auto *backward3 = new QShortcut(QKeySequence(Qt::SHIFT + Qt::Key_F3), this);
+		backward3->setContext(Qt::WidgetWithChildrenShortcut);
+		connect(backward3, &QShortcut::activated, this, [this] { run(true, false); });
+		connect(_field, &QLineEdit::textChanged, this, [this] { run(false, true); });
 		connect(_previous, &QToolButton::clicked, this, [this] { run(true, false); });
 		connect(_next, &QToolButton::clicked, this, [this] { run(true, true); });
 		connect(_matchCase, &QCheckBox::toggled, this, [this](bool checked) {
 			if (_settings)
 				_settings->setValue(QStringLiteral("Search/incrementalMatchCase"), checked);
-			run(false, forward(), true, true);
+			run(false, true, true);
 		});
 		connect(_highlightAll, &QCheckBox::toggled, this, [this](bool checked) {
 			if (_settings)
 				_settings->setValue(QStringLiteral("Search/incrementalHighlightAll"), checked);
-			if (auto *editor = _editor())
-				NppIncrementalFind::highlight(*editor, needle(), matchCase());
+			if (auto *view = _editor())
+			{
+				view->send(SCI_SETINDICATORCURRENT, SCE_UNIVERSAL_FOUND_STYLE_INC);
+				view->send(SCI_INDICATORCLEARRANGE, 0, view->send(SCI_GETLENGTH));
+				const auto bytes = needle();
+				if (checked && !bytes.isEmpty())
+					NppIncrementalFind::highlight(*view, bytes, matchCase());
+			}
 		});
 		connect(_count, &QCheckBox::toggled, this, [this](bool checked) {
 			if (_settings)
 				_settings->setValue(QStringLiteral("Search/incrementalCount"), checked);
-			_counted.clear();
-			run(false, forward(), true);
+			run(false, true);
 		});
 		connect(_close, &QToolButton::clicked, this, [this] { dismiss(); });
 		hide();
@@ -249,6 +235,9 @@ public:
 
 	std::function<ScintillaEditBase *()> editor;
 	std::function<void()> refocus;
+	// Implemented by the host window: re-dock the bar above or below the editor area.
+	std::function<void(bool)> relocate;
+	bool atTop() const { return _atTop; }
 
 	void translate()
 	{
@@ -272,18 +261,14 @@ public:
 				active->send(SCI_GETSELTEXT, 0, reinterpret_cast<sptr_t>(bytes.data()));
 				bytes.resize(static_cast<int>(length));
 				if (!bytes.contains('\0') && !bytes.contains('\r') && !bytes.contains('\n'))
-				{
-					_seeding = true;
 					_field->setText(QString::fromUtf8(bytes));
-					_seeding = false;
-				}
 			}
 		}
 		show();
 		_field->setFocus();
 		_field->selectAll();
 		if (!_field->text().isEmpty())
-			run(false, true, true);
+			run(false, true);
 	}
 
 	// Ctrl+Alt+I inside the bar first returns focus to the edit field, then repeats forward.
@@ -308,7 +293,6 @@ public:
 				view->send(SCI_INDICATORCLEARRANGE, 0, view->send(SCI_GETLENGTH));
 			}
 		hide();
-		_counted.clear();
 		if (refocus)
 			refocus();
 	}
@@ -335,7 +319,6 @@ protected:
 
 private:
 	ScintillaEditBase *_editor() const { return editor ? editor() : nullptr; }
-	bool forward() const { return true; }
 	bool matchCase() const { return _matchCase->isChecked(); }
 	QByteArray needle() const
 	{
@@ -344,7 +327,7 @@ private:
 		return {};
 	}
 
-	void run(bool advance, bool forwardDirection, bool updateHighlight = false, bool caseChanged = false)
+	void run(bool advance, bool forwardDirection, bool caseChanged = false)
 	{
 		auto *view = _editor();
 		if (!view || !isVisible())
@@ -357,15 +340,13 @@ private:
 			int nth = 0, total = 0;
 			if (_count->isChecked())
 			{
-				if (_countedNeedle != bytes || _countedCase != matchCase() || _counted.isEmpty())
-				{
-					_counted = NppIncrementalFind::matches(*view, bytes, matchCase());
-					_countedNeedle = bytes;
-					_countedCase = matchCase();
-				}
-				total = static_cast<int>(_counted.size());
+				// Like the original, the count always describes the active document in
+				// its current state — edits, undo/redo, tab and view switches invalidate
+				// it (reInitCount), so nothing is cached across two searches.
+				const auto found = NppIncrementalFind::matches(*view, bytes, matchCase());
+				total = static_cast<int>(found.size());
 				for (int i = 0; i < total; ++i)
-					if (_counted[i].first == result.start && _counted[i].second == result.end)
+					if (found[i].first == result.start && found[i].second == result.end)
 					{
 						nth = i + 1;
 						break;
@@ -385,17 +366,24 @@ private:
 				const auto anchor = view->send(SCI_GETANCHOR), caret = view->send(SCI_GETCURRENTPOS);
 				view->send(SCI_SETSEL, static_cast<sptr_t>(-1), std::min(anchor, caret));
 			}
+			// setFindStatus of the original: the counter comes first and the localized
+			// wrap message follows after " - "; "not found" replaces everything.
 			QString status;
 			if (result.start < 0)
 				status = NppUiLanguage::misc("IncrementalFind-FSNotFound", QStringLiteral("Phrase not found"));
-			else if (result.wrapped)
-				status = NppUiLanguage::misc(forwardDirection ? "IncrementalFind-FSEndReached" : "IncrementalFind-FSTopReached",
-					QStringLiteral("Wrapped"));
-			if (_count->isChecked() && total > 0)
+			else
 			{
-				if (!status.isEmpty())
-					status += QStringLiteral(" — ");
-				status += QStringLiteral("%1/%2").arg(nth).arg(total);
+				if (_count->isChecked() && total > 0)
+					status = QStringLiteral("%1/%2").arg(nth).arg(total);
+				if (result.wrapped)
+				{
+					const auto message = NppUiLanguage::misc(forwardDirection ? "IncrementalFind-FSEndReached" : "IncrementalFind-FSTopReached",
+						QStringLiteral("Wrapped"));
+					if (status.isEmpty())
+						status = message;
+					else
+						status += QStringLiteral(" - ") + message;
+				}
 			}
 			_status->setText(status);
 		}
@@ -411,10 +399,7 @@ private:
 	QSettings *_settings;
 	QLabel *_label, *_status;
 	QLineEdit *_field;
-	QToolButton *_previous, *_next, *_close;
+	QToolButton *_previous, *_next, *_close, *_moveUpDown;
 	QCheckBox *_matchCase, *_highlightAll, *_count;
-	QList<std::pair<sptr_t, sptr_t>> _counted;
-	QByteArray _countedNeedle;
-	bool _countedCase = false;
-	bool _seeding = false;
+	bool _atTop = false;
 };
