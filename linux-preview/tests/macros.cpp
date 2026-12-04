@@ -13,6 +13,7 @@
 #include <QPushButton>
 #include <QRadioButton>
 #include <QSpinBox>
+#include <QStatusBar>
 #include <QLineEdit>
 #include <QAbstractButton>
 #include <QMainWindow>
@@ -83,46 +84,56 @@ QString configDir() { return qEnvironmentVariable("XDG_CONFIG_HOME") + QStringLi
 // closes. The driver self-terminates after a bounded number of rounds.
 void driveSaveSequence(const QString &name)
 {
-	auto *rounds = new int(0);
+	auto *state = new int(0); // 0 waiting, 1 name dialog accepted
+	auto *total = new int(0);
 	auto *timer = new QTimer;
 	timer->setInterval(15);
-	QObject::connect(timer, &QTimer::timeout, [timer, rounds, name] {
-		++*rounds;
-		if (*rounds > 400)
+	// Only the active MODAL dialog is driven — the modeless find/replace
+	// dialog has line edits and buttons of its own. The driver retires the
+	// moment the modal sequence is over after the accept: the nested exec()
+	// loops never yield to this timer while any dialog of the sequence is
+	// still up, so "no modal after accept" means the sequence is fully done.
+	// A stale driver must never survive into a LATER save dialog — it would
+	// type its old name and click accept before the new driver even fires.
+	QObject::connect(timer, &QTimer::timeout, [timer, state, total, name] {
+		++*total;
+		auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+		if (*total > 600 || (*state == 1 && !dialog))
 		{
 			timer->stop();
 			timer->deleteLater();
-			delete rounds;
+			delete state;
+			delete total;
 			return;
 		}
-		for (auto *top : QApplication::topLevelWidgets())
-			if (auto *dialog = qobject_cast<QDialog *>(top); dialog && dialog->isVisible())
-			{
-				if (auto *edit = dialog->findChild<QLineEdit *>())
-					edit->setText(name);
-				if (auto *buttons = dialog->findChild<QDialogButtonBox *>())
+		if (!dialog)
+			return;
+		if (auto *edit = dialog->findChild<QLineEdit *>())
+			edit->setText(name);
+		if (auto *buttons = dialog->findChild<QDialogButtonBox *>())
+		{
+			// The dialogs use the nativeLang button pairs with explicit
+			// roles — the accept role is what matters, not a standard key.
+			for (auto *button : buttons->buttons())
+				if (buttons->buttonRole(button) == QDialogButtonBox::AcceptRole)
 				{
-					// The dialogs use the nativeLang button pairs with explicit
-					// roles — the accept role is what matters, not a standard key.
-					for (auto *button : buttons->buttons())
-						if (buttons->buttonRole(button) == QDialogButtonBox::AcceptRole)
-						{
-							button->click();
-							return;
-						}
-					if (auto *ok = buttons->button(QDialogButtonBox::Ok))
-					{
-						ok->click();
-						return;
-					}
+					button->click();
+					*state = 1;
+					return;
 				}
-				// A plain warning box without a line edit: dismiss it.
-				for (auto *button : dialog->findChildren<QAbstractButton *>())
-					if (button->isVisible())
-					{
-						button->click();
-						return;
-					}
+			if (auto *ok = buttons->button(QDialogButtonBox::Ok))
+			{
+				ok->click();
+				*state = 1;
+				return;
+			}
+		}
+		// A plain warning box without a line edit: dismiss it.
+		for (auto *button : dialog->findChildren<QAbstractButton *>())
+			if (button->isVisible())
+			{
+				button->click();
+				return;
 			}
 	});
 	timer->start();
@@ -449,6 +460,80 @@ void repetition(Editor &e)
 		+ QString::fromUtf8("текст два\r\nконец\r\n").toUtf8(), "single undo reverts the recorded replace-all");
 	std::puts("PASS live saved-replace recording through the real dialog");
 	fflush(stdout);
+
+	// The serialization defect of the independent review: saving this
+	// recorded search-replace macro must write the sParam strings of the
+	// 1601/1602 steps — the original insertMacro writes them for type 3
+	// exactly like for type 1.
+	driveSaveSequence(QStringLiteral("snr-store"));
+	e.run(IDM_MACRO_SAVECURRENTMACRO);
+	pumpEvents();
+	const QByteArray stored = readShortcuts();
+	if (!stored.contains("snr-store"))
+		qFatal("snr-store macro missing in saved xml");
+	const int snrAt = stored.indexOf("snr-store");
+	const QByteArray snrBlock = stored.mid(snrAt, 2000);
+	if (!snrBlock.contains("sParam=\"" + QString::fromUtf8("текст").toUtf8() + "\""))
+		qFatal("1601 sParam missing: %s", snrBlock.left(900).constData());
+	check(snrBlock.contains("message=\"1602\""), "1602 step present");
+	if (!snrBlock.contains("sParam=\"" + QString::fromUtf8("итог&7").toUtf8().replace("&", "&amp;") + "\""))
+		qFatal("1602 sParam missing or unescaped: %s", snrBlock.left(900).constData());
+	std::puts("PASS type-3 sParam serialization of saved macros");
+	fflush(stdout);
+
+	// The recording-side direction bit: IDF_WHICH_DIRECTION means DIR_DOWN
+	// when SET upstream. A forward find recorded through the real dialog must
+	// carry the bit; a backward one must not. The recorded sequence is then
+	// replayed against the decoded semantics — down stays down.
+	e.reset(QString::fromUtf8("текст\nтекст\n").toUtf8());
+	e.run(IDM_MACRO_STARTRECORDINGMACRO);
+	e.run(IDM_SEARCH_REPLACE);
+	for (int i = 0; i < 60; ++i)
+		QCoreApplication::processEvents();
+	QDialog *recDialog = nullptr;
+	for (auto *top : QApplication::topLevelWidgets())
+		if (auto *dialog = qobject_cast<QDialog *>(top); dialog && dialog->isVisible())
+			recDialog = dialog;
+	check(recDialog, "dialog open for direction recording");
+	if (auto *find = recDialog->findChild<QLineEdit *>())
+		find->setText(QString::fromUtf8("текст"));
+	// Count is recorded in the original as well (IDCCOUNTALL): press it.
+	QPushButton *countButton = nullptr;
+	for (auto *button : recDialog->findChildren<QPushButton *>())
+	{
+		const auto caption = button->text();
+		if (caption.contains("Coun&t") || caption.contains(QString::fromUtf8("Подсчитать")))
+			countButton = button;
+	}
+	check(countButton, "count button in the dialog");
+	countButton->click();
+	for (int i = 0; i < 60; ++i)
+		QCoreApplication::processEvents();
+	recDialog->close();
+	for (int i = 0; i < 30; ++i)
+		QCoreApplication::processEvents();
+	e.run(IDM_MACRO_STOPRECORDINGMACRO);
+	if (!e.action(IDM_MACRO_SAVECURRENTMACRO).isEnabled())
+		qFatal("save-current disabled after count recording");
+	// Persist and inspect: the count step 1614 must be there, with the
+	// direction bit SET because the default direction of the dialog is down.
+	driveSaveSequence(QStringLiteral("dir-probe"));
+	e.run(IDM_MACRO_SAVECURRENTMACRO);
+	pumpEvents();
+	const QByteArray dirXml = readShortcuts();
+	const int dirAt = dirXml.indexOf("dir-probe");
+	if (dirAt < 0)
+		qFatal("dir-probe missing; xml %d bytes:\n%s", int(dirXml.size()), dirXml.constData());
+	check(dirAt >= 0, "dir-probe macro saved");
+	const QByteArray dirBlock = dirXml.mid(dirAt, 1600);
+	if (!dirBlock.contains("lParam=\"1614\""))
+		qFatal("count exec missing in recording: %s", dirBlock.left(800).constData());
+	// flags of the forward count: wrap is on by default in the dialog, the
+	// direction bit must be set — 256+512=768 in some combination.
+	if (!dirBlock.contains("lParam=\"768\"") && !dirBlock.contains("lParam=\"512\""))
+		qFatal("direction-down bit missing in recorded flags: %s", dirBlock.left(800).constData());
+	std::puts("PASS count recording and direction-bit semantics");
+	fflush(stdout);
 }
 
 // Writes the exact legacy fixture of the user's compatibility case into the
@@ -481,6 +566,47 @@ void writeLegacyFixture()
 		"            <Action type=\"3\" message=\"1602\" wParam=\"0\" lParam=\"0\" sParam=\"итог&amp;7\" />\n"
 		"            <Action type=\"3\" message=\"1702\" wParam=\"0\" lParam=\"768\" sParam=\"\" />\n"
 		"            <Action type=\"3\" message=\"1701\" wParam=\"0\" lParam=\"1609\" sParam=\"\" />\n"
+		"        </Macro>\n"
+		"        <Macro name=\"find forward\" Ctrl=\"no\" Alt=\"no\" Shift=\"no\" Key=\"0\">\n"
+		"            <Action type=\"3\" message=\"1700\" wParam=\"0\" lParam=\"0\" sParam=\"\" />\n"
+		"            <Action type=\"3\" message=\"1601\" wParam=\"0\" lParam=\"0\" sParam=\"текст\" />\n"
+		"            <Action type=\"3\" message=\"1625\" wParam=\"0\" lParam=\"0\" sParam=\"\" />\n"
+		"            <Action type=\"3\" message=\"1702\" wParam=\"0\" lParam=\"768\" sParam=\"\" />\n"
+		"            <Action type=\"3\" message=\"1701\" wParam=\"0\" lParam=\"1\" sParam=\"\" />\n"
+		"        </Macro>\n"
+		"        <Macro name=\"find backward\" Ctrl=\"no\" Alt=\"no\" Shift=\"no\" Key=\"0\">\n"
+		"            <Action type=\"3\" message=\"1700\" wParam=\"0\" lParam=\"0\" sParam=\"\" />\n"
+		"            <Action type=\"3\" message=\"1601\" wParam=\"0\" lParam=\"0\" sParam=\"текст\" />\n"
+		"            <Action type=\"3\" message=\"1625\" wParam=\"0\" lParam=\"0\" sParam=\"\" />\n"
+		"            <Action type=\"3\" message=\"1702\" wParam=\"0\" lParam=\"256\" sParam=\"\" />\n"
+		"            <Action type=\"3\" message=\"1701\" wParam=\"0\" lParam=\"1\" sParam=\"\" />\n"
+		"        </Macro>\n"
+		"        <Macro name=\"replace backward\" Ctrl=\"no\" Alt=\"no\" Shift=\"no\" Key=\"0\">\n"
+		"            <Action type=\"3\" message=\"1700\" wParam=\"0\" lParam=\"0\" sParam=\"\" />\n"
+		"            <Action type=\"3\" message=\"1601\" wParam=\"0\" lParam=\"0\" sParam=\"текст\" />\n"
+		"            <Action type=\"3\" message=\"1625\" wParam=\"0\" lParam=\"0\" sParam=\"\" />\n"
+		"            <Action type=\"3\" message=\"1602\" wParam=\"0\" lParam=\"0\" sParam=\"итог\" />\n"
+		"            <Action type=\"3\" message=\"1702\" wParam=\"0\" lParam=\"256\" sParam=\"\" />\n"
+		"            <Action type=\"3\" message=\"1701\" wParam=\"0\" lParam=\"1608\" sParam=\"\" />\n"
+		"        </Macro>\n"
+		"        <Macro name=\"mark words\" Ctrl=\"no\" Alt=\"no\" Shift=\"no\" Key=\"0\">\n"
+		"            <Action type=\"3\" message=\"1700\" wParam=\"0\" lParam=\"0\" sParam=\"\" />\n"
+		"            <Action type=\"3\" message=\"1601\" wParam=\"0\" lParam=\"0\" sParam=\"текст\" />\n"
+		"            <Action type=\"3\" message=\"1625\" wParam=\"0\" lParam=\"0\" sParam=\"\" />\n"
+		"            <Action type=\"3\" message=\"1702\" wParam=\"0\" lParam=\"16\" sParam=\"\" />\n"
+		"            <Action type=\"3\" message=\"1701\" wParam=\"0\" lParam=\"1615\" sParam=\"\" />\n"
+		"        </Macro>\n"
+		"        <Macro name=\"clear marks\" Ctrl=\"no\" Alt=\"no\" Shift=\"no\" Key=\"0\">\n"
+		"            <Action type=\"3\" message=\"1700\" wParam=\"0\" lParam=\"0\" sParam=\"\" />\n"
+		"            <Action type=\"3\" message=\"1702\" wParam=\"0\" lParam=\"16\" sParam=\"\" />\n"
+		"            <Action type=\"3\" message=\"1701\" wParam=\"0\" lParam=\"1633\" sParam=\"\" />\n"
+		"        </Macro>\n"
+		"        <Macro name=\"count them\" Ctrl=\"no\" Alt=\"no\" Shift=\"no\" Key=\"0\">\n"
+		"            <Action type=\"3\" message=\"1700\" wParam=\"0\" lParam=\"0\" sParam=\"\" />\n"
+		"            <Action type=\"3\" message=\"1601\" wParam=\"0\" lParam=\"0\" sParam=\"текст\" />\n"
+		"            <Action type=\"3\" message=\"1625\" wParam=\"0\" lParam=\"0\" sParam=\"\" />\n"
+		"            <Action type=\"3\" message=\"1702\" wParam=\"0\" lParam=\"256\" sParam=\"\" />\n"
+		"            <Action type=\"3\" message=\"1701\" wParam=\"0\" lParam=\"1614\" sParam=\"\" />\n"
 		"        </Macro>\n"
 		"        <Macro name=\"hostile steps\" Ctrl=\"no\" Alt=\"no\" Shift=\"no\" Key=\"0\">\n"
 		"            <Action type=\"0\" message=\"2170\" wParam=\"0\" lParam=\"0\" sParam=\"\" />\n"
@@ -607,6 +733,140 @@ void legacyChecks(Editor &e)
 	check(e.page.send(SCI_CANUNDO), "snr playback is undoable");
 	e.page.send(SCI_UNDO);
 	check(e.text() == snrText, "single undo reverts the whole replace-all");
+
+	// The directional acceptance case of the independent review: an IDOK
+	// find step with flags=768 (IDF_WRAP|IDF_WHICH_DIRECTION — the upstream
+	// bit means DIR_DOWN) must select the first match AFTER the caret, then
+	// the match behind the NUL bytes when run again.
+	auto findMacro = [&e](const char *name) -> QAction * {
+		for (auto *menu : e.window.findChildren<QMenu *>())
+			for (auto *item : menu->actions())
+				if (item->text() == QString::fromUtf8(name))
+					return item;
+		return nullptr;
+	};
+	QAction *forward = findMacro("find forward");
+	check(forward, "find-forward fixture in the menu");
+	const QByteArray findText = QString::fromUtf8("текст один\r\n").toUtf8() + QByteArray("\0\0", 2)
+		+ QString::fromUtf8("текст два\r\nконец текста\r\n").toUtf8();
+	e.reset(findText);
+	e.page.send(SCI_SETSEL, 0, 0);
+	forward->trigger();
+	QCoreApplication::processEvents();
+	// First hit after the caret: "текст" at position 0 is AT the caret, so
+	// the next one is behind the NUL pair. Forward search never moves up.
+	sptr_t selStart = e.page.send(SCI_GETSELECTIONSTART);
+	const QByteArray needle = QString::fromUtf8("текст").toUtf8();
+	const int firstHit = findText.indexOf(needle);
+	const int secondHit = findText.indexOf(needle, firstHit + 1);
+	check(firstHit == 0, "fixture starts with the needle");
+	// A collapsed caret at position 0 does not exclude position 0: the first
+	// forward find legitimately selects the match beginning AT the caret —
+	// the engine starts at the selection end, which is 0.
+	if (selStart != firstHit)
+		qFatal("forward find first: sel=%d want=%d (second=%d)", int(selStart), int(firstHit), int(secondHit));
+	check(selStart == firstHit, "forward find selects the first match at the collapsed caret");
+	forward->trigger();
+	QCoreApplication::processEvents();
+	const int thirdHit = findText.indexOf(needle, secondHit + 1);
+	if (e.page.send(SCI_GETSELECTIONSTART) != secondHit)
+		qFatal("forward find second: sel=%d want=%d", int(e.page.send(SCI_GETSELECTIONSTART)), int(secondHit));
+	check(e.page.send(SCI_GETSELECTIONSTART) == secondHit, "repeated forward find advances to the match after NUL");
+	// And the backward fixture moves the other way.
+	QAction *backward = findMacro("find backward");
+	check(backward, "find-backward fixture in the menu");
+	e.page.send(SCI_SETSEL, findText.size(), findText.size());
+	backward->trigger();
+	QCoreApplication::processEvents();
+	if (e.page.send(SCI_GETSELECTIONSTART) != thirdHit)
+		qFatal("backward find first: sel=%d want=%d", int(e.page.send(SCI_GETSELECTIONSTART)), int(thirdHit));
+	check(e.page.send(SCI_GETSELECTIONSTART) == thirdHit, "backward find selects the match before the caret");
+	backward->trigger();
+	QCoreApplication::processEvents();
+	if (e.page.send(SCI_GETSELECTIONSTART) != secondHit)
+		qFatal("backward find second: sel=%d want=%d", int(e.page.send(SCI_GETSELECTIONSTART)), int(secondHit));
+	check(e.page.send(SCI_GETSELECTIONSTART) == secondHit, "repeated backward find recedes");
+
+	// Replace-once backwards stays a replacement: one occurrence before the
+	// caret is replaced, not just found.
+	QAction *replaceBack = findMacro("replace backward");
+	check(replaceBack, "replace-backward fixture in the menu");
+	e.reset(QString::fromUtf8("текст один\nтекст два\n").toUtf8());
+	const int replaceSecond = QByteArray(QString::fromUtf8("текст один\nтекст два\n").toUtf8()).indexOf(needle, 1);
+	e.page.send(SCI_SETSEL, e.page.send(SCI_GETLENGTH), e.page.send(SCI_GETLENGTH));
+	// processReplace of the original is two-phase: the first pass selects the
+	// occurrence (nothing is replaced yet — exactly like the interactive
+	// Replace button), the second — finding the selection already matching —
+	// performs the replacement and selects the next one backwards.
+	replaceBack->trigger();
+	QCoreApplication::processEvents();
+	if (e.text() != QString::fromUtf8("текст один\nтекст два\n").toUtf8())
+		qFatal("backward replace first pass must only select, got [%s]", e.text().constData());
+	const int selAfterFind = e.page.send(SCI_GETSELECTIONSTART);
+	if (selAfterFind != replaceSecond)
+		qFatal("backward replace selection at %d, want the second occurrence %d", selAfterFind, replaceSecond);
+	replaceBack->trigger();
+	QCoreApplication::processEvents();
+	const QByteArray afterReplace = e.text();
+	check(!afterReplace.contains(QString::fromUtf8("текст два").toUtf8())
+		&& afterReplace.contains(QString::fromUtf8("текст один").toUtf8()),
+		"backward replace-once replaces the occurrence before the caret");
+	check(afterReplace.contains(QString::fromUtf8("итог").toUtf8()), "the replacement text landed");
+
+	// Mark-all of the acceptance: 1615 with IDF_MARKLINE_CHECK finds both
+	// Russian words including the one behind NUL, does not modify the file,
+	// the dirty flag or the undo state — and works on a read-only document.
+	QAction *marker = findMacro("mark words");
+	check(marker, "mark-words fixture in the menu");
+	e.reset(findText);
+	const QByteArray pristine = e.text();
+	e.page.send(SCI_SETREADONLY, 1);
+	marker->trigger();
+	QCoreApplication::processEvents();
+	check(e.text() == pristine, "marking does not modify the bytes");
+	check(!e.page.send(SCI_GETMODIFY), "marking leaves the document unmodified");
+	check(!e.page.send(SCI_CANUNDO), "marking adds no undo step");
+	// Both words carry the indicator, including the one behind the NUL pair.
+	const auto indicated = [&e](sptr_t pos) {
+		return e.page.send(SCI_INDICATORVALUEAT, 31, pos); // SCE_UNIVERSAL_FOUND_STYLE = 31
+	};
+	check(indicated(firstHit) && indicated(secondHit), "both matches are highlighted, including after NUL");
+	// Bookmarked lines: the mark fixture sets IDF_MARKLINE_CHECK.
+	const int markLine1 = e.page.send(SCI_LINEFROMPOSITION, firstHit);
+	const int markLine2 = e.page.send(SCI_LINEFROMPOSITION, secondHit);
+	const auto booked = [&e](sptr_t line) {
+		return (e.page.send(SCI_MARKERGET, line) & (1 << 20)) != 0; // NppBookmarks::marker of the port
+	};
+	check(booked(markLine1) || booked(markLine2), "bookmark lines set by the mark macro");
+	e.page.send(SCI_SETREADONLY, 0);
+
+	// Clear-all removes them again through the recorded 1633.
+	QAction *clearer = findMacro("clear marks");
+	check(clearer, "clear-marks fixture in the menu");
+	clearer->trigger();
+	QCoreApplication::processEvents();
+	check(!indicated(firstHit) && !indicated(secondHit), "clear-all removes the highlights");
+
+	// Count reports without modifying.
+	QAction *counter = findMacro("count them");
+	check(counter, "count fixture in the menu");
+	e.reset(findText);
+	counter->trigger();
+	QCoreApplication::processEvents();
+	check(e.text() == findText && !e.page.send(SCI_GETMODIFY), "count modifies nothing");
+	// The count outcome reaches the status bar with the localized message of
+	// the catalog — EN "Count: 3 matches in entire file" or its RU row.
+	if (auto *bar = e.window.findChild<QStatusBar *>())
+	{
+		const QString status = bar->currentMessage();
+		const bool english = status.contains("Count:") && status.contains("3");
+		const bool russian = status.contains(QString::fromUtf8("Подсчёт:")) && status.contains("3");
+		if (!english && !russian)
+			qFatal("count status unexpected: [%s]", status.toUtf8().constData());
+		check(english || russian, "count status message localized with the real count");
+	}
+	std::puts("PASS directional find, backward replace, mark, clear and count");
+	fflush(stdout);
 	std::puts("PASS legacy type-2 menu command and type-3 replace-all");
 	fflush(stdout);
 

@@ -3300,13 +3300,17 @@ void PreviewWindow::execSavedMacroCommand(const NppMacro::Step &step, NppMacro::
 	auto *page = currentDocument();
 	if (!page)
 		return;
-	// The upstream bits, from FindReplaceDlg_rc.h.
-	const unsigned wholeWord = snr.booleans & 1;
-	const unsigned matchCase = snr.booleans & 2;
-	const unsigned dotNewline = snr.booleans & 1024;
-	const unsigned wrap = snr.booleans & 256;
-	const unsigned upwards = snr.booleans & 512;
-	const unsigned inSelection = snr.booleans & 128;
+	// The upstream bits, from FindReplaceDlg_rc.h. IDF_WHICH_DIRECTION means
+	// DIR_DOWN when SET (FindReplaceDlg.h: DIR_DOWN=true, DIR_UP=false) — the
+	// recorded bit is the FORWARD direction.
+	const unsigned wholeWord = snr.booleans & 1;   // IDF_WHOLEWORD
+	const unsigned matchCase = snr.booleans & 2;   // IDF_MATCHCASE
+	const unsigned purgeMarks = snr.booleans & 4;  // IDF_PURGE_CHECK
+	const unsigned bookmarkLine = snr.booleans & 16; // IDF_MARKLINE_CHECK
+	const unsigned inSelection = snr.booleans & 128; // IDF_IN_SELECTION_CHECK
+	const unsigned wrap = snr.booleans & 256;      // IDF_WRAP
+	const unsigned downwards = snr.booleans & 512; // IDF_WHICH_DIRECTION — set means down
+	const unsigned dotNewline = snr.booleans & 1024; // IDF_REDOTMATCHNL
 	unsigned flags = 0;
 	if (wholeWord)
 		flags |= FindDialog::WholeWord;
@@ -3318,36 +3322,83 @@ void PreviewWindow::execSavedMacroCommand(const NppMacro::Step &step, NppMacro::
 		flags |= FindDialog::Wrap;
 	if (inSelection)
 		flags |= FindDialog::InSelection;
+	if (bookmarkLine)
+		flags |= FindDialog::BookmarkLine;
+	if (purgeMarks)
+		flags |= FindDialog::PurgeMarks;
 	const auto mode = static_cast<unsigned>(snr.searchType == 1 ? FindDialog::Mode::Extended
 		: snr.searchType == 2 ? FindDialog::Mode::Regex : FindDialog::Mode::Normal);
 	// WM_FRSAVE_INT of the original stores the value in lParam — see
 	// NppBigSwitch.cpp: recordedMacroStep(wParam, 0, lParam, ..., mtSavedSnR).
 	const int command = static_cast<int>(step.lParam);
+	// execSavedCommand of the original: IDOK honours the recorded direction,
+	// legacy IDC_FINDNEXT/IDC_FINDPREV force theirs; a regex upward single
+	// search or replace is a no-action step upstream (the power-user setting
+	// gates it there; the port engine rejects backward regex itself).
+	if (command == 1615) // IDCMARKALL — the interactive marking path of the port
+	{
+		QString hint;
+		bool succeeded = false;
+		const QString message = markAll(snr.find, mode, flags, hint, succeeded);
+		if (!message.isEmpty())
+			statusBar()->showMessage(message, 3000);
+		return;
+	}
+	if (command == 1633) // IDC_CLEAR_ALL — the interactive clearing path
+	{
+		NppMark::clear(*page, inSelection != 0, bookmarkLine != 0);
+		return;
+	}
 	unsigned action;
+	bool backwards = false;
 	if (command == 1609) // IDREPLACEALL
 		action = static_cast<unsigned>(FindDialog::Action::ReplaceAll);
+	else if (command == 1614) // IDCCOUNTALL
+		action = static_cast<unsigned>(FindDialog::Action::Count);
 	else if (command == 1608) // IDREPLACE
+	{
+		// processReplace of the original: the replacement stays a replacement
+		// in either direction — backwards selects the engine option, never
+		// turns the step into a plain find.
 		action = static_cast<unsigned>(FindDialog::Action::Replace);
-	else if (command == 1615) // IDCMARKALL
-		action = static_cast<unsigned>(FindDialog::Action::MarkAll);
-	else if (command == 1 /*IDOK*/ || command == 1723 /*IDC_FINDNEXT*/)
+		backwards = !downwards;
+	}
+	else if (command == 1) // IDOK — direction from the recorded booleans
+	{
+		backwards = !downwards;
+		action = static_cast<unsigned>(backwards ? FindDialog::Action::Previous : FindDialog::Action::Next);
+	}
+	else if (command == 1723) // IDC_FINDNEXT — legacy: forced down in the original
 		action = static_cast<unsigned>(FindDialog::Action::Next);
-	else if (command == 1721) // IDC_FINDPREV — legacy playback compatibility of the original
+	else if (command == 1721) // IDC_FINDPREV — legacy: forced up in the original
+	{
 		action = static_cast<unsigned>(FindDialog::Action::Previous);
+		backwards = true;
+	}
 	else
-		return; // file/project/opened-files operations: not part of this stage
-	if (upwards && (action == static_cast<unsigned>(FindDialog::Action::Next)
-		|| action == static_cast<unsigned>(FindDialog::Action::Replace)))
-		action = static_cast<unsigned>(FindDialog::Action::Previous);
-	// Regex backwards search is disabled upstream for find/replace-once; the
-	// original makes the step a no-action with a warning. Here the step is
-	// simply not performed — message boxes inside a playback loop would make
-	// macros unusable; the difference is logged in PORTING.md.
-	if (upwards && snr.searchType == 2
+		return; // file/project/opened-files operations: the separate next stage
+	if (backwards)
+		flags |= FindDialog::Backwards;
+	if (backwards && snr.searchType == 2
 		&& (command == 1 || command == 1721 || command == 1608 || command == 1723))
-		return;
+		return; // regex backward search disabled upstream: a no-action step
 	intptr_t count = 0;
-	_search(page, action, mode, flags, snr.find.constData(), snr.replace.constData(), &count);
+	const auto *result = _search(page, action, mode, flags, snr.find.constData(), snr.replace.constData(), &count);
+	// execSavedCommand of the original surfaces the outcome of the bulk
+	// operations on the status bar — count and replace-all produce their
+	// localized N-instantiated messages there.
+	if ((command == 1614 || command == 1609) && count >= 0)
+	{
+		auto message = NppSearchMessages::text(result);
+		message.replace(QStringLiteral("$INT_REPLACE$"), QString::number(count));
+		// getScopeInfoForStatusBar of the original: the trailing scope words
+		// follow the in-selection/wrap/direction of the saved environment.
+		const char *scope = inSelection ? "find-status-scope-selection" : wrap ? "find-status-scope-all" :
+			!downwards ? "find-status-scope-backward" : "find-status-scope-forward";
+		message += u' ' + NppUiLanguage::misc(scope);
+		if (!message.isEmpty())
+			statusBar()->showMessage(message, 3000);
+	}
 }
 
 // Completes the undo actions the playback opened, on whichever live editor of
@@ -3650,7 +3701,10 @@ bool PreviewWindow::saveMacroToShortcuts(const NamedMacro &macro, QString *error
 		// written as portable data. Numeric lengths are meaningless for these
 		// messages — playback takes exactly the saved sParam bytes.
 		action.setAttribute(QStringLiteral("lParam"), step.type == 1 ? QStringLiteral("0") : QString::number(step.lParam));
-		if (step.type == 1)
+		// insertMacro of the original writes sParam unconditionally — string
+		// payloads matter for type 1 (Scintilla text) and type 3 alike (the
+		// 1601/1602 find/replace strings of a saved search command).
+		if (step.type == 1 || step.type == 3)
 			action.setAttribute(QStringLiteral("sParam"), QString::fromUtf8(step.sParam));
 		node.appendChild(action);
 	}
@@ -7904,8 +7958,12 @@ void PreviewWindow::addSearchMenu()
 				execCmd = 1609; // IDREPLACEALL
 			else if (action == FindDialog::Action::MarkAll)
 				execCmd = 1615; // IDCMARKALL
-			else if (action == FindDialog::Action::Next)
-				execCmd = 1; // IDOK
+			else if (action == FindDialog::Action::Count)
+				execCmd = 1614; // IDCCOUNTALL
+			else if (action == FindDialog::Action::ClearMarks)
+				execCmd = 1633; // IDC_CLEAR_ALL
+			else if (action == FindDialog::Action::Next || action == FindDialog::Action::Previous)
+				execCmd = 1; // IDOK — both directions record as IDOK since 7.8.5
 			if (execCmd)
 			{
 				if (flags & FindDialog::WholeWord)
@@ -7921,17 +7979,31 @@ void PreviewWindow::addSearchMenu()
 					if (flags & FindDialog::BookmarkLine)
 						opFlags |= 16; // IDF_MARKLINE_CHECK
 				}
-				if (action == FindDialog::Action::Replace || action == FindDialog::Action::Next)
+				if (execCmd == 1633)
 				{
+					// saveInMacro of the original narrows the clear command to
+					// exactly these two bits, dropping everything else.
+					opFlags = 0;
+					if (flags & FindDialog::BookmarkLine)
+						opFlags |= 16; // IDF_MARKLINE_CHECK
+					if (flags & FindDialog::InSelection)
+						opFlags |= 128; // IDF_IN_SELECTION_CHECK
+				}
+				else
+				{
+					// saveInMacro of the original writes these three bits for
+					// every non-global in-document operation — single find and
+					// replace once, but equally replace-all, count and mark.
 					if (flags & FindDialog::InSelection)
 						opFlags |= 128; // IDF_IN_SELECTION_CHECK
 					if (flags & FindDialog::Wrap)
 						opFlags |= 256; // IDF_WRAP
-					if (flags & FindDialog::Backwards)
-						opFlags |= 512; // IDF_WHICH_DIRECTION
+					// IDF_WHICH_DIRECTION upstream means DIR_DOWN when SET
+					// (FindReplaceDlg.h: DIR_DOWN=true): the bit is the forward
+					// direction, not the backward one.
+					if (!(flags & FindDialog::Backwards))
+						opFlags |= 512; // IDF_WHICH_DIRECTION — set means down
 				}
-				else if (flags & FindDialog::InSelection)
-					opFlags |= 128;
 				const auto pushInt = [this](int msg, sptr_t value) {
 					NppMacro::Step step;
 					step.type = 3;
