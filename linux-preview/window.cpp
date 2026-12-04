@@ -3221,10 +3221,16 @@ void PreviewWindow::macroPlayback(const NppMacro::Macro &macro)
 		}
 		else if (step.type == 3)
 			continue; // saved find/replace commands: no port equivalent, see PORTING.md
-		else if (step.type == 1)
-			editor->send(step.message, step.wParam, reinterpret_cast<sptr_t>(step.sParam.constData()));
-		else
-			editor->send(step.message, step.wParam, step.lParam);
+		else if (NppMacro::isMacroable(step.message, step.type == 1 ? 1 : 0))
+		{
+			// The PlayBack loop of the original runs only macroable Scintilla
+			// messages; anything else in the file (unknown numbers, type
+			// mismatches) is skipped rather than executed blindly.
+			if (step.type == 1)
+				editor->send(step.message, step.wParam, reinterpret_cast<sptr_t>(step.sParam.constData()));
+			else
+				editor->send(step.message, step.wParam, step.lParam);
+		}
 	}
 	// End every opened undo action on a live editor of either view that still
 	// shows the document (the invisible-view swap of the original).
@@ -3448,22 +3454,36 @@ bool PreviewWindow::saveMacroToShortcuts(const NamedMacro &macro, QString *error
 		action.setAttribute(QStringLiteral("type"), step.type);
 		action.setAttribute(QStringLiteral("message"), step.message);
 		action.setAttribute(QStringLiteral("wParam"), QString::number(step.wParam));
-		action.setAttribute(QStringLiteral("lParam"), QString::number(step.lParam));
+		// recordedMacroStep of the original zeroes the numeric lParam of string
+		// steps: the in-memory value is a process address and must never be
+		// written as portable data. Numeric lengths are meaningless for these
+		// messages — playback takes exactly the saved sParam bytes.
+		action.setAttribute(QStringLiteral("lParam"), step.type == 1 ? QStringLiteral("0") : QString::number(step.lParam));
 		if (step.type == 1)
 			action.setAttribute(QStringLiteral("sParam"), QString::fromUtf8(step.sParam));
 		node.appendChild(action);
 	}
 	section.appendChild(node);
+	// Atomic publication exactly like the user-command save: QSaveFile stages
+	// the content and commit() either renames the complete file or leaves the
+	// old bytes entirely untouched — a short write, a full disk or a rename
+	// failure can never truncate the user's shortcuts.xml.
+	QSaveFile out(path);
+	if (!out.open(QIODevice::WriteOnly))
+		return refuse(QStringLiteral("run.save-write"));
 	const QByteArray bytes = serializeShortcutsXml(doc, exists ? current : QByteArray());
-	if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate))
+	if (out.write(bytes) != bytes.size())
 		return refuse(QStringLiteral("run.save-write"));
-	if (file.write(bytes) != bytes.size())
+	if (!out.commit())
 		return refuse(QStringLiteral("run.save-write"));
-	file.close();
-	// The file this instance just wrote is the confirmed content: publish the
-	// hash so the next save can merge again.
-	const QString hash = QString::fromLatin1(QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex());
-	_preferences.setValue(QStringLiteral("run/shortcutsTrustedHash"), hash);
+	// The written content is known by construction — ours, extended over
+	// exactly the confirmed bytes. The baseline and the trust hash are
+	// flushed before the flock is released, so another instance never sees
+	// the new file without its confirmation.
+	_shortcutsBaseline = QString::fromLatin1(QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex());
+	_shortcutsLoadExisted = true;
+	_preferences.setValue(QStringLiteral("run/shortcutsTrustedHash"), _shortcutsBaseline);
+	_preferences.sync();
 	return true;
 }
 

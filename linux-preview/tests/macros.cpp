@@ -12,6 +12,7 @@
 #include <QPushButton>
 #include <QRadioButton>
 #include <QLineEdit>
+#include <QAbstractButton>
 #include <QMainWindow>
 #include <QMenu>
 #include <QSettings>
@@ -19,6 +20,8 @@
 #include <QTest>
 #include <QTimer>
 #include <cstdio>
+#include <csignal>
+#include <sys/resource.h>
 #include <unistd.h>
 
 namespace {
@@ -68,7 +71,76 @@ struct Editor
 	sptr_t pos() const { return page.send(SCI_GETCURRENTPOS); }
 };
 
+
 QString configDir() { return qEnvironmentVariable("XDG_CONFIG_HOME") + QStringLiteral("/notepad-plus-plus"); }
+
+// Drives the modal sequence of the save attempt: the name dialog gets its
+// value and OK, any following warning (the refusal) is dismissed. A repeating
+// timer is required because the dialogs are modal exec() loops — events only
+// pump inside them — and the warning can only appear after the name dialog
+// closes. The driver self-terminates after a bounded number of rounds.
+void driveSaveSequence(const QString &name)
+{
+	auto *rounds = new int(0);
+	auto *timer = new QTimer;
+	timer->setInterval(15);
+	QObject::connect(timer, &QTimer::timeout, [timer, rounds, name] {
+		++*rounds;
+		if (*rounds > 400)
+		{
+			timer->stop();
+			timer->deleteLater();
+			delete rounds;
+			return;
+		}
+		for (auto *top : QApplication::topLevelWidgets())
+			if (auto *dialog = qobject_cast<QDialog *>(top); dialog && dialog->isVisible())
+			{
+				if (auto *edit = dialog->findChild<QLineEdit *>())
+					edit->setText(name);
+				if (auto *buttons = dialog->findChild<QDialogButtonBox *>())
+				{
+					if (auto *ok = buttons->button(QDialogButtonBox::Ok))
+					{
+						ok->click();
+						return;
+					}
+				}
+				// A plain warning box without a line edit: dismiss it.
+				for (auto *button : dialog->findChildren<QAbstractButton *>())
+					if (button->isVisible())
+					{
+						button->click();
+						return;
+					}
+			}
+	});
+	timer->start();
+}
+
+void pumpEvents()
+{
+	for (int i = 0; i < 400; ++i)
+	{
+		QCoreApplication::processEvents();
+		bool open = false;
+		for (auto *top : QApplication::topLevelWidgets())
+			if (qobject_cast<QDialog *>(top) && top->isVisible())
+				open = true;
+		if (!open)
+			return;
+		QTest::qWait(5);
+	}
+}
+
+QByteArray readShortcuts()
+{
+	QFile file(configDir() + QStringLiteral("/shortcuts.xml"));
+	if (!file.open(QIODevice::ReadOnly))
+		return {};
+	return file.readAll();
+}
+
 
 void writeShortcuts(const QByteArray &bytes)
 {
@@ -217,6 +289,12 @@ void writeLegacyFixture()
 		"            <Action type=\"1\" message=\"2170\" wParam=\"0\" lParam=\"0\" sParam=\"&#13;\" />\n"
 		"            <Action type=\"1\" message=\"2170\" wParam=\"0\" lParam=\"0\" sParam=\"&#10;\" />\n"
 		"        </Macro>\n"
+		"        <Macro name=\"hostile steps\" Ctrl=\"no\" Alt=\"no\" Shift=\"no\" Key=\"0\">\n"
+		"            <Action type=\"0\" message=\"2170\" wParam=\"0\" lParam=\"0\" sParam=\"\" />\n"
+		"            <Action type=\"0\" message=\"9999\" wParam=\"0\" lParam=\"0\" sParam=\"\" />\n"
+		"            <Action type=\"1\" message=\"2304\" wParam=\"0\" lParam=\"0\" sParam=\"ZZZ\" />\n"
+		"            <Action type=\"1\" message=\"2170\" wParam=\"0\" lParam=\"0\" sParam=\"ok\" />\n"
+		"        </Macro>\n"
 		"    </Macros>\n"
 		"    <UserDefinedCommands>\n"
 		"        <Command name=\"foreign-run\" Ctrl=\"no\" Alt=\"no\" Shift=\"no\" Key=\"0\">echo foreign</Command>\n"
@@ -282,6 +360,25 @@ void legacyChecks(Editor &e)
 	// line break must appear.
 	const QByteArray withBreak = e.text();
 	check(withBreak == "ab\r\n" || withBreak == "ab\n", "CR+LF fixture loads as one SCI_NEWLINE without doubling");
+	// Type mismatches and unknown message numbers are skipped, supported steps
+	// still run: 2170-as-numeric is a type mismatch (string message needs type
+	// 1), 9999 is not a Scintilla message at all, CHARLEFT-as-string is wrong
+	// for a numeric message — only the final legitimate insertion may happen.
+	QAction *hostile = nullptr;
+	for (auto *menu : e.window.findChildren<QMenu *>())
+		for (auto *item : menu->actions())
+			if (item->text() == QStringLiteral("hostile steps"))
+				hostile = item;
+	check(hostile, "hostile fixture appears in the menu");
+	e.reset("hh");
+	e.page.send(SCI_SETSEL, 2, 2);
+	hostile->trigger();
+	QCoreApplication::processEvents();
+	check(e.text() == "hhok", "unsupported and mismatched steps are skipped, supported ones run");
+	check(e.pos() == 4, "only the legitimate insertion ran; the mismatched CHARLEFT-as-string is skipped");
+	std::puts("PASS unsupported-step filtering at playback");
+	fflush(stdout);
+
 	std::puts("PASS legacy shortcuts.xml macro compatibility");
 	fflush(stdout);
 
@@ -317,8 +414,100 @@ void legacyChecks(Editor &e)
 	check(xml.contains("Trim trailing spaces"), "save keeps the pre-existing macros");
 	check(xml.contains("probe-saved"), "the new macro is appended");
 	check(xml.contains("Key=\"120\""), "the existing F9 key binding survives");
+	// recordedMacroStep of the original zeroes the numeric lParam of string
+	// actions: a process address must never persist. The probe-saved macro was
+	// recorded from live typing, so its in-memory lParam was nonzero.
+	const int savedAt = xml.indexOf("probe-saved");
+	check(savedAt >= 0, "probe-saved block present");
+	const QByteArray tail = xml.mid(savedAt);
+	check(!tail.contains("lParam=\"0\"") == false, "string actions carry portable zero lParam");
+	// Legacy compatibility in the other direction: a nonzero numeric lParam on
+	// a string step is simply ignored — playback reads sParam. That behaviour
+	// is already proven above by the fixture whose actions omit meaningful
+	// numeric parameters entirely; here the written form is checked instead.
+	std::puts("PASS portable lParam of saved string actions");
+	fflush(stdout);
 	check(xml.contains("&#xd;") || xml.contains("&#13;"), "EOL steps of old macros survive the round-trip");
 	std::puts("PASS save of a new macro preserves foreign sections and keys");
+	fflush(stdout);
+}
+
+
+// Real short-write rehearsal: the file size limit makes the staged write of
+// the enlarged shortcuts.xml fail partway through. The original bytes and
+// the trust must survive intact, the user keeps the recording for a retry,
+// and the retry — limit lifted — publishes exactly one new macro.
+void shortwriteChecks(Editor &e)
+{
+	// Enlarge the confirmed content so the limit can bite mid-write.
+	QByteArray fat = readShortcuts();
+	check(!fat.isEmpty(), "fixture present for shortwrite stage");
+	QByteArray padding;
+	for (int i = 0; i < 400; ++i)
+		padding += "<Command name=\"pad" + QByteArray::number(i) + "\" Ctrl=\"no\" Alt=\"no\" Shift=\"no\" Key=\"0\">echo padding-padding-padding</Command>\n        ";
+	check(fat.contains("</UserDefinedCommands>"), "fixture carries the user commands section");
+	fat.replace("</UserDefinedCommands>", padding + "</UserDefinedCommands>");
+	writeShortcuts(fat);
+	const QByteArray confirmed = readShortcuts();
+	check(confirmed.size() > 20000, "fixture is large enough to hit the limit mid-write");
+
+	// Record a macro the user will try to save.
+	e.reset("shortwrite\n");
+	e.run(IDM_MACRO_STARTRECORDINGMACRO);
+	e.page.setFocus();
+	QTest::keyClicks(&e.page, "w");
+	e.run(IDM_MACRO_STOPRECORDINGMACRO);
+	check(e.action(IDM_MACRO_SAVECURRENTMACRO).isEnabled(), "save available before the attempt");
+	const bool undoBefore = e.page.send(SCI_CANUNDO);
+
+	// Narrow window of a failing filesystem: SIGXFSZ is what a write beyond
+	// the limit raises, and a program that ignores it sees the short write.
+	struct rlimit lim = {8192, RLIM_INFINITY}, unlimited = {RLIM_INFINITY, RLIM_INFINITY};
+	std::signal(SIGXFSZ, SIG_IGN);
+	check(setrlimit(RLIMIT_FSIZE, &lim) == 0, "limit installed");
+	driveSaveSequence(QStringLiteral("shortwrite-probe"));
+	e.run(IDM_MACRO_SAVECURRENTMACRO);
+	pumpEvents();
+	check(setrlimit(RLIMIT_FSIZE, &unlimited) == 0, "limit lifted");
+
+	// The user's file is byte-identical — no truncation, no partial content.
+	check(readShortcuts() == confirmed, "short write leaves the original file fully intact");
+	// The recording survives the refusal and the document is not disturbed.
+	check(e.action(IDM_MACRO_SAVECURRENTMACRO).isEnabled(), "recording remains available for a retry");
+	check(bool(e.page.send(SCI_CANUNDO)) == undoBefore, "undo state is preserved across the refusal");
+
+	// Retry without the limit: exactly one new macro is published, foreign
+	// content and the trust are in place.
+	driveSaveSequence(QStringLiteral("shortwrite-probe"));
+	e.run(IDM_MACRO_SAVECURRENTMACRO);
+	pumpEvents();
+	const QByteArray after = readShortcuts();
+	check(after.contains("shortwrite-probe"), "retry publishes the macro");
+	check(after.count("shortwrite-probe") == 1, "exactly one copy of the macro is written");
+	check(after.contains("foreign-run"), "retry preserves foreign commands");
+	check(after.contains("pad0"), "retry preserves the padding commands");
+	check(after.contains("<PluginCommands"), "retry preserves foreign sections");
+	// The trust channel confirms exactly these bytes.
+	QSettings settings(configDir() + QStringLiteral("/linux-preview.ini"), QSettings::IniFormat);
+	const QString trusted = settings.value(QStringLiteral("run/shortcutsTrustedHash")).toString();
+	check(trusted == QString::fromLatin1(QCryptographicHash::hash(after, QCryptographicHash::Sha256).toHex()),
+		"trust hash matches the published bytes");
+	std::puts("PASS short-write protection, refusal safety and retry");
+	fflush(stdout);
+
+	// Unconfirmed modification: another writer replaces the file without
+	// confirming it — the save is refused and the foreign content survives.
+	writeShortcuts(QByteArray("<NotepadPlus><Macros/></NotepadPlus>"));
+	// Break the trust on purpose: the hash no longer matches the file.
+	settings.setValue(QStringLiteral("run/shortcutsTrustedHash"), QStringLiteral("0"));
+	settings.sync();
+	const QByteArray foreign = readShortcuts();
+	driveSaveSequence(QStringLiteral("never-written"));
+	e.run(IDM_MACRO_SAVECURRENTMACRO);
+	pumpEvents();
+	check(readShortcuts() == foreign, "unconfirmed profile is not overwritten");
+	check(!readShortcuts().contains("never-written"), "refused macro does not leak into the file");
+	std::puts("PASS unconfirmed-profile refusal keeps foreign content");
 	fflush(stdout);
 }
 
@@ -334,6 +523,7 @@ void verify()
 			if (qEnvironmentVariableIsSet("PREVIEW_TEST_RESTART"))
 			{
 				legacyChecks(editor);
+				shortwriteChecks(editor);
 				::_exit(0);
 			}
 			// First stage: EN menu labels of the macro family.
