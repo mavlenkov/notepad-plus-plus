@@ -3,7 +3,9 @@ set -euo pipefail
 preview=$(cd -- "$(dirname -- "$0")/.." && pwd)
 mkdir -p -- "$preview/work/session-file-check"
 case_dir=$(mktemp -d "$preview/work/session-file-check/test-XXXXXX")
-trap 'rm -rf -- "$case_dir"' EXIT
+trap 'npp_isolate_end; rm -rf -- "$case_dir"' EXIT
+. "$preview/tests/desktop-isolation.sh"
+npp_isolate_begin "$case_dir"
 export TMPDIR="$case_dir"
 pkg-config --cflags --libs Qt6Core > "$case_dir/qt.flags"
 c++ -std=c++17 -fPIC -Wall -Wextra -Wpedantic "$preview/tests/session-file.cpp" "@$case_dir/qt.flags" -o "$case_dir/check"

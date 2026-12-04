@@ -86,51 +86,56 @@ def run_mode(mode, language, probe, root, base_env):
     results = {}
     bus = None
     server, display = None, None
+    sockdir = None
     try:
         log = open(mode_root / "xvfb.log", "w+b")
         server, display = private_desktop.start_xvfb(dict(base_env), log)
-        if True:
-            env = isolated_env(mode_root, base_env, display, mode, language)
-            if mode == "kde":
-                # A private bus owned by this harness — never dbus-run-session,
-                # whose PATH name inside the desktop boundary is the validating
-                # wrapper. The real KDE platformtheme only needs the address,
-                # and a bus without service directories activates nothing.
-                bus, bus_address = private_desktop.start_bus(env, mode_root)
-                env["DBUS_SESSION_BUS_ADDRESS"] = bus_address
-            previous = os.getcwd()
-            os.chdir(mode_root)
-            command = [str(mode_root / probe.name)]
-            timed_out = False
-            with (mode_root / "probe.log").open("w+b") as log:
-                try:
-                    subprocess.run(command, cwd=mode_root, env=env, timeout=240,
-                                   stdout=log, stderr=subprocess.STDOUT)
-                except subprocess.TimeoutExpired:
-                    timed_out = True
-                finally:
-                    os.chdir(previous)
-            output = (mode_root / "probe.log").read_bytes().decode(errors="replace")
-            (work / f"workspace-save-{mode}-{language}.log").write_text(output, encoding="utf-8")
-            assert not timed_out, f"probe timed out in {mode}: {output[-1500:]}"
-            for line in output.splitlines():
-                if line.startswith("shell=") and mode == "kde":
-                    assert "KDEPlatformFileDialog" in line, f"not a native KDE dialog: {line}"
-                if line.startswith("shell=") and mode == "qt":
-                    assert "QFileDialog" in line, f"not the standard Qt dialog: {line}"
-                if line.startswith("confirm-own buttons="):
-                    shown = line.split("text=", 1)[0][len("confirm-own buttons="):].strip().split("|")
-                    overwrite, cancel = CAPTIONS[language]
-                    assert overwrite in shown and cancel in shown, \
-                        f"{mode}/{language}: confirmation shows {shown}, expected {overwrite}/{cancel}"
-                    assert len(shown) == 2, f"{mode}/{language}: unexpected confirmation buttons {shown}"
-                if line.startswith("RESULT "):
-                    fields = dict(item.split("=", 1) for item in line.split()[1:])
-                    name = fields.pop("scenario")
-                    results[name] = {key: int(value) for key, value in fields.items()}
+        log.close()
+        env = isolated_env(mode_root, base_env, display, mode, language)
+        if mode == "kde":
+            # A private bus owned by this harness — never dbus-run-session,
+            # whose PATH name inside the desktop boundary is the validating
+            # wrapper. The real KDE platformtheme only needs the address,
+            # and a bus without service directories activates nothing.
+            import tempfile
+            sockdir = Path(tempfile.mkdtemp(prefix="npdbus-", dir="/tmp"))
+            bus, bus_address = private_desktop.start_bus(env, mode_root, runtime=sockdir)
+            env["DBUS_SESSION_BUS_ADDRESS"] = bus_address
+        previous = os.getcwd()
+        os.chdir(mode_root)
+        command = [str(mode_root / probe.name)]
+        timed_out = False
+        with (mode_root / "probe.log").open("w+b") as log:
+            try:
+                subprocess.run(command, cwd=mode_root, env=env, timeout=240,
+                               stdout=log, stderr=subprocess.STDOUT)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+            finally:
+                os.chdir(previous)
+        output = (mode_root / "probe.log").read_bytes().decode(errors="replace")
+        (work / f"workspace-save-{mode}-{language}.log").write_text(output, encoding="utf-8")
+        assert not timed_out, f"probe timed out in {mode}: {output[-1500:]}"
+        for line in output.splitlines():
+            if line.startswith("shell=") and mode == "kde":
+                assert "KDEPlatformFileDialog" in line, f"not a native KDE dialog: {line}"
+            if line.startswith("shell=") and mode == "qt":
+                assert "QFileDialog" in line, f"not the standard Qt dialog: {line}"
+            if line.startswith("confirm-own buttons="):
+                shown = line.split("text=", 1)[0][len("confirm-own buttons="):].strip().split("|")
+                overwrite, cancel = CAPTIONS[language]
+                assert overwrite in shown and cancel in shown, \
+                    f"{mode}/{language}: confirmation shows {shown}, expected {overwrite}/{cancel}"
+                assert len(shown) == 2, f"{mode}/{language}: unexpected confirmation buttons {shown}"
+            if line.startswith("RESULT "):
+                fields = dict(item.split("=", 1) for item in line.split()[1:])
+                name = fields.pop("scenario")
+                results[name] = {key: int(value) for key, value in fields.items()}
     finally:
         if bus is not None:
             private_desktop.stop(bus)
+        if sockdir is not None:
+            private_desktop.release(sockdir)
         private_desktop.stop(server)
         subprocess.run(["fusermount3", "-u", str(mode_root / "runtime/doc")],
                        check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

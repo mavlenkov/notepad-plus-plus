@@ -252,7 +252,7 @@ def main(exercise=exercise, probe_source=preview / "tests/sessions.cpp", scratch
         # directories, private runtime, one real private bus without service
         # directories. Editor profiles still override their own XDG homes per
         # profile; the bus address belongs to the harness and stays.
-        env, _runtime, bus = private_desktop.prepare(root)
+        env, runtime, bus = private_desktop.prepare(root)
         env.update(QT_QPA_PLATFORM="xcb", QT_QPA_PLATFORMTHEME="generic", XDG_CURRENT_DESKTOP="generic")
         subprocess.run([preview / "run.sh", "--build-only"], env=env, check=True)
         scintilla = preview.parent / "scintilla"
@@ -273,6 +273,7 @@ def main(exercise=exercise, probe_source=preview / "tests/sessions.cpp", scratch
         finally:
             private_desktop.stop(display)
             private_desktop.stop(bus)
+            private_desktop.release(runtime)
 
 
 if __name__ == "__main__":

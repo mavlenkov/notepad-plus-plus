@@ -5,6 +5,17 @@ work="$preview/work"
 export NPP_UI_CATALOGS="$work/ui-languages.rcc" NPP_UI_LANGUAGE=russian
 "$preview/run.sh" --build-only
 export TMPDIR="$work/tmp"
+# Imported test modules must never leave bytecode caches in the sources.
+export PYTHONDONTWRITEBYTECODE=1
+# The Qt test binaries below link QtWidgets and some create a QApplication:
+# they are GUI processes for isolation purposes even when they never open a
+# window. The shared contract gives the whole entry private HOME/XDG, one
+# real private minimal bus and a scrubbed session before the first of them
+# runs; child harnesses re-apply the same contract for their own trees.
+. "$preview/tests/desktop-isolation.sh"
+mkdir -p "$work/testsh-isolation"
+npp_isolate_begin "$work/testsh-isolation"
+trap 'npp_isolate_end' EXIT
 PREVIEW_BUILD_DIR="$work" rustc --edition=2024 --test "$preview/main.rs" \
     -L "native=$work" -L "native=$work/engines" -l dylib=preview-window \
     -C "link-arg=-Wl,--enable-new-dtags,-rpath,\$ORIGIN:\$ORIGIN/engines" -o "$work/core-tests"
@@ -25,8 +36,8 @@ c++ -std=c++17 -fPIC -Wall -Wextra "$preview/tests/file-rename.cpp" "@$work/qt-w
 "$work/file-rename-tests"
 c++ -std=c++17 -fPIC -pthread -Wall -Wextra "$preview/tests/find-file-paths.cpp" "@$work/qt-widgets.flags" -o "$work/find-file-path-tests"
 "$work/find-file-path-tests"
-python3 "$preview/tests/startup.py"
-python3 "$preview/tests/private-desktop-check.py"
+python3 -B "$preview/tests/startup.py"
+python3 -B "$preview/tests/private-desktop-check.py"
 "$preview/tests/documents.sh"
 "$preview/tests/documents.sh" line-sort
 "$preview/tests/documents.sh" run
@@ -64,13 +75,13 @@ python3 "$preview/tests/private-desktop-check.py"
 "$preview/tests/documents.sh" dock-layout
 "$preview/tests/documents.sh" tab-context
 "$preview/tests/documents.sh" manual-session
-python3 "$preview/tests/menu-audit.py" --check
+python3 -B "$preview/tests/menu-audit.py" --check
 python3 -B "$preview/tests/menu-parity.py"
-python3 "$preview/tests/sessions.py"
-python3 "$preview/tests/absent-files.py"
-python3 "$preview/tests/rename.py"
-python3 "$preview/tests/trash.py"
-python3 "$preview/tests/desktop-folders.py"
+python3 -B "$preview/tests/sessions.py"
+python3 -B "$preview/tests/absent-files.py"
+python3 -B "$preview/tests/rename.py"
+python3 -B "$preview/tests/trash.py"
+python3 -B "$preview/tests/desktop-folders.py"
 python3 -B "$preview/tests/workspace.py"
 python3 -B "$preview/tests/find-in-files.py"
 python3 -B "$preview/tests/replace-in-files.py"
@@ -79,9 +90,9 @@ python3 -B "$preview/tests/project-panel.py"
 python3 -B "$preview/tests/workspace-save-dialog.py"
 python3 -B "$preview/tests/default-viewer.py"
 python3 -B "$preview/tests/viewer-actions.py"
-python3 "$preview/tests/session-fallback.py"
-python3 "$preview/tests/pinned-tabs.py"
-python3 "$preview/tests/split-views.py"
+python3 -B "$preview/tests/session-fallback.py"
+python3 -B "$preview/tests/pinned-tabs.py"
+python3 -B "$preview/tests/split-views.py"
 for suite in edit-commands bookmarks recent-files toolbar test-languages view-options search-results editor-status folding session-file session-store tab-preferences editor-splitter; do
     bash "$preview/tests/$suite.sh"
 done

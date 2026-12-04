@@ -65,6 +65,8 @@ SCRUB = (
     "SSH_AUTH_SOCK", "PULSE_SERVER", "PIPEWIRE_REMOTE",
 )
 
+SHELL_SCRUB = tuple(var for var in SCRUB if not var.startswith(("LD_", "NPP_")))
+
 MARKER = "NPP_PRIVATE_DESKTOP_RUN"
 
 
@@ -164,16 +166,21 @@ def start_xvfb(env, log, binary="Xvfb"):
     raise RuntimeError("private Xvfb did not yield a usable nonzero display: " + "; ".join(errors))
 
 
-def start_bus(env, root):
+def start_bus(env, root, runtime=None):
     """A private session bus on a unix socket unique to this run — no
     abstract socket, no shared path, nothing the activation environment of
     the user session could know. Returns (proc, address). The socket lives
-    in a short ASCII mktemp directory: D-Bus addresses need percent-escaping
-    for anything non-ASCII, so a socket inside the Cyrillic project tree
-    would not even parse."""
+    inside the already-created short private runtime dir when one is passed
+    (its owner removes both together); the fallback is a short ASCII mktemp
+    directory in /tmp — never in the caller's TMPDIR, which may be long or
+    Cyrillic, because D-Bus addresses need percent-escaping for anything
+    non-ASCII and unix socket paths are limited to ~108 bytes."""
     import tempfile
-    sockdir = Path(tempfile.mkdtemp(prefix="npdbus-"))
-    sockdir.chmod(0o700)
+    if runtime is not None:
+        sockdir = Path(runtime)
+    else:
+        sockdir = Path(tempfile.mkdtemp(prefix="npdbus-", dir="/tmp"))
+        sockdir.chmod(0o700)
     sock = sockdir / "bus"
     address = "unix:path=" + str(sock)
     config = root / "bus.conf"
@@ -214,8 +221,20 @@ def prepare(root, base=None, with_bus=True):
     runtime = private_profile(env, root)
     bus = None
     if with_bus:
-        bus, _address = start_bus(env, root)
+        bus, _address = start_bus(env, root, runtime=runtime)
     return env, runtime, bus
+
+
+def release(runtime):
+    """Remove exactly the short private runtime dir this module created —
+    never a pattern, never anything else. Safe on None and on paths that do
+    not belong to this module (a no-op then)."""
+    if runtime is None:
+        return
+    import shutil
+    path = Path(runtime)
+    if path.name.startswith(("npprt-", "npdbus-")) and path.parent == Path("/tmp"):
+        shutil.rmtree(path, ignore_errors=True)
 
 
 def unique_socket_name(prefix):
@@ -293,14 +312,28 @@ def await_no_leftovers(env, seconds=4.0):
     return remaining
 
 
+def _term_exit(signum, _frame):
+    # Signals must pass through the finally-based cleanup below — the
+    # default SIGTERM action would kill the helper instantly and leak the
+    # private runtime dir it owns.
+    raise SystemExit(128 + signum)
+
+
+def _install_signal_cleanup():
+    signal.signal(signal.SIGTERM, _term_exit)
+    signal.signal(signal.SIGINT, _term_exit)
+
+
 def _cli():
     """Foreground helpers for shell harnesses, which cannot import this
-    module: the helper owns the server/bus child (pdeathsig-armed) and exits
-    when it dies, so `kill <helper-pid>` — or the death of the harness shell
-    the helper is a child of — always reaps the private server."""
+    module: the helper owns the server/bus child (pdeathsig-armed) plus the
+    private runtime dir it created, and cleans both up on every exit path —
+    normal end, startup failure, SIGTERM/SIGINT (handled into SystemExit so
+    the finally runs), or its own death (pdeathsig reaps the children)."""
     import sys
     mode = sys.argv[1] if len(sys.argv) > 1 else ""
     env = scrubbed_env()
+    _install_signal_cleanup()
     if mode == "xvfb":
         # Prints the validated nonzero display number on stdout, then waits.
         logpath = Path(sys.argv[2]) if len(sys.argv) > 2 else Path("/dev/null")
@@ -308,23 +341,88 @@ def _cli():
         # private profile: HOME and the XDG directories must never be the
         # real desktop ones, whoever invoked the harness.
         profile_root = logpath.resolve().parent if str(logpath) != "/dev/null" else Path.cwd()
-        private_profile(env, profile_root)
-        with logpath.open("w+b") as log:
-            display, _number = start_xvfb(env, log)
-            sys.stdout.write(env["DISPLAY"][1:] + "\n")
-            sys.stdout.flush()
-            display.wait()
+        runtime = None
+        server = None
+        try:
+            runtime = private_profile(env, profile_root)
+            with logpath.open("w+b") as log:
+                server, _display = start_xvfb(env, log)
+                sys.stdout.write(env["DISPLAY"][1:] + "\n")
+                sys.stdout.flush()
+                server.wait()
+        finally:
+            stop(server)
+            release(runtime)
         raise SystemExit(0)
     if mode == "bus":
         # Writes the unique private bus address into the given file, then waits.
         root = Path(sys.argv[2]) if len(sys.argv) > 2 else Path.cwd()
-        private_profile(env, root)
-        bus, address = start_bus(env, root)
-        target = Path(sys.argv[3]) if len(sys.argv) > 3 else root / "bus.address"
-        target.write_text(address + "\n")
-        bus.wait()
+        runtime = None
+        bus = None
+        try:
+            runtime = private_profile(env, root)
+            bus, address = start_bus(env, root, runtime=runtime)
+            target = Path(sys.argv[3]) if len(sys.argv) > 3 else root / "bus.address"
+            target.write_text(address + "\n")
+            bus.wait()
+        finally:
+            stop(bus)
+            release(runtime)
         raise SystemExit(0)
-    raise SystemExit("usage: private_desktop.py xvfb <logfile> | bus <root> <addrfile>")
+    if mode == "supervise":
+        # The resource owner for a shell harness: prepares the full private
+        # environment (scrubbed session pointers, private HOME and all XDG
+        # directories, short runtime, real private bus, optionally a private
+        # Xvfb), writes a shell fragment the harness sources — unsets first,
+        # then exports — and then just waits. Every exit path terminates the
+        # owned children and removes the owned runtime dir; the harness only
+        # ever kills this one exact supervisor pid.
+        root = Path(sys.argv[2])
+        envfile = Path(sys.argv[3])
+        want_x11 = "--x11" in sys.argv[4:]
+        root.mkdir(parents=True, exist_ok=True)
+        runtime = None
+        owned = []
+        try:
+            runtime = private_profile(env, root)
+            bus, address = start_bus(env, root, runtime=runtime)
+            owned.append(bus)
+            display = None
+            if want_x11:
+                with (root / "xvfb.log").open("w+b") as log:
+                    server, display = start_xvfb(env, log)
+                owned.append(server)
+            # Only session pointers are unset here: LD_PRELOAD/LD_LIBRARY_PATH
+            # and the NPP_* test assets are the harness's own deliberate
+            # configuration, set after this fragment is sourced.
+            lines = ["unset " + " ".join(SHELL_SCRUB) + "\n"]
+            for var in ("HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME",
+                        "XDG_STATE_HOME", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"):
+                lines.append("export " + var + "=" + _shell_quote(env[var]) + "\n")
+            if display:
+                lines.append("export DISPLAY=" + _shell_quote(display) + "\n")
+            envfile.write_text("".join(lines))
+            # Wait until terminated; if an owned server dies on its own the
+            # owner exits too — a silent half-dead session is worse than a
+            # visible failure.
+            while True:
+                if os.getppid() == 1:
+                    # The harness shell is gone (even SIGKILLed): the owner
+                    # must not outlive it — finally still cleans everything.
+                    raise SystemExit("harness shell gone, supervisor follows")
+                for proc in owned:
+                    if proc.poll() is not None:
+                        raise SystemExit("owned private server exited unexpectedly")
+                time.sleep(0.5)
+        finally:
+            stop_all(owned)
+            release(runtime)
+        raise SystemExit(0)
+    raise SystemExit("usage: private_desktop.py xvfb <logfile> | bus <root> <addrfile> | supervise <root> <envfile> [--x11]")
+
+
+def _shell_quote(value):
+    return "'" + str(value).replace("'", "'\\''") + "'"
 
 
 if __name__ == "__main__":

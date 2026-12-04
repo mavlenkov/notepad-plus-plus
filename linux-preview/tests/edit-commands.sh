@@ -12,6 +12,9 @@ if [[ ! -s "$engines/libScintillaEditBase.so.5" ]]; then
     "$preview/build-engines.sh"
 fi
 export TMPDIR="$testdir"
+. "$preview/tests/desktop-isolation.sh"
+npp_isolate_begin "$testdir"
+trap 'npp_isolate_end' EXIT
 python3 "$preview/menu-data.py" "$testdir/menu-data.inc"
 pkg-config --cflags --libs Qt6Widgets Qt6Test > "$testdir/qt.flags"
 install -d -m 700 -- "$testdir/runtime"
@@ -20,6 +23,5 @@ for test in edit-commands navigation; do
         -I"$repo/scintilla/qt/ScintillaEditBase" -I"$repo/scintilla/include" \
         -I"$repo/scintilla/src" -I"$testdir" "$preview/tests/$test.cpp" \
         -L"$engines" -lScintillaEditBase "@$testdir/qt.flags" "-Wl,-rpath,$engines" -o "$testdir/$test"
-    env QT_QPA_PLATFORM=offscreen QT_QPA_PLATFORMTHEME=generic XDG_RUNTIME_DIR="$testdir/runtime" \
-        DBUS_SESSION_BUS_ADDRESS="unix:path=$testdir/unused" "$testdir/$test"
+    env QT_QPA_PLATFORM=offscreen QT_QPA_PLATFORMTHEME=generic "$testdir/$test"
 done

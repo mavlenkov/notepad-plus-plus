@@ -40,20 +40,18 @@ stop_scheduler() {
     scheduler_pid=
     return $rc
 }
-xvfb_helper_pid=
-stop_helpers() {
-    if [[ -n ${xvfb_helper_pid:-} ]]; then
-        kill "$xvfb_helper_pid" 2>/dev/null
-        wait "$xvfb_helper_pid" 2>/dev/null
-        xvfb_helper_pid=
-    fi
-    return 0
-}
-trap 'stop_helpers; stop_scheduler || true; rm -rf -- "$case_dir"' EXIT
-export TMPDIR="$case_dir" XDG_RUNTIME_DIR="$case_dir" XDG_CONFIG_HOME="$case_dir"
+trap 'npp_isolate_end; stop_scheduler || true; rm -rf -- "$case_dir"' EXIT
+. "$preview/tests/desktop-isolation.sh"
+# binary-clipboard proves the cross-process X11 clipboard on the private Xvfb
+# the supervisor then owns; every other probe is offscreen.
+isolation_mode=offscreen
+if [[ $probe == binary-clipboard ]] && command -v Xvfb >/dev/null; then
+    isolation_mode=x11
+fi
+npp_isolate_begin "$case_dir" "$isolation_mode"
+export TMPDIR="$case_dir"
 export QT_QPA_PLATFORM=offscreen QT_QPA_PLATFORMTHEME=generic
-unset DISPLAY WAYLAND_DISPLAY SESSION_MANAGER XAUTHORITY NPP_PREVIEW_SNAPSHOT
-unset DBUS_SESSION_BUS_ADDRESS DBUS_STARTER_ADDRESS DBUS_STARTER_BUS_TYPE AT_SPI_BUS_ADDRESS
+unset NPP_PREVIEW_SNAPSHOT
 probe_flags=()
 if [[ $probe == run || $probe == document-list || $probe == windows-dialog || $probe == window-order-session || $probe == file-status || $probe == monitoring || $probe == new-document || $probe == hash-tools || $probe == about-tools ]]; then
     pkg-config --cflags --libs Qt6Test > "$case_dir/qt-test.flags"
@@ -90,28 +88,18 @@ if [[ $probe == dock-layout ]]; then
     exit 0
 fi
 if [[ $probe == platform-language ]]; then
-    mkdir -m 700 home runtime
+    mkdir -p -m 700 home
+    # The KDE platformtheme probe keeps its own per-probe profile home and
+    # desktop identity; the private runtime, bus and scrubbed session come
+    # from the shared isolation — short enough for every socket already.
     export XDG_CACHE_HOME="$case_dir/home/.cache" XDG_DATA_HOME="$case_dir/home/.local/share" XDG_STATE_HOME="$case_dir/home/.local/state"
-    export XDG_RUNTIME_DIR="/proc/$$/cwd/runtime" TMPDIR="/proc/$$/cwd/runtime" XDG_CURRENT_DESKTOP=KDE QT_QPA_PLATFORMTHEME=kde GVFS_DISABLE_FUSE=1
-    # A private bus with no service directories: nothing can activate
-    # portal-kde/ksecretd/gvfs through it, and its socket is unique per run.
-    # dbus-run-session is never used — inside the desktop boundary that name
-    # belongs to the validator, and outside it the helper is equally correct.
-    python3 -B "$preview/tests/private_desktop.py" bus "$case_dir" "$case_dir/bus.address" > /dev/null 2>&1 &
-    xvfb_helper_pid=$!
-    for _ in $(seq 1 200); do [[ -s $case_dir/bus.address ]] && break; sleep 0.05; done
-    bus_address=$(head -1 "$case_dir/bus.address" 2>/dev/null || true)
-    if [[ -z $bus_address ]]; then
-        echo "FAIL private bus for KDE language check did not start" >&2
-        exit 1
-    fi
+    export XDG_CURRENT_DESKTOP=KDE QT_QPA_PLATFORMTHEME=kde GVFS_DISABLE_FUSE=1
     for language in english russian; do
         desktop=ru_RU
         [[ $language == english ]] || desktop=en_US
-        timeout 20s env HOME="$case_dir/home" DBUS_SESSION_BUS_ADDRESS="$bus_address" "${probe_env[@]}" LC_ALL="$desktop.UTF-8" LANGUAGE="$desktop" \
+        timeout 20s env HOME="$case_dir/home" "${probe_env[@]}" LC_ALL="$desktop.UTF-8" LANGUAGE="$desktop" \
             NPP_UI_LANGUAGE="$language" "$preview/work/npp-linux-preview" -nosession second.txt
     done
-    stop_helpers
     exit 0
 fi
 if [[ $probe == new-document ]]; then
@@ -214,25 +202,17 @@ if [[ $probe == edit-extras ]]; then
 fi
 if [[ $probe == binary-clipboard ]]; then
     printf '\x09\xee\xef\x09\xfa\x40\x0d\x0a' > cp932bc.txt
-    if command -v Xvfb >/dev/null; then
-        # The display is never a fixed number: the helper reads it from the
-        # server's own displayfd, proves it nonzero, and the whole server
-        # dies with the helper (pdeathsig) or with this harness shell.
-        python3 -B "$preview/tests/private_desktop.py" xvfb "$case_dir/xvfb.log" > "$case_dir/display.num" 2> /dev/null &
-        xvfb_helper_pid=$!
-        for _ in $(seq 1 200); do [[ -s $case_dir/display.num ]] && break; sleep 0.05; done
-        display_num=$(head -1 "$case_dir/display.num" 2>/dev/null || true)
-        if [[ -z $display_num || $display_num == 0 || $display_num == 0.* ]]; then
-            echo "FAIL private Xvfb did not yield a usable nonzero display" >&2
-            cat "$case_dir/xvfb.log" >&2 2>/dev/null || true
-            exit 1
-        fi
+    if [[ -n ${DISPLAY:-} ]]; then
+        # The display belongs to the isolation supervisor: nonzero, proven
+        # from the server's own displayfd before any client runs, reaped
+        # with the supervisor. DISPLAY arrived through the environment
+        # fragment already — this phase only flips the platform to xcb.
         # First pass: offscreen in-process semantics in both languages.
         for run in "${NPP_UI_LANGUAGE:-russian}" english; do
-            timeout 60s "${probe_env[@]}" NPP_UI_LANGUAGE="$run" "$preview/work/npp-linux-preview" -nosession second.txt unicode.txt cp932bc.txt
+            timeout 60s env -u DISPLAY "${probe_env[@]}" NPP_UI_LANGUAGE="$run" "$preview/work/npp-linux-preview" -nosession second.txt unicode.txt cp932bc.txt
         done
         # Cross-process proof on the real X11 clipboard: writer then reader.
-        export DISPLAY=":$display_num" QT_QPA_PLATFORM=xcb
+        export QT_QPA_PLATFORM=xcb
         # Writer stays alive in the background holding the X11 selection.
         NPP_BINCLIP_WRITE=1 timeout 30s "${probe_env[@]}" NPP_UI_LANGUAGE=english "$preview/work/npp-linux-preview" -nosession second.txt unicode.txt cp932bc.txt &
         writer_pid=$!
@@ -240,7 +220,6 @@ if [[ $probe == binary-clipboard ]]; then
         timeout 60s "${probe_env[@]}" NPP_BINCLIP_READ=1 NPP_UI_LANGUAGE=english "$preview/work/npp-linux-preview" -nosession second.txt unicode.txt cp932bc.txt
         kill "$writer_pid" 2>/dev/null || true
         wait "$writer_pid" 2>/dev/null || true
-        stop_helpers
     else
         for run in "${NPP_UI_LANGUAGE:-russian}" english; do
             timeout 60s "${probe_env[@]}" NPP_UI_LANGUAGE="$run" "$preview/work/npp-linux-preview" -nosession second.txt unicode.txt cp932bc.txt

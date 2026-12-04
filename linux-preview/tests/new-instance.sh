@@ -10,14 +10,15 @@ repo=$(dirname -- "$preview")
 probe=new-instance
 "$preview/run.sh" --build-only
 case_dir=$(mktemp -d -- "$preview/work/new-instance.XXXXXX")
-trap 'rm -rf -- "$case_dir"' EXIT
-export TMPDIR="$case_dir" XDG_RUNTIME_DIR="$case_dir" XDG_CONFIG_HOME="$case_dir/xdg-config" XDG_CACHE_HOME="$case_dir/xdg-cache"
-export XDG_DATA_HOME="$case_dir/xdg-data"
+trap 'npp_isolate_end; rm -rf -- "$case_dir"' EXIT
+. "$preview/tests/desktop-isolation.sh"
+npp_isolate_begin "$case_dir"
+export TMPDIR="$case_dir"
 export XDG_DATA_DIRS="$case_dir/xdg-data-dirs"
 mkdir -p "$XDG_DATA_DIRS"
 export QT_QPA_PLATFORMTHEME=generic
-unset SESSION_MANAGER DBUS_SESSION_BUS_ADDRESS NPP_PREVIEW_SNAPSHOT
-mkdir -p "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME" "$XDG_DATA_HOME/applications"
+unset NPP_PREVIEW_SNAPSHOT
+mkdir -p "$XDG_DATA_HOME/applications"
 
 # Browser registration — two independent real registration mechanisms:
 #  * firefox ONLY as a desktop entry whose Exec is an absolute path outside

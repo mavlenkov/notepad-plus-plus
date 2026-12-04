@@ -53,10 +53,10 @@ def lifecycle(root, tag):
                 out = subprocess.run(["xprop", "-root", "XENOCORE"], env=env,
                                      capture_output=True, text=True, timeout=8)
                 check(f"{tag}: private server answers xprop", out.returncode == 0)
-                bus, address = pd.start_bus(env, root)
+                bus, address = pd.start_bus(env, root, runtime=runtime)
                 procs.append(bus)
                 check(f"{tag}: bus address unique and private",
-                      "npdbus-" in address and "/run/user/" not in address
+                      "/npprt-" in address and "/run/user/" not in address
                       and address.startswith("unix:path="), address[:60])
                 if shutil.which("kwin_x11"):
                     # The invocation must never carry --replace: a private
@@ -130,12 +130,20 @@ def main():
     victim = subprocess.Popen([sys.executable, "-B", str(script), "--crashme"],
                               env=dict(os.environ, **{pd.MARKER: victim_env[pd.MARKER]}),
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    runtime_line = victim.stdout.readline().decode()
+    victim_runtime = Path(runtime_line.split(None, 1)[1].strip()) if runtime_line.startswith("runtime ") else None
     line = victim.stdout.readline().decode()  # child reports "ready" with xvfb up
     check("crash victim started its server", line.strip() == "ready", line.strip()[:60])
     victim.kill()
     victim.wait(5)
     remaining = pd.await_no_leftovers(victim_env, seconds=6)
     check("SIGKILLed harness leaves no live test processes", not remaining, str(remaining[:4]))
+    # The victim itself can never clean up after a SIGKILL; the exact paths
+    # it reported are removed here — never a pattern, never a guess.
+    if victim_runtime is not None:
+        pd.release(victim_runtime)
+    check("crash victim runtime dir removed by exact path",
+          victim_runtime is not None and not victim_runtime.exists())
 
     # 5. Wayland socket uniqueness is structural.
     first_sock, second_sock = pd.unique_socket_name("wl"), pd.unique_socket_name("wl")
@@ -201,7 +209,123 @@ def main():
             pass
     check("no marked test processes survive the real entry point", not stray, str(stray[:4]))
 
+    # 7. Shell entry points: the same hostile synthetic session, now with
+    # real LISTENING decoy sockets (any accidental connection would be
+    # observable), fed to a representative shell harness. One normal run
+    # must pass with zero contact with the decoys; one aborted run (SIGTERM
+    # mid-compile) must still collect the supervisor, its children and the
+    # owned runtime/socket directories. A neighbouring lifecycle keeps
+    # running through both — it must be unaffected.
+    import socket as sockmod
+    import threading
+
+    shell_decoy = scratch / "shell-decoy"
+    shell_canaries = {}
+    for rel in ("home/.config/kwinrc", "home/.config/kglobalshortcutsrc", "home/.config/kwinoutputconfig.json"):
+        target = shell_decoy / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(("shell canary " + rel + "\n").encode() * 4)
+        shell_canaries[rel] = hashlib.sha256(target.read_bytes()).hexdigest()
+    # The listening decoy sockets must fit the unix path limit: like any real
+    # runtime dir, the decoy runtime lives in short ASCII /tmp, not in the
+    # (possibly Cyrillic) project tree. Owned exactly, removed in cleanup.
+    shell_runtime = Path(tempfile.mkdtemp(prefix="npdecoyrt-", dir="/tmp"))
+    listeners = []
+    contacts = []
+    for name in ("bus", "wayland-0"):
+        listener = sockmod.socket(sockmod.AF_UNIX, sockmod.SOCK_STREAM)
+        listener.bind(str(shell_runtime / name))
+        listener.listen(4)
+        listeners.append(listener)
+    listening = threading.Event()
+    listening.set()
+
+    def watch():
+        while listening.is_set():
+            for listener in listeners:
+                listener.settimeout(0.2)
+                try:
+                    conn, _ = listener.accept()
+                    contacts.append("contact")
+                    conn.close()
+                except sockmod.timeout:
+                    pass
+                except OSError:
+                    return
+
+    watcher = threading.Thread(target=watch, daemon=True)
+    watcher.start()
+    shell_hostile = dict(os.environ)
+    shell_hostile.update(
+        HOME=str(shell_decoy / "home"),
+        XDG_CONFIG_HOME=str(shell_decoy / "home/.config"), XDG_CACHE_HOME=str(shell_decoy / "home/.cache"),
+        XDG_DATA_HOME=str(shell_decoy / "data"), XDG_STATE_HOME=str(shell_decoy / "state"),
+        XDG_RUNTIME_DIR=str(shell_runtime),
+        DISPLAY=":0", XAUTHORITY=str(shell_decoy / "xauth"), WAYLAND_DISPLAY="wayland-0",
+        DBUS_SESSION_BUS_ADDRESS="unix:path=" + str(shell_runtime / "bus"),
+        DBUS_STARTER_ADDRESS="unix:path=" + str(shell_runtime / "bus"),
+        DBUS_STARTER_BUS_TYPE="session", SESSION_MANAGER="foreign/ice",
+        QT_QPA_PLATFORM="xcb", QT_QPA_PLATFORMTHEME="kde")
+    shell_entry = Path(__file__).resolve().parent / "editor-status.sh"
+    neighbour = subprocess.Popen([sys.executable, "-B", str(script), "--lifecycle", "neighbour", str(scratch / "neighbour")],
+                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=dict(os.environ, **hostile))
+    normal = subprocess.Popen(["bash", str(shell_entry)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                              env=shell_hostile)
+    try:
+        out, _ = normal.communicate(timeout=420)
+    except subprocess.TimeoutExpired:
+        normal.kill()
+        out, _ = normal.communicate()
+    shell_text = out.decode(errors="replace")
+    check("shell entry passes under the hostile session environment",
+          normal.returncode == 0, (shell_text.strip().splitlines() or ["no output"])[-1][:110])
+    broken = [rel for rel, digest in shell_canaries.items()
+              if not (shell_decoy / rel).exists()
+              or hashlib.sha256((shell_decoy / rel).read_bytes()).hexdigest() != digest]
+    check("shell run: decoy configs byte-identical", not broken, str(broken))
+    grown = [p for p in shell_decoy.rglob("*") if p.is_file()
+             and str(p.relative_to(shell_decoy)) not in shell_canaries]
+    check("shell run: zero writes inside the decoy profile", not grown, str(grown[:3]))
+    check("shell run: zero connections to the listening decoy sockets", not contacts, str(len(contacts)))
+
+    # Abort path: SIGTERM the harness mid-compile; owner teardown must be
+    # complete by the time the shell is gone.
+    aborted = subprocess.Popen(["bash", str(shell_entry)], stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL, env=shell_hostile)
+    time.sleep(4)
+    before = {p.name for p in Path("/tmp").iterdir() if p.name.startswith("npprt-")}
+    aborted.terminate()
+    try:
+        aborted.wait(20)
+    except subprocess.TimeoutExpired:
+        aborted.kill()
+        aborted.wait(5)
+    time.sleep(2)  # bounded settle for the orphaned-then-following supervisor
+    leftover_runs = sorted(p.name for p in Path("/tmp").iterdir()
+                           if p.name.startswith(("npprt-", "npdbus-")) and p.name not in before)
+    check("aborted shell run: owned runtime/socket dirs removed", not leftover_runs, str(leftover_runs[:3]))
+    stray_shell = []
+    for proc_entry in Path("/proc").iterdir():
+        if not proc_entry.name.isdecimal():
+            continue
+        try:
+            if proc_entry.stat().st_uid == os.getuid() and b"editor-status-check" in (proc_entry / "environ").read_bytes():
+                stray_shell.append(int(proc_entry.name))
+        except (FileNotFoundError, PermissionError, ProcessLookupError):
+            pass
+    check("aborted shell run: no harness processes survive", not stray_shell, str(stray_shell[:4]))
+
+    listening.clear()
+    for listener in listeners:
+        listener.close()
+    watcher.join(3)
+    nout, _ = neighbour.communicate(timeout=180)
+    check("neighbouring lifecycle unaffected by the shell runs",
+          neighbour.returncode == 0 and b"FAIL" not in nout,
+          nout.decode(errors="replace").strip().splitlines()[-1][:90] if nout.strip() else "no output")
+
     shutil.rmtree(scratch, ignore_errors=True)
+    shutil.rmtree(shell_runtime, ignore_errors=True)
     if failures:
         print("FAIL private-desktop-check:", failures, flush=True)
         return 1
@@ -221,10 +345,11 @@ def crashme():
     # then never clean up — the parent is about to be SIGKILLed.
     env = pd.scrubbed_env()
     root = Path(tempfile.mkdtemp(prefix="crashme-", dir=Path(__file__).resolve().parent.parent / "work"))
-    pd.private_profile(env, root)
+    runtime = pd.private_profile(env, root)
     log = open(root / "x.log", "w+b")
     display, _ = pd.start_xvfb(env, log)
-    bus, _ = pd.start_bus(env, root)
+    bus, _ = pd.start_bus(env, root, runtime=runtime)
+    print("runtime " + str(runtime), flush=True)
     print("ready", flush=True)
     time.sleep(120)
 

@@ -7,8 +7,10 @@ repo=$(dirname -- "$preview")
 engines="$preview/work/engines"
 mkdir -p -- "$preview/work/split-check"
 case_dir=$(mktemp -d "$preview/work/split-check/component-XXXXXX")
-trap 'rm -rf -- "$case_dir"' EXIT
-export TMPDIR="$case_dir" XDG_CONFIG_HOME="$case_dir" XDG_RUNTIME_DIR="$case_dir" XDG_CACHE_HOME="$case_dir"
+trap 'npp_isolate_end; rm -rf -- "$case_dir"' EXIT
+. "$preview/tests/desktop-isolation.sh"
+npp_isolate_begin "$case_dir"
+export TMPDIR="$case_dir"
 if [[ ! -e "$engines/libScintillaEditBase.so.5" ]]; then
     "$preview/run.sh" --build-only
 fi
@@ -17,5 +19,4 @@ c++ -std=c++17 -fPIC -Wall -Wextra -Wpedantic -DSCINTILLA_QT=1 \
     -I"$repo/scintilla/qt/ScintillaEditBase" -I"$repo/scintilla/include" -I"$repo/scintilla/src" \
     "$preview/tests/editor-splitter.cpp" -L"$engines" -lScintillaEditBase "@$case_dir/qt.flags" \
     "-Wl,-rpath,$engines" -o "$case_dir/check"
-QT_QPA_PLATFORM=offscreen QT_QPA_PLATFORMTHEME=generic QT_STYLE_OVERRIDE=Fusion \
-    DBUS_SESSION_BUS_ADDRESS="unix:path=$case_dir/unused" "$case_dir/check" "$case_dir/preferences.ini"
+QT_QPA_PLATFORM=offscreen QT_QPA_PLATFORMTHEME=generic QT_STYLE_OVERRIDE=Fusion "$case_dir/check" "$case_dir/preferences.ini"

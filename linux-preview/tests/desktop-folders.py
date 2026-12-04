@@ -110,56 +110,60 @@ def exercise(root, env):
     # boundary the PATH name is the validator, which rightly refuses to spawn
     # buses) and puts the socket on a unique short ASCII path per run.
     import private_desktop
+    import tempfile
     daemon_env = {k: v for k, v in env.items() if k != "LD_PRELOAD"}
-    bus, address = private_desktop.start_bus(daemon_env, root)
-    if True:
-        try:
-            assert address.startswith("unix:path="), address
-            for language in ("english", "russian"):
-                p = Profile(root / language, env)
-                named = p.directory / FOLDER / FILE
-                named.parent.mkdir()
-                named.write_bytes(BODY)
-                left = p.directory / LEFT
-                right = p.directory / RIGHT
-                left.write_text(LEFT)
-                right.write_text(RIGHT)
-                doc = ET.Element("NotepadPlus")
-                session = ET.SubElement(doc, "Session", activeView="0")
-                for view, files, index in (("mainView", [left, named], "0"), ("subView", [named, right], "1")):
-                    group = ET.SubElement(session, view, activeIndex=index)
-                    for f in files:
-                        ET.SubElement(group, "File", filename=str(f))
-                xml = p.directory / "views.xml"
-                ET.ElementTree(doc).write(xml, encoding="utf-8")
-                prefs = Path(p.env["XDG_CONFIG_HOME"]) / "notepad-plus-plus/linux-preview.ini"
-                prefs.parent.mkdir()
-                prefs.write_text("[File]\nAuto-detection=no\n")
-                bin_dir = p.directory / "test-bin"
-                bin_dir.mkdir()
-                terminal = bin_dir / "xdg-terminal-exec"
-                terminal.write_text('#!/bin/sh\nprintf "%s\\0" "$PWD" "$#" "$@" > "$NPP_TEST_TERMINAL_LOG"\n')
-                terminal.chmod(0o700)
-                pwsh = bin_dir / "pwsh"
-                pwsh.write_text("#!/bin/sh\nexit 0\n")
-                pwsh.chmod(0o700)
-                logfile = p.directory / "terminal.log"
-                p.env.update(DBUS_SESSION_BUS_ADDRESS=address, NPP_TEST_FOLDER_BUS=address, NPP_UI_LANGUAGE=language,
-                             NPP_TEST_FILE_URI=named.as_uri(), NPP_TEST_LEFT_URI=left.as_uri(), NPP_TEST_TERMINAL_LOG=str(logfile),
-                             NPP_TEST_PWSH=str(pwsh), PATH=str(bin_dir), TERMINAL=str(terminal))
-                p.run("desktop-folders", "-openSession", str(xml))
-                assert named.read_bytes() == BODY and left.read_text() == LEFT and right.read_text() == RIGHT
-                assert logfile.read_bytes().split(b'\0') == [os.fsencode(named.parent), b"3", os.fsencode("--dir=" + str(named.parent)), b"--", os.fsencode(pwsh), b""]
-                records = ET.parse(p.session / "session.xml").findall("./Session/*/File")
-                clones = [f for f in records if f.get("filename") == str(named)]
-                assert len(clones) == 2 and clones[0].get("linuxId") == clones[1].get("linuxId")
-                ref = clones[0].get("backupFilePath")
-                assert ref and (p.session / ref).read_bytes() == BODY + b"unsaved"
-                print(f"PASS {language}: native menu and secondary tab, encoded file URI, private DBus error and missing-service fallback, terminal and PowerShell directories, disabled commands and unchanged disk bytes", flush=True)
-                if language == "russian":
-                    check_kde_terminals(p, named, terminal, logfile)
-        finally:
-            private_desktop.stop(bus)
+    # Caller-owned socket directory in short ASCII /tmp: the exact path is
+    # removed in finally, never a pattern.
+    sockdir = Path(tempfile.mkdtemp(prefix="npdbus-", dir="/tmp"))
+    bus, address = private_desktop.start_bus(daemon_env, root, runtime=sockdir)
+    try:
+        assert address.startswith("unix:path="), address
+        for language in ("english", "russian"):
+            p = Profile(root / language, env)
+            named = p.directory / FOLDER / FILE
+            named.parent.mkdir()
+            named.write_bytes(BODY)
+            left = p.directory / LEFT
+            right = p.directory / RIGHT
+            left.write_text(LEFT)
+            right.write_text(RIGHT)
+            doc = ET.Element("NotepadPlus")
+            session = ET.SubElement(doc, "Session", activeView="0")
+            for view, files, index in (("mainView", [left, named], "0"), ("subView", [named, right], "1")):
+                group = ET.SubElement(session, view, activeIndex=index)
+                for f in files:
+                    ET.SubElement(group, "File", filename=str(f))
+            xml = p.directory / "views.xml"
+            ET.ElementTree(doc).write(xml, encoding="utf-8")
+            prefs = Path(p.env["XDG_CONFIG_HOME"]) / "notepad-plus-plus/linux-preview.ini"
+            prefs.parent.mkdir()
+            prefs.write_text("[File]\nAuto-detection=no\n")
+            bin_dir = p.directory / "test-bin"
+            bin_dir.mkdir()
+            terminal = bin_dir / "xdg-terminal-exec"
+            terminal.write_text('#!/bin/sh\nprintf "%s\\0" "$PWD" "$#" "$@" > "$NPP_TEST_TERMINAL_LOG"\n')
+            terminal.chmod(0o700)
+            pwsh = bin_dir / "pwsh"
+            pwsh.write_text("#!/bin/sh\nexit 0\n")
+            pwsh.chmod(0o700)
+            logfile = p.directory / "terminal.log"
+            p.env.update(DBUS_SESSION_BUS_ADDRESS=address, NPP_TEST_FOLDER_BUS=address, NPP_UI_LANGUAGE=language,
+                         NPP_TEST_FILE_URI=named.as_uri(), NPP_TEST_LEFT_URI=left.as_uri(), NPP_TEST_TERMINAL_LOG=str(logfile),
+                         NPP_TEST_PWSH=str(pwsh), PATH=str(bin_dir), TERMINAL=str(terminal))
+            p.run("desktop-folders", "-openSession", str(xml))
+            assert named.read_bytes() == BODY and left.read_text() == LEFT and right.read_text() == RIGHT
+            assert logfile.read_bytes().split(b'\0') == [os.fsencode(named.parent), b"3", os.fsencode("--dir=" + str(named.parent)), b"--", os.fsencode(pwsh), b""]
+            records = ET.parse(p.session / "session.xml").findall("./Session/*/File")
+            clones = [f for f in records if f.get("filename") == str(named)]
+            assert len(clones) == 2 and clones[0].get("linuxId") == clones[1].get("linuxId")
+            ref = clones[0].get("backupFilePath")
+            assert ref and (p.session / ref).read_bytes() == BODY + b"unsaved"
+            print(f"PASS {language}: native menu and secondary tab, encoded file URI, private DBus error and missing-service fallback, terminal and PowerShell directories, disabled commands and unchanged disk bytes", flush=True)
+            if language == "russian":
+                check_kde_terminals(p, named, terminal, logfile)
+    finally:
+        private_desktop.stop(bus)
+        private_desktop.release(sockdir)
 
 
 if __name__ == "__main__":
