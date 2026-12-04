@@ -22,8 +22,17 @@ public:
 		_openAll(menus.activate(IDM_OPEN_ALL_RECENT_FILE)), _clear(menus.activate(IDM_CLEAN_RECENT_FILE_LIST)),
 		_menu(qobject_cast<QMenu *>(_restore->parent()))
 	{
-		_beforeCommands = _menu->insertSeparator(_restore);
-		_afterCommands = _menu->insertSeparator(menus.command(IDM_FILE_EXIT));
+		// The static menu already carries separators around the recent-files
+		// block — reuse them instead of inserting duplicates that would stack
+		// whenever the block becomes visible.
+		const auto initial = _menu->actions();
+		const int restoreAt = initial.indexOf(_restore);
+		_beforeCommands = restoreAt > 0 && initial[restoreAt - 1]->isSeparator()
+			? initial[restoreAt - 1] : _menu->insertSeparator(_restore);
+		auto *exit = menus.command(IDM_FILE_EXIT);
+		const int exitAt = initial.indexOf(exit);
+		_afterCommands = exitAt > 0 && initial[exitAt - 1]->isSeparator()
+			? initial[exitAt - 1] : _menu->insertSeparator(exit);
 		connect(_restore, &QAction::triggered, this, [this] {
 			refresh();
 			if (!_paths.isEmpty())

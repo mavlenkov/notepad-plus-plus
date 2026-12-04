@@ -18,6 +18,8 @@
 #include <QMenu>
 #include <QMessageBox>
 #include <QPushButton>
+#include <QCryptographicHash>
+#include <QSettings>
 #include <QTabWidget>
 #include <QTest>
 #include <QThread>
@@ -144,6 +146,42 @@ QString shortcutsText()
 	if (!file.open(QIODevice::ReadOnly))
 		return {};
 	return QString::fromUtf8(file.readAll());
+}
+
+QString iniPath()
+{
+	return qEnvironmentVariable("XDG_CONFIG_HOME") + QStringLiteral("/notepad-plus-plus/linux-preview.ini");
+}
+
+QByteArray shortcutsBytes()
+{
+	QFile file(shortcutsPath());
+	if (!file.open(QIODevice::ReadOnly))
+		return {};
+	return file.readAll();
+}
+
+QString sha256hex(const QByteArray &bytes)
+{
+	return QString::fromLatin1(QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex());
+}
+
+void writeShortcuts(const QByteArray &bytes)
+{
+	QFile file(shortcutsPath());
+	check(file.open(QIODevice::WriteOnly | QIODevice::Truncate), "shortcuts.xml writable");
+	check(file.write(bytes) == bytes.size(), "shortcuts.xml fully written");
+	file.close();
+}
+
+// What another instance's successful save does: writes the content AND
+// confirms its hash in the shared profile settings, flushed.
+void simulatePeerInstanceSave(const QByteArray &bytes)
+{
+	writeShortcuts(bytes);
+	QSettings settings(iniPath(), QSettings::IniFormat);
+	settings.setValue(QStringLiteral("run/shortcutsTrustedHash"), sha256hex(bytes));
+	settings.sync();
 }
 
 // Types the command line into the open Run dialog and presses the chosen button.
@@ -485,45 +523,107 @@ void verifyRestart(QMainWindow &window)
 	std::printf("PASS run restart reloads user command and shortcut\n");
 }
 
+
+// Triggers a menu action whose execution is blocked by the modal security
+// warning. The trigger and the box closer are queued as separate single
+// shots before either fires, so the closer runs inside the warning's own
+// exec loop — calling trigger() synchronously would never return.
+QString triggerBlockedExecution(QAction *item)
+{
+	QString warning;
+	bool done = false;
+	QTimer::singleShot(0, [item] { item->trigger(); });
+	QTimer::singleShot(500, [&warning, &done] {
+		warning = closeMessageBox();
+		done = true;
+	});
+	for (int elapsed = 0; elapsed < 12000 && !done; elapsed += 50)
+	{
+		QApplication::processEvents();
+		QThread::msleep(50);
+	}
+	check(done, "security warning appeared");
+	return warning;
+}
+
 void verifyForeign(QMainWindow &window)
 {
-	// The externally written file is untrusted: no user commands load.
-	check(!namedAction(window, QStringLiteral("Foreign Cmd")), "untrusted file loads no user commands");
-	// The original opens the suspect file read-only for review and warns once.
-	const QString warning = closeMessageBox();
-	check(warning.contains(QLatin1String("Validate shortcuts.xml")) || warning.contains(QString::fromUtf8("Validate shortcuts.xml")),
-		"security warning explains the validation step");
-	bool readOnlyOpen = false;
+	// The original lists the saved commands unconditionally: the foreign
+	// command is visible in the menu right away, and NOTHING happens at
+	// startup — no warning, no review tab, the document keeps the focus.
+	auto *item = namedAction(window, QStringLiteral("Foreign Cmd"));
+	check(item, "unvalidated commands are still listed in the Run menu");
+	bool anyReadOnly = false;
 	auto *tabs = window.findChild<QTabWidget *>("mainDocumentTabs");
 	for (int i = 0; tabs && i < tabs->count(); ++i)
-	{
-		auto *page = static_cast<ScintillaEditBase *>(tabs->widget(i));
-		if (page->send(SCI_GETREADONLY))
-			readOnlyOpen = true;
-	}
-	check(readOnlyOpen, "suspect shortcuts.xml opened read-only for review");
-	std::printf("PASS run untrusted file blocked with security warning\n");
+		if (static_cast<ScintillaEditBase *>(tabs->widget(i))->send(SCI_GETREADONLY))
+			anyReadOnly = true;
+	check(!anyReadOnly, "no review tab opened at startup");
+	check(!qobject_cast<QDialog *>(QApplication::activeModalWidget()), "no warning at startup");
 
-	// Validate confirms the content: the foreign command appears and executes.
-	command(window, IDM_EXECUTE_VALIDATE_SHORTCUTSXML);
-	auto *item = namedAction(window, QStringLiteral("Foreign Cmd"));
-	check(item, "validated foreign command joins the Run menu");
-	check(item->shortcut() == QKeySequence(QStringLiteral("Alt+Shift+G")), "foreign shortcut parsed from the original format");
+	// The integrity check fires at the execution attempt: the command does
+	// not run, the real file opens read-only and the warning explains the
+	// validation step.
 	clearOutput();
+	const QString warning = triggerBlockedExecution(item);
+	check(warning.contains(QLatin1String("Validate shortcuts.xml")), "warning explains the validation step");
+	for (int i = 0; tabs && i < tabs->count(); ++i)
+		if (static_cast<ScintillaEditBase *>(tabs->widget(i))->send(SCI_GETREADONLY))
+			anyReadOnly = true;
+	check(anyReadOnly, "suspect shortcuts.xml opened read-only at the execution attempt");
+	QApplication::processEvents();
+	check(!QFile::exists(outPath()), "unvalidated command did not execute");
+	std::printf("PASS run unvalidated execution blocked with security warning\n");
+
+	// Validate confirms the content: the command runs, with its shortcut.
+	command(window, IDM_EXECUTE_VALIDATE_SHORTCUTSXML);
+	clearOutput();
+	item = namedAction(window, QStringLiteral("Foreign Cmd"));
+	check(item, "foreign command stays in the menu after validation");
+	check(item->shortcut() == QKeySequence(QStringLiteral("Alt+Shift+G")), "foreign shortcut parsed");
 	item->trigger();
-	check(waitOutput(), "foreign command executed");
-	QStringList args = readOutput();
-	check(args == QStringList{QStringLiteral("foreign")}, "foreign execution exact");
+	check(waitOutput(), "validated foreign command executed");
+	check(readOutput() == QStringList{QStringLiteral("foreign")}, "foreign execution exact");
 	std::printf("PASS run validate shortcuts.xml unlocks foreign commands\n");
 
-	// Saving a new command preserves foreign sections and unknown nodes.
+	// A later manual edit revokes the trust: execution is blocked again until
+	// the new content is validated, and validation reloads the new command.
+	const QByteArray edited = shortcutsBytes().replace("foreign", "edited");
+	writeShortcuts(edited);
+	clearOutput();
+	const QString tampered = triggerBlockedExecution(namedAction(window, QStringLiteral("Foreign Cmd")));
+	check(tampered.contains(QLatin1String("Validate shortcuts.xml")), "tampered warning shown again");
+	check(!QFile::exists(outPath()), "edited unvalidated command did not execute");
+	command(window, IDM_EXECUTE_VALIDATE_SHORTCUTSXML);
+	clearOutput();
+	namedAction(window, QStringLiteral("Foreign Cmd"))->trigger();
+	check(waitOutput(), "revalidated edited command executed");
+	check(readOutput() == QStringList{QStringLiteral("edited")}, "edited content is what runs");
+	std::printf("PASS run manual edit requires revalidation before running\n");
+
+	// Saving a new command merges into the existing DOM: the foreign command
+	// keeps its unknown attribute, foreign sections survive, and repeated
+	// menu rebuilds do not stack separators.
 	saveThroughDialog(window, QStringLiteral("\"") + receiver() + QStringLiteral("\" fresh"), QStringLiteral("Fresh Cmd"));
 	const QString xml = shortcutsText();
 	check(xml.contains(QLatin1String("ForeignMacro")), "macro section survives the save");
-	check(xml.contains(QLatin1String("UnknownSection")) && xml.contains(QLatin1String("keep=\"yes\"")), "unknown section survives the save");
-	check(xml.contains(QLatin1String("Foreign Cmd")) && xml.contains(QLatin1String("Fresh Cmd")), "both commands present after the save");
+	check(xml.contains(QLatin1String("UnknownSection")) && xml.contains(QLatin1String("keep=\"yes\"")), "unknown section survives");
+	check(xml.contains(QLatin1String("customColour=")), "unknown attribute of the old command survives");
+	check(xml.contains(QLatin1String("Foreign Cmd")) && xml.contains(QLatin1String("Fresh Cmd")), "both commands present after the merge-save");
 	check(namedAction(window, QStringLiteral("Fresh Cmd")), "fresh command joins the menu");
-	std::printf("PASS run save preserves foreign sections and unknown nodes\n");
+	for (auto *menu : window.findChildren<QMenu *>())
+	{
+		const auto actions = menu->actions();
+		for (int i = 0; i + 1 < actions.size(); ++i)
+			if (actions[i]->isSeparator() && actions[i + 1]->isSeparator())
+			{
+				QStringList dump;
+				for (auto *a : actions)
+					dump.append(a->isSeparator() ? QStringLiteral("|") : a->text());
+				qFatal("Run: doubled separators in menu '%s': %s", qPrintable(menu->title()), qPrintable(dump.join(QLatin1String(" "))));
+			}
+	}
+	std::printf("PASS run merge-save preserves foreign content without menu decay\n");
 }
 
 void verifyCorrupt(QMainWindow &window)
@@ -531,7 +631,7 @@ void verifyCorrupt(QMainWindow &window)
 	const QByteArray before = [] { QFile f(shortcutsPath()); return f.open(QIODevice::ReadOnly) ? f.readAll() : QByteArray(); }();
 	check(!namedAction(window, QStringLiteral("Anywhere")), "broken file loads nothing");
 	// Saving must refuse and leave the corrupted file byte-identical.
-	refusedSaveFlow(window, QStringLiteral("\"") + receiver() + QStringLiteral("\" never"), QStringLiteral("Never Cmd"), QStringLiteral("corrupted"));
+	refusedSaveFlow(window, QStringLiteral("\"") + receiver() + QStringLiteral("\" never"), QStringLiteral("Never Cmd"), QStringLiteral("well-formed XML"));
 	QApplication::processEvents();
 	const QByteArray after = [] { QFile f(shortcutsPath()); return f.open(QIODevice::ReadOnly) ? f.readAll() : QByteArray(); }();
 	check(after == before, "corrupted shortcuts.xml byte-identical after the refused save");
@@ -544,25 +644,186 @@ void verifyConcurrent(QMainWindow &window)
 	// First save succeeds and establishes the trusted baseline.
 	saveThroughDialog(window, QStringLiteral("\"") + receiver() + QStringLiteral("\" first"), QStringLiteral("First Cmd"));
 	check(namedAction(window, QStringLiteral("First Cmd")), "first save succeeds");
-	const QByteArray saved = [] { QFile f(shortcutsPath()); return f.open(QIODevice::ReadOnly) ? f.readAll() : QByteArray(); }();
-	check(!saved.isEmpty(), "shortcuts.xml written");
+	check(!shortcutsBytes().isEmpty(), "shortcuts.xml written");
 
-	// A second instance rewrites the file: the next save must refuse.
+	// A foreign rewrite the user never confirmed: the next save refuses and
+	// the other content stays byte-identical.
 	const QByteArray foreign = QByteArrayLiteral(
 		"<?xml version=\"1.0\" encoding=\"UTF-8\" ?>\n<NotepadPlus>\n"
 		"\t<UserDefinedCommands>\n"
 		"\t\t<Command name=\"Other Instance\" Ctrl=\"no\" Alt=\"no\" Shift=\"no\" Key=\"0\">\"ignore\" x</Command>\n"
 		"\t</UserDefinedCommands>\n</NotepadPlus>\n");
-	{
-		QFile file(shortcutsPath());
-		check(file.open(QIODevice::WriteOnly | QIODevice::Truncate), "external rewrite possible");
-		file.write(foreign);
-	}
-	refusedSaveFlow(window, QStringLiteral("\"") + receiver() + QStringLiteral("\" second"), QStringLiteral("Second Cmd"), QStringLiteral("modified outside"));
-	const QByteArray after = [] { QFile f(shortcutsPath()); return f.open(QIODevice::ReadOnly) ? f.readAll() : QByteArray(); }();
-	check(after == foreign, "the other instance's edit is never clobbered");
+	writeShortcuts(foreign);
+	refusedSaveFlow(window, QStringLiteral("\"") + receiver() + QStringLiteral("\" second"), QStringLiteral("Second Cmd"),
+		QStringLiteral("Validate shortcuts.xml"));
+	check(shortcutsBytes() == foreign, "unconfirmed rewrite is never clobbered");
 	check(!namedAction(window, QStringLiteral("Second Cmd")), "refused second save absent from the menu");
-	std::printf("PASS run concurrent modification never overwritten\n");
+	std::printf("PASS run unconfirmed concurrent modification never overwritten\n");
+
+	// What a second instance of the same profile does, though, is a merge:
+	// its save writes the content AND confirms it in the shared settings, so
+	// this instance extends exactly that confirmed content and no successful
+	// command is ever lost.
+	QByteArray peer = QByteArrayLiteral(
+		"<?xml version=\"1.0\" encoding=\"UTF-8\" ?>\n<NotepadPlus>\n"
+		"\t<UserDefinedCommands>\n"
+		"\t\t<Command name=\"Peer Cmd\" Ctrl=\"no\" Alt=\"yes\" Shift=\"no\" Key=\"80\" customTag=\"keep\">\"ignore\" peer</Command>\n"
+		"\t</UserDefinedCommands>\n</NotepadPlus>\n");
+	simulatePeerInstanceSave(peer);
+	saveThroughDialog(window, QStringLiteral("\"") + receiver() + QStringLiteral("\" merged"), QStringLiteral("Merged Cmd"));
+	const QString xml = shortcutsText();
+	check(xml.contains(QLatin1String("Peer Cmd")), "the peer instance's command survives the merge");
+	check(xml.contains(QLatin1String("customTag=\"keep\"")), "peer command attributes survive the merge");
+	check(xml.contains(QLatin1String("Merged Cmd")), "the new command joins the merged file");
+	check(namedAction(window, QStringLiteral("Peer Cmd")) && namedAction(window, QStringLiteral("Merged Cmd")),
+		"menu reloads the full merged truth");
+	std::printf("PASS run peer instance saves merge without losing commands\n");
+}
+
+// Valid XML whose root is not NotepadPlus: never replaced, the reason is shown.
+void verifyWrongroot(QMainWindow &window)
+{
+	const QByteArray before = shortcutsBytes();
+	check(!before.isEmpty(), "wrong-root fixture present");
+	check(!namedAction(window, QStringLiteral("Anywhere")), "wrong-root file loads no commands");
+	refusedSaveFlow(window, QStringLiteral("\"") + receiver() + QStringLiteral("\" never"), QStringLiteral("Never Cmd"),
+		QStringLiteral("NotepadPlus"));
+	QApplication::processEvents();
+	check(shortcutsBytes() == before, "wrong-root file byte-identical after the refused save");
+	std::printf("PASS run wrong root element never overwritten\n");
+}
+
+// A correct but never confirmed file: the command is listed, execution and
+// saving are both blocked until validation; after validation the merge keeps
+// the old command with its unknown attributes.
+void verifyUnreviewed(QMainWindow &window)
+{
+	const QByteArray before = shortcutsBytes();
+	auto *item = namedAction(window, QStringLiteral("Legacy Cmd"));
+	check(item, "unreviewed command is listed in the menu");
+	clearOutput();
+	const QString warning = triggerBlockedExecution(item);
+	check(warning.contains(QLatin1String("Validate shortcuts.xml")), "execution of the unreviewed command blocked");
+	check(!QFile::exists(outPath()), "unreviewed command did not run");
+	refusedSaveFlow(window, QStringLiteral("\"") + receiver() + QStringLiteral("\" merged"), QStringLiteral("Merged Cmd"),
+		QStringLiteral("Validate shortcuts.xml"));
+	check(shortcutsBytes() == before, "unreviewed file byte-identical after the refused save");
+	std::printf("PASS run unreviewed file blocks execution and saving\n");
+
+	command(window, IDM_EXECUTE_VALIDATE_SHORTCUTSXML);
+	saveThroughDialog(window, QStringLiteral("\"") + receiver() + QStringLiteral("\" merged"), QStringLiteral("Merged Cmd"));
+	const QString xml = shortcutsText();
+	check(xml.contains(QLatin1String("Legacy Cmd")) && xml.contains(QLatin1String("Merged Cmd")), "both commands present after validation");
+	check(xml.contains(QLatin1String("customColour=")), "legacy unknown attribute preserved");
+	clearOutput();
+	namedAction(window, QStringLiteral("Legacy Cmd"))->trigger();
+	check(waitOutput(), "legacy command runs after validation");
+	check(readOutput() == QStringList{QStringLiteral("legacy")}, "legacy execution exact");
+	std::printf("PASS run validation then merge preserves the legacy command\n");
+}
+
+// The file appears while the save dialog is open: the foreign bytes are never
+// replaced — the save is refused and both foreign commands survive.
+void verifyLatecreate(QMainWindow &window)
+{
+	check(!QFile::exists(shortcutsPath()), "no file at startup");
+	const QByteArray foreign = QByteArrayLiteral(
+		"<?xml version=\"1.0\" encoding=\"UTF-8\" ?>\n<NotepadPlus>\n"
+		"\t<UserDefinedCommands>\n"
+		"\t\t<Command name=\"Late One\" Ctrl=\"no\" Alt=\"no\" Shift=\"no\" Key=\"0\">\"ignore\" one</Command>\n"
+		"\t\t<Command name=\"Late Two\" Ctrl=\"no\" Alt=\"no\" Shift=\"no\" Key=\"0\">\"ignore\" two</Command>\n"
+		"\t</UserDefinedCommands>\n</NotepadPlus>\n");
+	// Drive the save flow, but create the foreign file after the user command
+	// dialog is already open — the race the original reporter hit.
+	QString *warning = new QString;
+	QTimer::singleShot(0, &window, [&window, foreign] {
+		auto *dialog = runDialog();
+		inside<QComboBox>(dialog, "runCombo")->lineEdit()->setText(QStringLiteral("\"") + receiver() + QStringLiteral("\" mine"));
+		QTimer::singleShot(0, dialog, [dialog, foreign] {
+			for (int attempt = 0; attempt < 60; ++attempt)
+			{
+				QApplication::processEvents();
+				if (auto *active = qobject_cast<QDialog *>(QApplication::activeModalWidget()))
+					if (active != dialog && active->objectName() == QLatin1String("userCommandDialog"))
+					{
+						inside<QLineEdit>(active, "runName")->setText(QStringLiteral("My Cmd"));
+						writeShortcuts(foreign); // appears while the dialog is open
+						active->accept();
+						return;
+					}
+				QThread::msleep(30);
+			}
+			qFatal("Run: user command dialog shown");
+		});
+		inside<QPushButton>(dialog, "runSave")->click();
+	});
+	QTimer::singleShot(500, &window, [warning] {
+		*warning = closeMessageBox();
+		for (auto *widget : QApplication::topLevelWidgets())
+			if (auto *dialog = qobject_cast<QDialog *>(widget))
+				if (dialog->objectName() == QLatin1String("runDialog") && !dialog->isHidden())
+					dialog->reject();
+	});
+	command(window, IDM_EXECUTE);
+	for (int elapsed = 0; elapsed < 6000 && warning->isEmpty(); elapsed += 50)
+	{
+		QApplication::processEvents();
+		QThread::msleep(50);
+	}
+	check(warning->contains(QLatin1String("Validate shortcuts.xml")), qPrintable(QStringLiteral("late creation refused — got %1").arg(*warning)));
+	check(shortcutsBytes() == foreign, "both foreign commands survive byte-identical");
+	delete warning;
+	std::printf("PASS run late-created foreign file never overwritten\n");
+}
+
+// The ordinary case: a confirmed file gains exactly one node, and everything
+// else — the comment, the unknown attribute, the formatting — survives.
+void verifyRegular(QMainWindow &window)
+{
+	check(namedAction(window, QStringLiteral("Trusted Cmd")), "pre-confirmed command listed at startup");
+	saveThroughDialog(window, QStringLiteral("\"") + receiver() + QStringLiteral("\" added"), QStringLiteral("Added Cmd"));
+	const QString xml = shortcutsText();
+	check(xml.contains(QLatin1String("Trusted Cmd")) && xml.contains(QLatin1String("Added Cmd")), "both commands present");
+	check(xml.contains(QLatin1String("customColour=")), "unknown attribute survives");
+	check(xml.contains(QLatin1String("<!--")), "comment survives");
+	check(xml.contains(QLatin1String("ForeignMacro")), "macro section survives");
+	clearOutput();
+	namedAction(window, QStringLiteral("Added Cmd"))->trigger();
+	check(waitOutput(), "added command executes");
+	check(readOutput() == QStringList{QStringLiteral("added")}, "added execution exact");
+	std::printf("PASS run regular merge-save preserves everything\n");
+}
+
+// Two real instances of one profile saving through their own dialogs: the
+// second writer merges onto the first writer's committed content — neither
+// successful command is lost.
+void verifyPairA(QMainWindow &window)
+{
+	const QString marker = qEnvironmentVariable("XDG_CONFIG_HOME") + QStringLiteral("/notepad-plus-plus/pair-b-done");
+	for (int elapsed = 0; elapsed < 30000 && !QFile::exists(marker); elapsed += 60)
+	{
+		QApplication::processEvents();
+		QThread::msleep(60);
+	}
+	check(QFile::exists(marker), "peer instance finished its save");
+	saveThroughDialog(window, QStringLiteral("\"") + receiver() + QStringLiteral("\" alpha"), QStringLiteral("Alpha Cmd"));
+	const QString xml = shortcutsText();
+	check(xml.contains(QLatin1String("Alpha Cmd")), "own command written");
+	check(xml.contains(QLatin1String("Beta Cmd")), "the peer instance's command survived the merge");
+	check(namedAction(window, QStringLiteral("Beta Cmd")), "merged menu shows the peer command");
+	std::printf("PASS run two instances never lose a successful command\n");
+}
+
+void verifyPairB(QMainWindow &window)
+{
+	// Small head start so both instances have started with the file absent.
+	QThread::msleep(1500);
+	saveThroughDialog(window, QStringLiteral("\"") + receiver() + QStringLiteral("\" beta"), QStringLiteral("Beta Cmd"));
+	check(shortcutsText().contains(QLatin1String("Beta Cmd")), "peer command written");
+	QFile marker(qEnvironmentVariable("XDG_CONFIG_HOME") + QStringLiteral("/notepad-plus-plus/pair-b-done"));
+	check(marker.open(QIODevice::WriteOnly), "marker writable");
+	marker.write("done");
+	std::printf("PASS run peer instance save complete\n");
 }
 
 void verify(QMainWindow &window)
@@ -576,6 +837,18 @@ void verify(QMainWindow &window)
 		verifyCorrupt(window);
 	else if (current == QLatin1String("concurrent"))
 		verifyConcurrent(window);
+	else if (current == QLatin1String("wrongroot"))
+		verifyWrongroot(window);
+	else if (current == QLatin1String("unreviewed"))
+		verifyUnreviewed(window);
+	else if (current == QLatin1String("latecreate"))
+		verifyLatecreate(window);
+	else if (current == QLatin1String("regular"))
+		verifyRegular(window);
+	else if (current == QLatin1String("pair-a"))
+		verifyPairA(window);
+	else if (current == QLatin1String("pair-b"))
+		verifyPairB(window);
 	else
 		verifyMain(window);
 	std::printf("PASS run stage %s complete\n", qPrintable(current.isEmpty() ? QStringLiteral("main") : current));
@@ -593,6 +866,16 @@ void verify(QMainWindow &window)
 	// nondeterministically. Clean product shutdown on window close is verified
 	// by the session and view-mode probes of the suite.
 	fflush(nullptr);
+	if (current == QLatin1String("restart"))
+	{
+		// End-to-end clean shutdown proof: closing the window the ordinary
+		// way must end the process by itself — no probe shortcut. The restart
+		// stage never drives nested modal dialogs, so the loop is healthy.
+		std::printf("PASS run normal application close end-to-end\n");
+		fflush(nullptr);
+		window.close();
+		return;
+	}
 	_Exit(0);
 }
 

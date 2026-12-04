@@ -132,5 +132,12 @@
   "status.mixed-endings-tip": "Mixed line endings. New lines use %1.",
   "summary.read-error": "Could not read the text from the editor.",
   "view.instance-launch-failed": "Could not start a new instance of the editor.",
-  "viewmodes.restore-tooltip": "Restore the normal view"
+  "viewmodes.restore-tooltip": "Restore the normal view",
+  "run.warn-missing": "The security information for shortcuts.xml is missing.\n\nFor security reasons, the integrity of shortcuts.xml will be checked. To run your customized command, please review the opened shortcuts.xml. If the file content is OK, use \"Validate shortcuts.xml\" from the \"Run\" menu to confirm it.",
+  "run.save-corrupt": "shortcuts.xml is not a well-formed XML document — the file was left unchanged. Fix its content and try again.",
+  "run.save-read": "shortcuts.xml cannot be read — the file was left unchanged.",
+  "run.save-removed": "shortcuts.xml was removed outside this instance — it is not recreated. Restore the file or remove this instance's saved commands first.",
+  "run.save-unvalidated": "shortcuts.xml on disk is not the content you last confirmed — the file was left unchanged. Review it and use \"Validate shortcuts.xml\" from the \"Run\" menu first, then save again.",
+  "run.save-write": "shortcuts.xml cannot be written — the file was left unchanged.",
+  "run.save-wrongroot": "shortcuts.xml is valid XML but its root element is not NotepadPlus — the file was left unchanged."
 }

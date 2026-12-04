@@ -323,7 +323,7 @@ if [[ $probe == run ]]; then
 	</Macros>
 	<UnknownSection keep="yes"><inner /></UnknownSection>
 	<UserDefinedCommands>
-		<Command name="Foreign Cmd" Ctrl="no" Alt="yes" Shift="yes" Key="71">"$NPP_RUN_RECEIVER" foreign</Command>
+		<Command name="Foreign Cmd" Ctrl="no" Alt="yes" Shift="yes" Key="71" customColour="синий">"$NPP_RUN_RECEIVER" foreign</Command>
 	</UserDefinedCommands>
 </NotepadPlus>
 EOFXML
@@ -334,10 +334,71 @@ EOFXML
     printf '<<< broken xml not a document' > runprof-corrupt/notepad-plus-plus/shortcuts.xml
     timeout 90s "${probe_env[@]}" XDG_CONFIG_HOME="$case_dir/runprof-corrupt" NPP_UI_LANGUAGE=english \
         PREVIEW_RUN_STAGE=corrupt "$preview/work/npp-linux-preview" -nosession "документы probe/файл тест.txt"
-    # Concurrent modification by a second instance is never clobbered.
+    # Concurrent modification is never clobbered; peer-instance saves merge.
     rm -rf runprof-concurrent && mkdir -p runprof-concurrent/notepad-plus-plus
     timeout 90s "${probe_env[@]}" XDG_CONFIG_HOME="$case_dir/runprof-concurrent" NPP_UI_LANGUAGE=english \
         PREVIEW_RUN_STAGE=concurrent "$preview/work/npp-linux-preview" -nosession "документы probe/файл тест.txt"
+    # Valid XML with a foreign root element: never replaced.
+    rm -rf runprof-wrongroot && mkdir -p runprof-wrongroot/notepad-plus-plus
+    cat > runprof-wrongroot/notepad-plus-plus/shortcuts.xml <<'EOFROOT'
+<?xml version="1.0" encoding="UTF-8" ?>
+<NotepadPlusPlus>
+	<UserDefinedCommands>
+		<Command name="Anywhere" Ctrl="no" Alt="no" Shift="no" Key="0">"ignore" x</Command>
+	</UserDefinedCommands>
+</NotepadPlusPlus>
+EOFROOT
+    timeout 90s "${probe_env[@]}" XDG_CONFIG_HOME="$case_dir/runprof-wrongroot" NPP_UI_LANGUAGE=english \
+        PREVIEW_RUN_STAGE=wrongroot "$preview/work/npp-linux-preview" -nosession "документы probe/файл тест.txt"
+    # A correct but never confirmed file: listed, blocked, then validated.
+    rm -rf runprof-unreviewed && mkdir -p runprof-unreviewed/notepad-plus-plus
+    cat > runprof-unreviewed/notepad-plus-plus/shortcuts.xml <<EOFUNREV
+<?xml version="1.0" encoding="UTF-8" ?>
+<NotepadPlus>
+	<UserDefinedCommands>
+		<Command name="Legacy Cmd" Ctrl="no" Alt="yes" Shift="no" Key="76" customColour="синий">"$NPP_RUN_RECEIVER" legacy</Command>
+	</UserDefinedCommands>
+</NotepadPlus>
+EOFUNREV
+    timeout 90s "${probe_env[@]}" XDG_CONFIG_HOME="$case_dir/runprof-unreviewed" NPP_UI_LANGUAGE=english \
+        PREVIEW_RUN_STAGE=unreviewed "$preview/work/npp-linux-preview" -nosession "документы probe/файл тест.txt"
+    # The file appears while the save dialog is open: never overwritten.
+    rm -rf runprof-latecreate && mkdir -p runprof-latecreate/notepad-plus-plus
+    timeout 90s "${probe_env[@]}" XDG_CONFIG_HOME="$case_dir/runprof-latecreate" NPP_UI_LANGUAGE=english \
+        PREVIEW_RUN_STAGE=latecreate "$preview/work/npp-linux-preview" -nosession "документы probe/файл тест.txt"
+    # The ordinary case: a pre-confirmed file gains exactly one node.
+    rm -rf runprof-regular && mkdir -p runprof-regular/notepad-plus-plus
+    cat > runprof-regular/notepad-plus-plus/shortcuts.xml <<EOFREG
+<?xml version="1.0" encoding="UTF-8" ?>
+<NotepadPlus>
+	<Macros>
+		<Macro name="ForeignMacro" Ctrl="no" Alt="no" Shift="no" Key="0">
+			<Action type="1" message="2170" wParam="0" lParam="0" s="z" />
+		</Macro>
+	</Macros>
+	<UserDefinedCommands>
+		<!-- user review comment -->
+		<Command name="Trusted Cmd" Ctrl="yes" Alt="no" Shift="no" Key="84" customColour="синий">"$NPP_RUN_RECEIVER" trusted</Command>
+	</UserDefinedCommands>
+</NotepadPlus>
+EOFREG
+    hash=$(sha256sum runprof-regular/notepad-plus-plus/shortcuts.xml | cut -d' ' -f1)
+    printf '[run]\nshortcutsTrustedHash=%s\n' "$hash" > runprof-regular/notepad-plus-plus/linux-preview.ini
+    timeout 90s "${probe_env[@]}" XDG_CONFIG_HOME="$case_dir/runprof-regular" NPP_UI_LANGUAGE=english \
+        PREVIEW_RUN_STAGE=regular "$preview/work/npp-linux-preview" -nosession "документы probe/файл тест.txt"
+    # Two real instances of one profile saving through their own dialogs.
+    rm -rf runprof-pair && mkdir -p runprof-pair/notepad-plus-plus
+    timeout 90s "${probe_env[@]}" XDG_CONFIG_HOME="$case_dir/runprof-pair" NPP_UI_LANGUAGE=english \
+        PREVIEW_RUN_STAGE=pair-a "$preview/work/npp-linux-preview" -nosession "документы probe/файл тест.txt" &
+    pair_a=$!
+    timeout 90s "${probe_env[@]}" XDG_CONFIG_HOME="$case_dir/runprof-pair" NPP_UI_LANGUAGE=english \
+        PREVIEW_RUN_STAGE=pair-b "$preview/work/npp-linux-preview" -nosession "документы probe/файл тест.txt" &
+    pair_b=$!
+    rc_a=0; rc_b=0
+    wait "$pair_a" || rc_a=$?
+    wait "$pair_b" || rc_b=$?
+    echo "run-harness: pair instances rc=$rc_a/$rc_b"
+    [[ $rc_a == 0 && $rc_b == 0 ]] || { echo "FAIL pair instances rc=$rc_a/$rc_b" >&2; exit 1; }
     exit 0
 fi
 if [[ $probe == blank-operations ]]; then

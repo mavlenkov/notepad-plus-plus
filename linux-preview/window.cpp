@@ -85,6 +85,7 @@
 #include <QStandardPaths>
 #include <QStatusBar>
 #include <QTimer>
+#include <sys/file.h>
 #include <QUrl>
 #include <QUuid>
 #include <QVBoxLayout>
@@ -1076,10 +1077,10 @@ private:
 	void rebuildRunMenu();
 	QVector<RunUserCommand> _userCommands;
 	QVector<QAction *> _userCommandActions;
-	QString _shortcutsBaseline; // sha256 hex of the shortcuts.xml bytes we loaded or wrote last
+	QString _shortcutsBaseline; // sha256 hex of the shortcuts.xml bytes this instance loaded or wrote last
 	bool _shortcutsLoadAttempted = false;
-	bool _shortcutsUntrusted = false;
-	bool _shortcutsWarningShown = false;
+	bool _shortcutsLoadExisted = false; // the file was present when this instance first read it
+	bool checkUserCommandTrusted();
 	void closePages(const QList<DocumentPage *> &targets, bool allOrCancel);
 	void reloadFile();
 	bool reloadDocument(DocumentPage *page, const NppFileStatus::Observation &disk, ReloadMode mode, const void *prepared = nullptr, std::optional<int> requested = std::nullopt);
@@ -3705,27 +3706,23 @@ void PreviewWindow::loadUserCommands()
 	const QString path = QFileInfo(_preferences.fileName()).absolutePath() + QStringLiteral("/shortcuts.xml");
 	_userCommands.clear();
 	_shortcutsBaseline.clear();
+	_shortcutsLoadExisted = false;
 	QFile file(path);
 	if (!file.exists())
 		return;
+	_shortcutsLoadExisted = true;
 	if (!file.open(QIODevice::ReadOnly))
 		return;
 	const QByteArray bytes = file.readAll();
 	_shortcutsBaseline = QString::fromLatin1(QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex());
 	QDomDocument doc;
 	if (!doc.setContent(bytes))
-		return; // broken file: no commands, and the save path will refuse to clobber it
-	// The original refuses user commands from a shortcuts.xml whose content is
-	// not the one the user last confirmed (HMAC in config.xml). The port keeps
-	// the confirmed sha256 in its own settings; a file written by hand or by a
-	// foreign tool loads no commands until "Validate shortcuts.xml" confirms it.
-	const QString trusted = _preferences.value(QStringLiteral("run/shortcutsTrustedHash")).toString();
-	if (trusted != _shortcutsBaseline)
-	{
-		_shortcutsUntrusted = true;
-		return;
-	}
+		return; // broken file: no commands, and the save path refuses to clobber it
+	// Like the original, the saved commands are always listed in the Run menu —
+	// the integrity check gates only their execution, never their visibility.
 	const auto root = doc.documentElement();
+	if (root.isNull() || root.tagName() != QStringLiteral("NotepadPlus"))
+		return;
 	for (auto section = root.firstChildElement(QStringLiteral("UserDefinedCommands")); !section.isNull(); section = QDomElement())
 	{
 		for (auto node = section.firstChildElement(QStringLiteral("Command")); !node.isNull();
@@ -3744,67 +3741,144 @@ void PreviewWindow::loadUserCommands()
 	}
 }
 
-// Writing preserves everything the file already carries: the document is
-// re-read fresh at save time and only the Command elements inside
-// UserDefinedCommands are replaced — foreign sections (Macros, PluginCommands,
-// ScintillaKeys, InternalCommands) and any unknown nodes survive byte-wise
-// structurally. Two protections are hard requirements: a corrupted file is
-// never overwritten, and a file that changed on disk since this instance
-// loaded or last wrote it (a second instance's edit) is never clobbered —
-// the save is refused with a visible reason instead.
-bool PreviewWindow::saveUserCommands(QString *errorOut)
+// The execution-time integrity check of the original (NppCommands.cpp): the
+// saved commands are always visible, but running one requires the on-disk
+// content to be exactly what the user last confirmed with
+// "Validate shortcuts.xml" (or what this editor itself wrote). On a mismatch
+// the real file opens read-only for review and the warning explains the
+// confirmation step; the command is not executed.
+bool PreviewWindow::checkUserCommandTrusted()
 {
 	const QString path = QFileInfo(_preferences.fileName()).absolutePath() + QStringLiteral("/shortcuts.xml");
+	QFile file(path);
+	QString key;
+	if (file.exists() && file.open(QIODevice::ReadOnly))
+	{
+		const QByteArray bytes = file.readAll();
+		const QString hash = QString::fromLatin1(QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex());
+		const QSettings freshSettings(_preferences.fileName(), QSettings::IniFormat);
+		const QString trusted = freshSettings.value(QStringLiteral("run/shortcutsTrustedHash")).toString();
+		if (!trusted.isEmpty() && trusted == hash)
+			return true;
+		key = trusted.isEmpty() ? QStringLiteral("run.warn-missing") : QStringLiteral("run.untrusted");
+	}
+	else
+		key = QStringLiteral("run.untrusted");
+	// Open the real file read-only for review, exactly like the original.
+	openPaths(QStringList() << path, true);
+	if (auto *page = currentDocument())
+		page->send(SCI_SETREADONLY, 1, 0);
+	QMessageBox::warning(this, NppUiLanguage::port("run.untrusted-title"), NppUiLanguage::port(key.toLatin1().constData()));
+	return false;
+}
+
+// Saving a user command NEVER rewrites the document from scratch: the file
+// is re-read fresh under an inter-instance lock, and only the missing Command
+// nodes are appended to the existing DOM. Every previous command keeps all
+// of its attributes (known or unknown), comments, macro/plugin/foreign
+// sections and formatting survive because the parsed document itself is
+// written back. The write is atomic (QSaveFile) and serialized between
+// instances through an flock on a sidecar lock file, so two instances saving
+// concurrently both keep their commands: the second writer re-reads inside
+// the lock and merges onto the first writer's already committed content.
+//
+// Hard refusals — the original bytes are never replaced without a clear user
+// decision:
+//  - the file is corrupted or unreadable XML;
+//  - the file is valid XML but its root is not NotepadPlus;
+//  - the content is not the one the user last confirmed (an unreviewed
+//    foreign file, a late creation by another program, a manual edit after
+//    validation) — the user must review it and use "Validate shortcuts.xml"
+//    first, exactly the confirmation the execution path requires;
+//  - the file existed when this instance read it and has since been removed.
+bool PreviewWindow::saveUserCommands(QString *errorOut)
+{
+	const QString profileDirectory = QFileInfo(_preferences.fileName()).absolutePath();
+	const QString path = profileDirectory + QStringLiteral("/shortcuts.xml");
 	QString error;
+	const auto refuse = [&](const QString &key) {
+		error = NppUiLanguage::port(key.toLatin1().constData());
+		if (errorOut)
+			*errorOut = error;
+		return false;
+	};
+
+	// Serialize writers of this profile across instances. The lock is held
+	// only for the read-merge-write sequence and never escaped by a refusal.
+	QFile lockFile(profileDirectory + QStringLiteral("/shortcuts.xml.lock"));
+	if (!lockFile.open(QIODevice::ReadWrite))
+		return refuse(QStringLiteral("run.save-write"));
+	const int lockFd = lockFile.handle();
+	if (lockFd < 0 || ::flock(lockFd, LOCK_EX) != 0)
+		return refuse(QStringLiteral("run.save-write"));
+	const auto unlock = qScopeGuard([lockFd] { if (lockFd >= 0) ::flock(lockFd, LOCK_UN); });
+
 	QFile file(path);
 	const bool exists = file.exists();
 	QByteArray current;
 	if (exists)
 	{
 		if (!file.open(QIODevice::ReadOnly))
-			error = QStringLiteral("shortcuts.xml cannot be read");
-		else
-			current = file.readAll();
+			return refuse(QStringLiteral("run.save-read"));
+		current = file.readAll();
+		file.close();
 	}
-	if (error.isEmpty() && exists)
-	{
-		const QString hash = QString::fromLatin1(QCryptographicHash::hash(current, QCryptographicHash::Sha256).toHex());
-		QDomDocument probe;
-		if (!probe.setContent(current))
-			error = QStringLiteral("shortcuts.xml is corrupted — refusing to overwrite it");
-		else if (!_shortcutsBaseline.isEmpty() && hash != _shortcutsBaseline)
-			error = QStringLiteral("shortcuts.xml was modified outside this instance — refusing to overwrite the other edit");
-	}
-	if (!error.isEmpty())
-	{
-		if (errorOut)
-			*errorOut = error;
-		return false;
-	}
+
 	QDomDocument doc;
-	if (exists)
-		doc.setContent(current);
-	QDomElement root = doc.documentElement();
-	if (root.isNull() || root.tagName() != QStringLiteral("NotepadPlus"))
+	if (!exists)
 	{
-		doc.clear();
-		root = doc.createElement(QStringLiteral("NotepadPlus"));
-		doc.appendChild(root);
+		// A file this instance saw before is never recreated — its removal
+		// was somebody else's decision. First creation in a genuinely absent
+		// file is the normal case and proceeds.
+		if (_shortcutsLoadExisted || !_shortcutsBaseline.isEmpty())
+			return refuse(QStringLiteral("run.save-removed"));
+		doc.appendChild(doc.createProcessingInstruction(QStringLiteral("xml"), QStringLiteral("version=\"1.0\" encoding=\"UTF-8\"")));
+		doc.appendChild(doc.createElement(QStringLiteral("NotepadPlus")));
 	}
+	else
+	{
+		if (!doc.setContent(current))
+			return refuse(QStringLiteral("run.save-corrupt"));
+		const auto rootTag = doc.documentElement().tagName();
+		if (rootTag != QStringLiteral("NotepadPlus"))
+			return refuse(QStringLiteral("run.save-wrongroot"));
+		// The content we are about to extend must be the content the user
+		// confirmed. The trusted hash channel is shared per profile, so a
+		// file just written by another instance of this same profile is
+		// recognized and merged instead of refused.
+		const QString hash = QString::fromLatin1(QCryptographicHash::hash(current, QCryptographicHash::Sha256).toHex());
+		// The trusted hash is read fresh from disk inside the lock: it is the
+		// cross-instance channel, and a cached QSettings would never see the
+		// confirmation another process just wrote.
+		const QSettings freshSettings(_preferences.fileName(), QSettings::IniFormat);
+		const QString trusted = freshSettings.value(QStringLiteral("run/shortcutsTrustedHash")).toString();
+		if (trusted.isEmpty() || trusted != hash)
+			return refuse(QStringLiteral("run.save-unvalidated"));
+	}
+
+	auto root = doc.documentElement();
 	QDomElement section = root.firstChildElement(QStringLiteral("UserDefinedCommands"));
 	if (section.isNull())
 	{
 		section = doc.createElement(QStringLiteral("UserDefinedCommands"));
 		root.appendChild(section);
 	}
-	for (auto node = section.firstChildElement(QStringLiteral("Command")); !node.isNull();)
-	{
-		auto next = node.nextSiblingElement(QStringLiteral("Command"));
-		section.removeChild(node);
-		node = next;
-	}
+	// Append-only merge: skip commands already present (same name and same
+	// command line), add the missing ones with their full attribute set.
 	for (const auto &command : std::as_const(_userCommands))
 	{
+		bool present = false;
+		for (auto node = section.firstChildElement(QStringLiteral("Command")); !node.isNull();
+			node = node.nextSiblingElement(QStringLiteral("Command")))
+		{
+			if (node.attribute(QStringLiteral("name")) == command.name && node.text() == command.cmdline)
+			{
+				present = true;
+				break;
+			}
+		}
+		if (present)
+			continue;
 		auto node = doc.createElement(QStringLiteral("Command"));
 		node.setAttribute(QStringLiteral("name"), command.name);
 		node.setAttribute(QStringLiteral("Ctrl"), boolYesNo(command.ctrl));
@@ -3816,22 +3890,19 @@ bool PreviewWindow::saveUserCommands(QString *errorOut)
 	}
 	QSaveFile out(path);
 	if (!out.open(QIODevice::WriteOnly))
-	{
-		if (errorOut)
-			*errorOut = QStringLiteral("shortcuts.xml cannot be written");
-		return false;
-	}
+		return refuse(QStringLiteral("run.save-write"));
 	const QByteArray bytes = doc.toByteArray(2);
 	out.write(bytes);
 	if (!out.commit())
-	{
-		if (errorOut)
-			*errorOut = QStringLiteral("shortcuts.xml write failed");
-		return false;
-	}
+		return refuse(QStringLiteral("run.save-write"));
+	// What this instance writes is known content by construction: it is either
+	// fully ours or an extension of exactly the user-confirmed bytes.
 	_shortcutsBaseline = QString::fromLatin1(QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex());
+	_shortcutsLoadExisted = true;
 	_preferences.setValue(QStringLiteral("run/shortcutsTrustedHash"), _shortcutsBaseline);
-	_shortcutsUntrusted = false;
+	// Flush inside the lock: the xml write and the trust confirmation become
+	// one ordered sequence other instances can rely on.
+	_preferences.sync();
 	return true;
 }
 
@@ -3839,9 +3910,6 @@ bool PreviewWindow::saveUserCommands(QString *errorOut)
 // where the original inserts them, each with its own shortcut.
 void PreviewWindow::rebuildRunMenu()
 {
-	for (auto *action : _userCommandActions)
-		delete action;
-	_userCommandActions.clear();
 	auto *anchor = _menus.command(IDM_EXECUTE);
 	if (!anchor)
 		return;
@@ -3850,21 +3918,35 @@ void PreviewWindow::rebuildRunMenu()
 		return;
 	if (!_shortcutsLoadAttempted)
 		loadUserCommands();
+	// The Validate entry is the last static entry of the Run menu, so
+	// everything behind it is the user command block. Positional cleanup can
+	// neither leak nor stack separators, regardless of how often the menu is
+	// rebuilt or what happened to the actions in between.
+	const auto existing = menu->actions();
+	int tail = -1;
+	for (int i = 0; i < existing.size(); ++i)
+		if (existing[i]->data().toInt() == IDM_EXECUTE_VALIDATE_SHORTCUTSXML)
+			tail = i;
+	if (tail >= 0)
+		for (int i = existing.size() - 1; i > tail; --i)
+			delete existing[i];
+	_userCommandActions.clear();
 	if (_userCommands.isEmpty())
 		return;
 	menu->addSeparator();
-	for (int i = 0; i < _userCommands.size(); ++i)
+	for (const auto &command : std::as_const(_userCommands))
 	{
-		const auto &command = _userCommands.at(i);
 		auto *action = menu->addAction(command.name);
 		const auto sequence = command.sequence();
 		if (!sequence.isEmpty())
 			action->setShortcut(sequence);
-		connect(action, &QAction::triggered, this, [this, i] {
-			if (i < _userCommands.size())
-				runCommandLine(_userCommands.at(i).cmdline);
+		const QString cmdline = command.cmdline;
+		connect(action, &QAction::triggered, this, [this, cmdline] {
+			// The original's execution-time integrity check: the entries are
+			// always visible, but running one requires confirmed content.
+			if (checkUserCommandTrusted())
+				runCommandLine(cmdline);
 		});
-		_userCommandActions.append(action);
 	}
 }
 
@@ -3980,6 +4062,7 @@ void PreviewWindow::showRunDialog()
 			QMessageBox::warning(this, NppUiLanguage::port("run.save-title"), error);
 			return;
 		}
+		loadUserCommands();
 		rebuildRunMenu();
 		dialog.accept();
 	});
@@ -6860,22 +6943,15 @@ void PreviewWindow::addTabMenu()
 		}
 		_shortcutsBaseline = QString::fromLatin1(QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex());
 		_preferences.setValue(QStringLiteral("run/shortcutsTrustedHash"), _shortcutsBaseline);
-		_shortcutsUntrusted = false;
+		_preferences.sync();
 		loadUserCommands();
 		rebuildRunMenu();
 	});
 	QTimer::singleShot(0, this, [this] {
+		// The commands are listed unconditionally — the integrity check fires
+		// only when the user actually runs one, never at startup, and nothing
+		// steals the focus of the opening document.
 		rebuildRunMenu();
-		// The original opens the suspect file read-only for review and warns once.
-		if (_shortcutsUntrusted && !_shortcutsWarningShown)
-		{
-			_shortcutsWarningShown = true;
-			const QString path = QFileInfo(_preferences.fileName()).absolutePath() + QStringLiteral("/shortcuts.xml");
-			openPaths(QStringList() << path, true);
-			if (auto *page = currentDocument())
-				page->send(SCI_SETREADONLY, 1, 0);
-			QMessageBox::warning(this, NppUiLanguage::port("run.untrusted-title"), NppUiLanguage::port("run.untrusted"));
-		}
 	});
 	onCommand(IDM_VIEW_SWITCHTO_OTHER_VIEW, [this] {
 		auto *other = otherView(_tabs);
