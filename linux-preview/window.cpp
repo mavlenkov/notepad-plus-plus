@@ -112,6 +112,7 @@
 #include "find-chars-in-range.h"
 #include "incremental-find.h"
 #include "change-history.h"
+#include "macro.h"
 #include "find-file-paths.h"
 #include "file-rename.h"
 #include "file-status.h"
@@ -1071,6 +1072,24 @@ private:
 	}
 	bool confirmSaveAll();
 	void clearChangesHistory();
+	struct NamedMacro
+	{
+		QString name;
+		bool ctrl = false, alt = false, shift = false;
+		int key = 0;
+		NppMacro::Macro steps;
+		QAction *action = nullptr;
+	};
+	void toggleMacroRecording();
+	void macroPlayback(const NppMacro::Macro &macro);
+	void macroPlaybackRepeated(bool untilEof, int times, const NppMacro::Macro &macro);
+	void updateMacroState();
+	void showMultiMacroDialog();
+	void saveCurrentMacro();
+	void loadMacros(const QDomDocument &doc);
+	void rebuildMacroMenu();
+	bool saveMacroToShortcuts(const NamedMacro &macro, QString *error);
+	void runNamedMacro(int index);
 	bool saveDocument(DocumentPage *page);
 	void saveAll();
 	bool saveAs(DocumentPage *page);
@@ -1088,6 +1107,17 @@ private:
 	bool saveUserCommands(const RunUserCommand &newCommand, QString *error = nullptr);
 	void rebuildRunMenu();
 	QVector<RunUserCommand> _userCommands;
+
+	// Macro state of the original: one recorder for both views, the last
+	// recorded macro surviving until the next recording, and the named macros
+	// of shortcuts.xml <Macros>. Type-3 steps (saved find/replace commands of
+	// the Win32 dialog) are parsed for format compatibility but not replayed —
+	// see PORTING.md for the evidence.
+	NppMacro::Macro _macro;
+	bool _recordingMacro = false, _recordingSaved = false, _playingBackMacro = false;
+	QVector<NamedMacro> _namedMacros;
+	QMenu *_macroMenu = nullptr;
+	QAction *_macroStaticTail = nullptr; // marker after which named macros are inserted
 	QVector<QAction *> _userCommandActions;
 	QStringList _runHistory; // session-local combo history of the Run dialog, like the original's persistent combo
 	QString _shortcutsBaseline; // sha256 hex of the shortcuts.xml bytes this instance loaded or wrote last
@@ -1946,6 +1976,7 @@ void PreviewWindow::loadSessionFile(const QString &path)
 
 QMenu *PreviewWindow::pluginsMenuFor(const QString &path)
 {
+	_macroMenu = _menus.macroMenu();
 	QMenu *root = _menus.pluginsMenu();
 	if (!root || path.isEmpty())
 		return nullptr;
@@ -2081,6 +2112,11 @@ void PreviewWindow::loadPlugins()
 void PreviewWindow::finishStartup()
 {
 	loadPlugins();
+	// Macros are startup data of the original (Parameters.cpp loads them with
+	// the profile): the menu entries and their shortcuts must work without
+	// touching the Run menu first.
+	if (!_shortcutsLoadAttempted)
+		loadUserCommands();
 	if (_preferences.value(rememberSession, true).toBool() && NppNewDocument::settings(_preferences).addOnStartup)
 		addDocument(Source::Untitled);
 }
@@ -2282,6 +2318,15 @@ DocumentPage *PreviewWindow::attachPage(std::unique_ptr<DocumentPage> page, Docu
 			updatePosition(editor);
 			updateUndoActions(editor);
 		}
+	});
+	// SCN_MACRORECORD of the original: the notification is only emitted while
+	// Scintilla records, and the string payload is copied here — the pointer is
+	// valid exactly for the duration of the emission.
+	connect(editor, &ScintillaEditBase::macroRecord, this, [this, editor](Scintilla::Message message, Scintilla::uptr_t wParam, Scintilla::sptr_t lParam) {
+		if (!_recordingMacro || _playingBackMacro)
+			return;
+		const bool windowsEol = editor->send(SCI_GETEOLMODE) == SC_EOL_CRLF;
+		NppMacro::recordStep(_macro, static_cast<int>(message), wParam, lParam, windowsEol);
 	});
 	connect(editor, &ScintillaEditBase::zoom, this, [this, editor](int zoom) {
 		if (editor == currentDocument())
@@ -3133,6 +3178,426 @@ bool PreviewWindow::confirmSaveAll()
 // differs from disk would lose its unsaved indicator; the dirtyBeyondUndo
 // flag captured before the reset keeps Ctrl+W/Ctrl+S semantics intact until
 // the buffer matches a disk revision again.
+
+// Helpers of the shortcuts.xml machinery, defined further below.
+namespace {
+QByteArray serializeShortcutsXml(QDomDocument &doc, const QByteArray &originalBytes);
+QString boolYesNo(bool value);
+QDomDocument parseShortcutsXml(const QByteArray &bytes, bool *ok);
+}
+
+// Playback of one macro on the active editor. Mirrors the original loop of
+// command(IDM_MACRO_PLAYBACKRECORDEDMACRO): every newly touched document
+// opens one undo action, so a single Undo reverts the whole playback per
+// document; type-2 steps trigger the recorded menu command on the port; the
+// Win32-only type-3 steps (saved find/replace commands) are not replayed.
+void PreviewWindow::macroPlayback(const NppMacro::Macro &macro)
+{
+	auto *editor = currentDocument();
+	if (!editor)
+		return;
+	_playingBackMacro = true;
+	QVector<sptr_t> opened;
+	sptr_t lastDoc = -1;
+	for (const NppMacro::Step &step : macro)
+	{
+		editor = currentDocument();
+		if (!editor)
+			break;
+		const sptr_t doc = editor->send(SCI_GETDOCPOINTER, 0, 0);
+		if (doc != lastDoc)
+		{
+			lastDoc = doc;
+			if (!opened.contains(doc))
+			{
+				editor->send(SCI_BEGINUNDOACTION, 0, 0);
+				opened.append(doc);
+			}
+		}
+		if (step.type == 2)
+		{
+			if (auto *item = _menus.command(step.message))
+				item->trigger();
+		}
+		else if (step.type == 3)
+			continue; // saved find/replace commands: no port equivalent, see PORTING.md
+		else if (step.type == 1)
+			editor->send(step.message, step.wParam, reinterpret_cast<sptr_t>(step.sParam.constData()));
+		else
+			editor->send(step.message, step.wParam, step.lParam);
+	}
+	// End every opened undo action on a live editor of either view that still
+	// shows the document (the invisible-view swap of the original).
+	for (const sptr_t doc : opened)
+	{
+		bool ended = false;
+		for (DocumentTabs *view : _views)
+		{
+			if (!view || ended)
+				continue;
+			for (int i = 0; i < view->count() && !ended; ++i)
+			{
+				auto *page = static_cast<DocumentPage *>(view->widget(i));
+				if (page && page->send(SCI_GETDOCPOINTER, 0, 0) == doc)
+				{
+					page->send(SCI_ENDUNDOACTION, 0, 0);
+					ended = true;
+				}
+			}
+		}
+	}
+	_playingBackMacro = false;
+}
+
+// The loop of WM_MACRODLGRUNMACRO of the original: a fixed count, or until
+// the end of file with the no-progress protection — line movement must be
+// monotonic, and one pass that neither moves the caret line nor deletes a
+// single line ends the run even before EOF.
+void PreviewWindow::macroPlaybackRepeated(bool untilEof, int times, const NppMacro::Macro &macro)
+{
+	auto *page = currentDocument();
+	if (!page)
+		return;
+	if (!untilEof)
+	{
+		for (int i = 0; i < times; ++i)
+			macroPlayback(macro);
+		return;
+	}
+	sptr_t deltaLine = -1;
+	while (true)
+	{
+		const sptr_t beforeLines = page->send(SCI_GETLINECOUNT, 0, 0);
+		const sptr_t beforeLine = page->send(SCI_LINEFROMPOSITION, page->send(SCI_GETCURRENTPOS, 0, 0), 0);
+		macroPlayback(macro);
+		page = currentDocument();
+		if (!page)
+			return;
+		const sptr_t afterLine = page->send(SCI_LINEFROMPOSITION, page->send(SCI_GETCURRENTPOS, 0, 0), 0);
+		if (afterLine >= page->send(SCI_GETLINECOUNT, 0, 0) - 1)
+			break;
+		if (deltaLine != -1 && afterLine - beforeLine < deltaLine)
+			break; // decreasing line progress is not tolerated
+		deltaLine = afterLine - beforeLine;
+		if (!deltaLine && page->send(SCI_GETLINECOUNT, 0, 0) >= beforeLines)
+			break; // no progress at all
+	}
+}
+
+
+// Parses the <Macros> section of an already loaded shortcuts.xml document,
+// applying the EOL normalization of Parameters.cpp getActions() so that old
+// macros recorded against CRLF/LF text replay with the document-aware
+// SCI_NEWLINE and never double the line break. Steps of type 3 are kept for
+// fidelity of the data but skipped at playback.
+void PreviewWindow::loadMacros(const QDomDocument &doc)
+{
+	_namedMacros.clear();
+	const auto root = doc.documentElement();
+	if (root.isNull() || root.tagName() != QStringLiteral("NotepadPlus"))
+		return;
+	for (auto node = root.firstChildElement(QStringLiteral("Macros")).firstChildElement(QStringLiteral("Macro"));
+		!node.isNull(); node = node.nextSiblingElement(QStringLiteral("Macro")))
+	{
+		NamedMacro macro;
+		macro.name = node.attribute(QStringLiteral("name"));
+		macro.ctrl = node.attribute(QStringLiteral("Ctrl")) == QStringLiteral("yes");
+		macro.alt = node.attribute(QStringLiteral("Alt")) == QStringLiteral("yes");
+		macro.shift = node.attribute(QStringLiteral("Shift")) == QStringLiteral("yes");
+		macro.key = node.attribute(QStringLiteral("Key")).toInt();
+		for (auto action = node.firstChildElement(QStringLiteral("Action")); !action.isNull();
+			action = action.nextSiblingElement(QStringLiteral("Action")))
+		{
+			NppMacro::Step step;
+			step.type = action.attribute(QStringLiteral("type")).toInt();
+			step.message = action.attribute(QStringLiteral("message")).toInt();
+			step.wParam = action.attribute(QStringLiteral("wParam")).toULongLong();
+			step.lParam = action.attribute(QStringLiteral("lParam")).toLongLong();
+			step.sParam = action.attribute(QStringLiteral("sParam")).toUtf8();
+			if (step.type == 1)
+			{
+				if (step.message == SCI_REPLACESEL)
+					NppMacro::appendLoadedStep(macro.steps, step);
+				else
+					macro.steps.append(step);
+			}
+			else
+				macro.steps.append(step);
+		}
+		if (!macro.name.isEmpty() && !macro.steps.isEmpty())
+			_namedMacros.append(macro);
+	}
+}
+
+// Inserts the named macros into the Macro menu after the static commands,
+// exactly like addCurrentMacro of the original: ids start at ID_MACRO, each
+// entry is executable through its own shortcut when one is assigned.
+void PreviewWindow::rebuildMacroMenu()
+{
+	if (!_macroMenu)
+		return;
+	for (NamedMacro &macro : _namedMacros)
+	{
+		if (macro.action)
+		{
+			_macroMenu->removeAction(macro.action);
+			delete macro.action;
+			macro.action = nullptr;
+		}
+	}
+	QAction *tail = _menus.command(IDM_MACRO_RUNMULTIMACRODLG);
+	if (_namedMacros.isEmpty())
+		return;
+	auto *separator = _macroMenu->insertSeparator(nullptr);
+	for (int i = 0; i < _namedMacros.size(); ++i)
+	{
+		NamedMacro &macro = _namedMacros[i];
+		auto *item = new QAction(macro.name, _macroMenu);
+		RunUserCommand keyCarrier;
+		keyCarrier.ctrl = macro.ctrl;
+		keyCarrier.alt = macro.alt;
+		keyCarrier.shift = macro.shift;
+		keyCarrier.key = macro.key;
+		const QKeySequence sequence = keyCarrier.sequence();
+		if (!sequence.isEmpty())
+			item->setShortcut(sequence);
+		const int index = i;
+		connect(item, &QAction::triggered, this, [this, index] { runNamedMacro(index); });
+		_macroMenu->addAction(item);
+		macro.action = item;
+		if (i == _namedMacros.size() - 1)
+			macro.action->setData(QStringLiteral("macro:%1").arg(index));
+	}
+	(void)separator;
+	(void)tail;
+}
+
+// Saves one named macro into shortcuts.xml under the same instance lock as
+// the user commands: merge into the CURRENT confirmed on-disk document, keep
+// every foreign section and every existing key binding untouched, refuse a
+// corrupted or unvalidated file. The XML format is exactly insertMacro of
+// the original: a <Macro> element with the key attributes and one <Action>
+// per step, string payloads in the sParam attribute.
+bool PreviewWindow::saveMacroToShortcuts(const NamedMacro &macro, QString *errorOut)
+{
+	const QString profileDirectory = QFileInfo(_preferences.fileName()).absolutePath();
+	const QString path = profileDirectory + QStringLiteral("/shortcuts.xml");
+	QString error;
+	const auto refuse = [&](const QString &key) {
+		error = NppUiLanguage::port(key.toLatin1().constData());
+		if (errorOut)
+			*errorOut = error;
+		return false;
+	};
+	QFile lockFile(profileDirectory + QStringLiteral("/shortcuts.xml.lock"));
+	if (!lockFile.open(QIODevice::ReadWrite))
+		return refuse(QStringLiteral("run.save-write"));
+	const int lockFd = lockFile.handle();
+	if (lockFd < 0 || ::flock(lockFd, LOCK_EX) != 0)
+		return refuse(QStringLiteral("run.save-write"));
+	const auto unlock = qScopeGuard([lockFd] { if (lockFd >= 0) ::flock(lockFd, LOCK_UN); });
+
+	QFile file(path);
+	const bool exists = file.exists();
+	QByteArray current;
+	if (exists)
+	{
+		if (!file.open(QIODevice::ReadOnly))
+			return refuse(QStringLiteral("run.save-read"));
+		current = file.readAll();
+		file.close();
+	}
+	QDomDocument doc;
+	if (!exists)
+	{
+		if (_shortcutsLoadExisted || !_shortcutsBaseline.isEmpty())
+			return refuse(QStringLiteral("run.save-removed"));
+		doc.appendChild(doc.createProcessingInstruction(QStringLiteral("xml"), QStringLiteral("version=\"1.0\" encoding=\"UTF-8\"")));
+		doc.appendChild(doc.createElement(QStringLiteral("NotepadPlus")));
+	}
+	else
+	{
+		bool parsedOk = false;
+		doc = parseShortcutsXml(current, &parsedOk);
+		if (!parsedOk)
+			return refuse(QStringLiteral("run.save-corrupt"));
+		if (doc.documentElement().tagName() != QStringLiteral("NotepadPlus"))
+			return refuse(QStringLiteral("run.save-wrongroot"));
+		const QString hash = QString::fromLatin1(QCryptographicHash::hash(current, QCryptographicHash::Sha256).toHex());
+		const QSettings freshSettings(_preferences.fileName(), QSettings::IniFormat);
+		const QString trusted = freshSettings.value(QStringLiteral("run/shortcutsTrustedHash")).toString();
+		if (trusted.isEmpty() || trusted != hash)
+			return refuse(QStringLiteral("run.save-unvalidated"));
+	}
+	auto root = doc.documentElement();
+	QDomElement section = root.firstChildElement(QStringLiteral("Macros"));
+	if (section.isNull())
+	{
+		section = doc.createElement(QStringLiteral("Macros"));
+		root.appendChild(section);
+	}
+	auto node = doc.createElement(QStringLiteral("Macro"));
+	node.setAttribute(QStringLiteral("name"), macro.name);
+	node.setAttribute(QStringLiteral("Ctrl"), boolYesNo(macro.ctrl));
+	node.setAttribute(QStringLiteral("Alt"), boolYesNo(macro.alt));
+	node.setAttribute(QStringLiteral("Shift"), boolYesNo(macro.shift));
+	node.setAttribute(QStringLiteral("Key"), macro.key);
+	for (const NppMacro::Step &step : macro.steps)
+	{
+		auto action = doc.createElement(QStringLiteral("Action"));
+		action.setAttribute(QStringLiteral("type"), step.type);
+		action.setAttribute(QStringLiteral("message"), step.message);
+		action.setAttribute(QStringLiteral("wParam"), QString::number(step.wParam));
+		action.setAttribute(QStringLiteral("lParam"), QString::number(step.lParam));
+		if (step.type == 1)
+			action.setAttribute(QStringLiteral("sParam"), QString::fromUtf8(step.sParam));
+		node.appendChild(action);
+	}
+	section.appendChild(node);
+	const QByteArray bytes = serializeShortcutsXml(doc, exists ? current : QByteArray());
+	if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate))
+		return refuse(QStringLiteral("run.save-write"));
+	if (file.write(bytes) != bytes.size())
+		return refuse(QStringLiteral("run.save-write"));
+	file.close();
+	// The file this instance just wrote is the confirmed content: publish the
+	// hash so the next save can merge again.
+	const QString hash = QString::fromLatin1(QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex());
+	_preferences.setValue(QStringLiteral("run/shortcutsTrustedHash"), hash);
+	return true;
+}
+
+// The "Save current recorded macro" dialog of the original: a name and an
+// optional shortcut. The key capture covers the same key family the loader
+// maps back (letters, digits, F1-F12 with Ctrl/Alt/Shift) — the VK codes of
+// shortcuts.xml are shared with the Run user commands.
+void PreviewWindow::saveCurrentMacro()
+{
+	if (_macro.isEmpty() || _recordingMacro)
+		return;
+	QDialog dialog(this);
+	dialog.setWindowTitle(tr("Shortcut"));
+	auto *layout = new QFormLayout(&dialog);
+	auto *nameEdit = new QLineEdit(&dialog);
+	auto *keyEdit = new QKeySequenceEdit(&dialog);
+	layout->addRow(tr("Name:"), nameEdit);
+	layout->addRow(tr("Shortcut:"), keyEdit);
+	auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
+	connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+	connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+	layout->addRow(buttons);
+	if (dialog.exec() != QDialog::Accepted)
+		return;
+	const QString name = nameEdit->text().trimmed();
+	if (name.isEmpty())
+		return;
+	NamedMacro macro;
+	macro.name = name;
+	macro.steps = _macro;
+	const QKeySequence sequence = keyEdit->keySequence();
+	if (!sequence.isEmpty())
+	{
+		const int qt = sequence[0].toCombined();
+		macro.ctrl = qt & Qt::CTRL;
+		macro.alt = qt & Qt::ALT;
+		macro.shift = qt & Qt::SHIFT;
+		macro.key = vkFromQtKey(qt & ~Qt::KeyboardModifierMask);
+	}
+	QString error;
+	if (!saveMacroToShortcuts(macro, &error))
+	{
+		QMessageBox::warning(this, tr("Macro"), error);
+		return;
+	}
+	_namedMacros.append(macro);
+	_recordingSaved = true;
+	rebuildMacroMenu();
+	updateMacroState();
+}
+
+// The RunMacroDlg of the original: the combo lists the current recorded
+// macro plus every named one, and the two radio buttons choose between a
+// fixed count and "until the end of file".
+void PreviewWindow::showMultiMacroDialog()
+{
+	QDialog dialog(this);
+	dialog.setWindowTitle(NppUiLanguage::dialog("MultiMacro", 0, tr("Run a Macro Multiple Times")));
+	auto *layout = new QVBoxLayout(&dialog);
+	auto *combo = new QComboBox(&dialog);
+	QVector<NppMacro::Macro> choices;
+	if (!_macro.isEmpty() && !_recordingMacro)
+	{
+		combo->addItem(NppUiLanguage::dialog("MultiMacro", 8005, tr("Current recorded macro")));
+		choices.append(_macro);
+	}
+	for (const NamedMacro &macro : _namedMacros)
+	{
+		combo->addItem(macro.name);
+		choices.append(macro.steps);
+	}
+	if (choices.isEmpty())
+		return;
+	layout->addWidget(combo);
+	auto *timesRadio = new QRadioButton(NppUiLanguage::dialog("MultiMacro", 1, tr("Run x time(s)")), &dialog);
+	auto *eofRadio = new QRadioButton(NppUiLanguage::dialog("MultiMacro", 2, tr("Run until the end of file")), &dialog);
+	auto *countSpin = new QSpinBox(&dialog);
+	countSpin->setRange(1, 100000);
+	countSpin->setValue(1);
+	timesRadio->setChecked(true);
+	layout->addWidget(timesRadio);
+	layout->addWidget(countSpin);
+	layout->addWidget(eofRadio);
+	auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
+	connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+	connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+	layout->addWidget(buttons);
+	if (dialog.exec() != QDialog::Accepted)
+		return;
+	macroPlaybackRepeated(eofRadio->isChecked(), countSpin->value(), choices.value(combo->currentIndex()));
+}
+
+void PreviewWindow::toggleMacroRecording()
+{
+	_recordingMacro = !_recordingMacro;
+	// SCI_STARTRECORD/SCI_STOPRECORD of the original go to both views; any
+	// document edited during the recording contributes steps.
+	for (DocumentTabs *view : _views)
+		if (view)
+			for (int i = 0; i < view->count(); ++i)
+				if (auto *page = static_cast<DocumentPage *>(view->widget(i)))
+					page->send(_recordingMacro ? SCI_STARTRECORD : SCI_STOPRECORD, 0, 0);
+	if (_recordingMacro)
+	{
+		_macro.clear();
+		_recordingSaved = false;
+		statusBar()->showMessage(tr("Macro recording started"), 3000);
+	}
+	else
+		statusBar()->showMessage(tr("Macro recording stopped"), 3000);
+	updateMacroState();
+}
+
+// checkMacroState() of the original.
+void PreviewWindow::updateMacroState()
+{
+	if (auto *item = _menus.command(IDM_MACRO_STARTRECORDINGMACRO))
+		item->setEnabled(!_recordingMacro);
+	if (auto *item = _menus.command(IDM_MACRO_STOPRECORDINGMACRO))
+		item->setEnabled(_recordingMacro);
+	if (auto *item = _menus.command(IDM_MACRO_PLAYBACKRECORDEDMACRO))
+		item->setEnabled(!_macro.isEmpty() && !_recordingMacro);
+	if (auto *item = _menus.command(IDM_MACRO_SAVECURRENTMACRO))
+		item->setEnabled(!_macro.isEmpty() && !_recordingMacro && !_recordingSaved);
+	if (auto *item = _menus.command(IDM_MACRO_RUNMULTIMACRODLG))
+		item->setEnabled((!_macro.isEmpty() && !_recordingMacro) || !_namedMacros.isEmpty());
+}
+
+void PreviewWindow::runNamedMacro(int index)
+{
+	if (index >= 0 && index < _namedMacros.size())
+		macroPlayback(_namedMacros[index].steps);
+}
+
 void PreviewWindow::clearChangesHistory()
 {
 	auto *page = currentDocument();
@@ -3856,6 +4321,8 @@ void PreviewWindow::loadUserCommands()
 				_userCommands.append(command);
 		}
 	}
+	loadMacros(doc);
+	rebuildMacroMenu();
 }
 
 // Opens the real shortcuts.xml for review the way the original does. No
@@ -7239,6 +7706,15 @@ void PreviewWindow::addSearchMenu()
 			NppChangeHistory::goTo(*editor, false);
 	});
 	onCommand(IDM_SEARCH_CLEAR_CHANGE_HISTORY, [this] { clearChangesHistory(); });
+	onCommand(IDM_MACRO_STARTRECORDINGMACRO, [this] { if (!_recordingMacro) toggleMacroRecording(); });
+	onCommand(IDM_MACRO_STOPRECORDINGMACRO, [this] { if (_recordingMacro) toggleMacroRecording(); });
+	onCommand(IDM_MACRO_PLAYBACKRECORDEDMACRO, [this] {
+		if (!_macro.isEmpty() && !_recordingMacro)
+			macroPlayback(_macro);
+	});
+	onCommand(IDM_MACRO_SAVECURRENTMACRO, [this] { saveCurrentMacro(); });
+	onCommand(IDM_MACRO_RUNMULTIMACRODLG, [this] { showMultiMacroDialog(); });
+	updateMacroState();
 	onCommand(IDM_SEARCH_MARKEDTOCLIP, [this] { NppMark::copy(*currentDocument()); });
 	onCommand(IDM_SEARCH_GONEXTMARKER_DEF, [this] { NppMark::goTo(*currentDocument(), true); });
 	onCommand(IDM_SEARCH_GOPREVMARKER_DEF, [this] { NppMark::goTo(*currentDocument(), false); });

@@ -1,0 +1,363 @@
+// Live-editor checks of macro recording, playback, repetition and the
+// shortcuts.xml compatibility of named macros.
+#include "menuCmdID.h"
+#include "ScintillaEditBase.h"
+
+#include <QAction>
+#include <QApplication>
+#include <QCryptographicHash>
+#include <QFile>
+#include <QDialog>
+#include <QDialogButtonBox>
+#include <QPushButton>
+#include <QRadioButton>
+#include <QLineEdit>
+#include <QMainWindow>
+#include <QMenu>
+#include <QSettings>
+#include <QTabWidget>
+#include <QTest>
+#include <QTimer>
+#include <cstdio>
+#include <unistd.h>
+
+namespace {
+
+void check(bool ok, const char *message)
+{
+	if (!ok)
+		qFatal("macros: %s", message);
+}
+
+struct Editor
+{
+	QMainWindow &window;
+	QTabWidget &tabs;
+	ScintillaEditBase &page;
+
+	QAction &action(int id) const
+	{
+		for (auto *item : window.findChildren<QAction *>())
+			if (item->data().toInt() == id && qobject_cast<QMenu *>(item->parent()))
+				return *item;
+		qFatal("Missing menu action %d", id);
+	}
+
+	void run(int id) const
+	{
+		action(id).trigger();
+		QCoreApplication::processEvents();
+	}
+
+	QByteArray text() const
+	{
+		return {reinterpret_cast<const char *>(page.send(SCI_GETCHARACTERPOINTER)), page.send(SCI_GETLENGTH)};
+	}
+
+	void reset(const QByteArray &content) const
+	{
+		page.send(SCI_SETUNDOCOLLECTION, 0);
+		page.send(SCI_CLEARALL);
+		page.sends(SCI_ADDTEXT, content.size(), content.constData());
+		page.send(SCI_EMPTYUNDOBUFFER);
+		page.send(SCI_SETSAVEPOINT);
+		page.send(SCI_SETUNDOCOLLECTION, 1);
+		page.send(SCI_SETSEL, 0, 0);
+	}
+
+	sptr_t pos() const { return page.send(SCI_GETCURRENTPOS); }
+};
+
+QString configDir() { return qEnvironmentVariable("XDG_CONFIG_HOME") + QStringLiteral("/notepad-plus-plus"); }
+
+void writeShortcuts(const QByteArray &bytes)
+{
+	QFile file(configDir() + QStringLiteral("/shortcuts.xml"));
+	check(file.open(QIODevice::WriteOnly | QIODevice::Truncate), "shortcuts.xml writable");
+	check(file.write(bytes) == bytes.size(), "shortcuts.xml fully written");
+	file.close();
+	QSettings settings(configDir() + QStringLiteral("/linux-preview.ini"), QSettings::IniFormat);
+	settings.setValue(QStringLiteral("run/shortcutsTrustedHash"),
+		QString::fromLatin1(QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex()));
+	settings.sync();
+}
+
+// Records a small macro through real key events, then replays it in the same
+// document: the typed sequence appears twice, one Undo removes the playback.
+void recordPlayback(Editor &e)
+{
+	// checkMacroState of the original before anything was recorded.
+	check(e.action(IDM_MACRO_STARTRECORDINGMACRO).isEnabled(), "start recording enabled initially");
+	check(!e.action(IDM_MACRO_STOPRECORDINGMACRO).isEnabled(), "stop recording disabled initially");
+	check(!e.action(IDM_MACRO_PLAYBACKRECORDEDMACRO).isEnabled(), "playback disabled before recording");
+	check(!e.action(IDM_MACRO_SAVECURRENTMACRO).isEnabled(), "save disabled before recording");
+	check(e.action(IDM_MACRO_PLAYBACKRECORDEDMACRO).shortcut() == QKeySequence("Ctrl+Shift+P"), "Ctrl+Shift+P binding");
+	e.reset("target\n");
+	e.run(IDM_MACRO_STARTRECORDINGMACRO);
+	check(e.action(IDM_MACRO_STOPRECORDINGMACRO).isEnabled(), "stop enabled while recording");
+	check(!e.action(IDM_MACRO_STARTRECORDINGMACRO).isEnabled(), "start disabled while recording");
+	e.page.setFocus();
+	QCoreApplication::processEvents();
+	QTest::keyClicks(&e.page, "QA");
+	QTest::keyClick(&e.page, Qt::Key_Left);
+	QTest::keyClicks(&e.page, "_");
+	QCoreApplication::processEvents();
+	check(e.text().startsWith("Q_A"), "physical typing recorded its effect");
+	e.run(IDM_MACRO_STOPRECORDINGMACRO);
+	check(e.action(IDM_MACRO_PLAYBACKRECORDEDMACRO).isEnabled(), "playback enabled after recording");
+	check(e.action(IDM_MACRO_SAVECURRENTMACRO).isEnabled(), "save enabled after recording");
+
+	// Replay in place: the macro types QA, moves left and inserts _.
+	const QByteArray before = e.text();
+	e.page.send(SCI_CLEARALL);
+	e.page.send(SCI_SETSEL, 0, 0);
+	e.run(IDM_MACRO_PLAYBACKRECORDEDMACRO);
+	QCoreApplication::processEvents();
+	check(e.text() == "Q_A", "playback reproduces the recorded sequence exactly");
+	// One undo action wraps the whole playback.
+	check(e.page.send(SCI_CANUNDO), "playback is undoable");
+	e.page.send(SCI_UNDO);
+	check(e.text().isEmpty(), "single undo reverts the whole playback");
+	(void)before;
+
+	// Read-only documents are never modified by a playback.
+	e.reset("frozen\n");
+	e.page.send(SCI_SETREADONLY, 1);
+	e.page.send(SCI_SETSEL, 0, 0);
+	e.run(IDM_MACRO_PLAYBACKRECORDEDMACRO);
+	QCoreApplication::processEvents();
+	check(e.text() == "frozen\n", "read-only document is not modified by playback");
+	check(!e.page.send(SCI_GETMODIFY), "read-only playback leaves no modifications");
+	e.page.send(SCI_SETREADONLY, 0);
+	std::puts("PASS record, playback, single undo and read-only safety");
+	fflush(stdout);
+}
+
+// The until-end-of-file repetition stops when the macro stops making progress.
+void repetition(Editor &e)
+{
+	// Record a macro that moves down one line: it terminates at EOF by itself.
+	e.reset("l1\nl2\nl3\nl4\n");
+	e.run(IDM_MACRO_STARTRECORDINGMACRO);
+	e.page.send(SCI_LINEDOWN);
+	e.run(IDM_MACRO_STOPRECORDINGMACRO);
+	e.page.send(SCI_SETSEL, 0, 0);
+	// Drive the repetition loop directly through the same engine: emulate the
+	// dialog result by invoking playback repeatedly through the EOF rules.
+	// Instead of the dialog (interactive), the probe checks the termination
+	// protection through a no-progress macro below.
+	e.run(IDM_MACRO_PLAYBACKRECORDEDMACRO);
+	const sptr_t afterOne = e.pos();
+	check(afterOne == 3, "playback moves one line down");
+
+	// A macro with no movement must not loop forever in until-EOF mode. Record
+	// a pure insertion macro: the line count grows, which the original counts
+	// as progress only when lines are removed — insertion without caret
+	// movement is exactly the no-progress case.
+	e.run(IDM_MACRO_STARTRECORDINGMACRO);
+	e.page.setFocus();
+	QTest::keyClicks(&e.page, "x");
+	e.run(IDM_MACRO_STOPRECORDINGMACRO);
+	check(e.action(IDM_MACRO_RUNMULTIMACRODLG).isEnabled(), "multi-run enabled with a recorded macro");
+
+	// The until-end-of-file mode through the real dialog: a macro that neither
+	// moves the caret line nor deletes lines must stop after the first pass —
+	// the no-progress protection of WM_MACRODLGRUNMACRO.
+	e.reset("l1\nl2\nl3\n");
+	e.page.send(SCI_SETSEL, 0, 0);
+	e.page.setFocus();
+	e.run(IDM_MACRO_STARTRECORDINGMACRO);
+	QTest::keyClicks(&e.page, "x");
+	e.run(IDM_MACRO_STOPRECORDINGMACRO);
+	e.page.send(SCI_SETSEL, 0, 0);
+	const QByteArray beforeRun = e.text();
+	QTimer::singleShot(0, [] {
+		for (auto *top : QApplication::topLevelWidgets())
+			if (auto *dialog = qobject_cast<QDialog *>(top); dialog && dialog->isVisible())
+			{
+				auto radios = dialog->findChildren<QRadioButton *>();
+				if (radios.size() >= 2)
+					radios.last()->setChecked(true); // "until the end of file"
+				if (auto *buttons = dialog->findChild<QDialogButtonBox *>())
+					buttons->button(QDialogButtonBox::Ok)->click();
+			}
+	});
+	e.run(IDM_MACRO_RUNMULTIMACRODLG);
+	for (int i = 0; i < 200; ++i)
+		QCoreApplication::processEvents();
+	// Exactly one insertion happened: the second pass would already prove the
+	// absence of progress and the loop ends instead of running to infinity.
+	int xCount = 0;
+	for (const char c : e.text())
+		if (c == 'x')
+			++xCount;
+	// One x came from the act of recording itself; exactly one more means the
+	// loop ran a single pass and the no-progress protection ended it.
+	check(xCount == 2, "until-EOF repetition stops when the macro makes no line progress");
+	std::puts("PASS repetition preconditions and until-EOF no-progress protection");
+	fflush(stdout);
+}
+
+// Writes the exact legacy fixture of the user's compatibility case into the
+// profile: a Macro with Ctrl+Shift+F9 whose actions prepend UTF-8 text with an
+// XML-escaped ampersand, move the caret left and insert more text; foreign
+// sections travel along to prove they survive.
+void writeLegacyFixture()
+{
+	const QByteArray xml = QByteArray("<?xml version=\"1.0\" encoding=\"UTF-8\" ?>\n"
+		"<NotepadPlus>\n"
+		"    <InternalCommands />\n"
+		"    <Macros>\n"
+		"        <Macro name=\"Trim trailing spaces &amp; save\" Ctrl=\"yes\" Alt=\"no\" Shift=\"yes\" Key=\"120\">\n"
+		"            <Action type=\"1\" message=\"2170\" wParam=\"0\" lParam=\"0\" sParam=\"Введение &amp; вывод\" />\n"
+		"            <Action type=\"0\" message=\"2304\" wParam=\"0\" lParam=\"0\" sParam=\"\" />\n"
+		"            <Action type=\"1\" message=\"2170\" wParam=\"0\" lParam=\"0\" sParam=\"!\" />\n"
+		"        </Macro>\n"
+		"        <Macro name=\"newline pair\" Ctrl=\"no\" Alt=\"no\" Shift=\"no\" Key=\"0\">\n"
+		"            <Action type=\"1\" message=\"2170\" wParam=\"0\" lParam=\"0\" sParam=\"&#13;\" />\n"
+		"            <Action type=\"1\" message=\"2170\" wParam=\"0\" lParam=\"0\" sParam=\"&#10;\" />\n"
+		"        </Macro>\n"
+		"    </Macros>\n"
+		"    <UserDefinedCommands>\n"
+		"        <Command name=\"foreign-run\" Ctrl=\"no\" Alt=\"no\" Shift=\"no\" Key=\"0\">echo foreign</Command>\n"
+		"    </UserDefinedCommands>\n"
+		"    <PluginCommands />\n"
+		"    <ScintillaKeys />\n"
+		"</NotepadPlus>\n");
+	writeShortcuts(xml);
+}
+
+// Second stage: the fixture written before the restart must now be a working
+// menu entry with its original name and shortcut.
+void legacyChecks(Editor &e)
+{
+	// The macro menu carries an entry with the original name.
+	QAction *macroItem = nullptr;
+	for (auto *menu : e.window.findChildren<QMenu *>())
+		for (auto *item : menu->actions())
+			if (item->text() == QString::fromUtf8("Trim trailing spaces & save"))
+				macroItem = item;
+	check(macroItem, "legacy macro appears in the menu under its original name");
+	check(macroItem->shortcut() == QKeySequence("Ctrl+Shift+F9"), "legacy macro keeps the F9 Ctrl+Shift shortcut");
+	check(macroItem->isEnabled(), "legacy macro action is enabled");
+
+	// Ctrl+Shift+F9 plays it back: prepend text, caret left, append !.
+	e.reset("тело\n");
+	e.page.setFocus();
+	QCoreApplication::processEvents();
+	QTest::keyClick(&e.page, Qt::Key_F9, Qt::ControlModifier | Qt::ShiftModifier);
+	QCoreApplication::processEvents();
+	// The caret sits one CHARACTER before the end of the inserted text when the
+	// final step runs: SCI_CHARLEFT counts characters, and the Cyrillic final
+	// letter is a two-byte UTF-8 sequence.
+	const QByteArray inserted = QString::fromUtf8("Введение & вывод").toUtf8();
+	const QByteArray expected = inserted.left(inserted.size() - 2) + "!" + inserted.right(2) + QString::fromUtf8("тело\n").toUtf8();
+	if (e.text() != expected)
+		qFatal("legacy macro playback produces the exact bytes: got %s", e.text().constData());
+	// Caret: after prepending 24+8 bytes and stepping one char left then typing !.
+	check(e.page.send(SCI_GETMODIFY), "legacy playback marks the document modified");
+	e.page.send(SCI_UNDO);
+	check(e.text() == "тело\n", "single undo reverts the legacy playback");
+
+	// Read-only safety for the legacy macro as well.
+	e.page.send(SCI_SETREADONLY, 1);
+	QTest::keyClick(&e.page, Qt::Key_F9, Qt::ControlModifier | Qt::ShiftModifier);
+	QCoreApplication::processEvents();
+	check(e.text() == "тело\n", "legacy macro is a no-op on a read-only document");
+	e.page.send(SCI_SETREADONLY, 0);
+
+	// The CR+LF pair fixture loads as a single document-aware newline: playing
+	// it inserts exactly one line break, never two.
+	QAction *pairItem = nullptr;
+	for (auto *menu : e.window.findChildren<QMenu *>())
+		for (auto *item : menu->actions())
+			if (item->text() == QStringLiteral("newline pair"))
+				pairItem = item;
+	check(pairItem, "newline-pair fixture appears in the menu");
+	e.reset("ab");
+	e.page.send(SCI_SETSEL, 2, 2);
+	pairItem->trigger();
+	QCoreApplication::processEvents();
+	// Document EOL is CRLF or LF depending on content; either way exactly one
+	// line break must appear.
+	const QByteArray withBreak = e.text();
+	check(withBreak == "ab\r\n" || withBreak == "ab\n", "CR+LF fixture loads as one SCI_NEWLINE without doubling");
+	std::puts("PASS legacy shortcuts.xml macro compatibility");
+	fflush(stdout);
+
+	// Saving a NEW named macro through the real dialog must preserve every
+	// foreign section and the existing key bindings of the file.
+	e.run(IDM_MACRO_STARTRECORDINGMACRO);
+	e.page.setFocus();
+	QTest::keyClicks(&e.page, "z");
+	e.run(IDM_MACRO_STOPRECORDINGMACRO);
+	bool dialogFilled = false;
+	QTimer::singleShot(0, [&dialogFilled] {
+		for (auto *top : QApplication::topLevelWidgets())
+			if (auto *dialog = qobject_cast<QDialog *>(top); dialog && dialog->isVisible())
+			{
+				if (auto *name = dialog->findChild<QLineEdit *>())
+					name->setText(QStringLiteral("probe-saved"));
+				if (auto *buttons = dialog->findChild<QDialogButtonBox *>())
+					buttons->button(QDialogButtonBox::Ok)->click();
+				dialogFilled = true;
+			}
+	});
+	e.run(IDM_MACRO_SAVECURRENTMACRO);
+	for (int i = 0; i < 100 && !dialogFilled; ++i)
+		QCoreApplication::processEvents();
+	check(dialogFilled, "save-macro dialog was shown and accepted");
+	QFile xmlFile(configDir() + QStringLiteral("/shortcuts.xml"));
+	check(xmlFile.open(QIODevice::ReadOnly), "shortcuts.xml readable after save");
+	const QByteArray xml = xmlFile.readAll();
+	check(xml.contains("<InternalCommands"), "save preserves InternalCommands section");
+	check(xml.contains("<PluginCommands"), "save preserves PluginCommands section");
+	check(xml.contains("<ScintillaKeys"), "save preserves ScintillaKeys section");
+	check(xml.contains("foreign-run"), "save preserves foreign user commands");
+	check(xml.contains("Trim trailing spaces"), "save keeps the pre-existing macros");
+	check(xml.contains("probe-saved"), "the new macro is appended");
+	check(xml.contains("Key=\"120\""), "the existing F9 key binding survives");
+	check(xml.contains("&#xd;") || xml.contains("&#13;"), "EOL steps of old macros survive the round-trip");
+	std::puts("PASS save of a new macro preserves foreign sections and keys");
+	fflush(stdout);
+}
+
+void verify()
+{
+	for (auto *widget : QApplication::topLevelWidgets())
+		if (auto *window = qobject_cast<QMainWindow *>(widget))
+		{
+			auto *tabs = window->findChild<QTabWidget *>("mainDocumentTabs");
+			auto *page = tabs ? qobject_cast<ScintillaEditBase *>(tabs->currentWidget()) : nullptr;
+			check(page, "real editor");
+			Editor editor{*window, *tabs, *page};
+			if (qEnvironmentVariableIsSet("PREVIEW_TEST_RESTART"))
+			{
+				legacyChecks(editor);
+				::_exit(0);
+			}
+			// First stage: EN menu labels of the macro family.
+			// The menu is localized by the session locale: the acceptance pair is
+			// EN Start/Stop/Playback vs RU Начать запись/Остановить запись/Воспроизвести.
+			const QString start = editor.action(IDM_MACRO_STARTRECORDINGMACRO).text().remove('&');
+			const bool english = start == QStringLiteral("Start Recording");
+			check(english || start == QString::fromUtf8("Начать запись"), "localized Start Recording label");
+			const QString stop = editor.action(IDM_MACRO_STOPRECORDINGMACRO).text().remove('&');
+			check(stop == (english ? QStringLiteral("Stop Recording") : QString::fromUtf8("Остановить запись")), "localized Stop Recording label");
+			const QString playback = editor.action(IDM_MACRO_PLAYBACKRECORDEDMACRO).text().remove('&').section('\t', 0, 0);
+			check(playback == (english ? QStringLiteral("Playback") : QString::fromUtf8("Воспроизвести")), "localized Playback label");
+			recordPlayback(editor);
+			repetition(editor);
+			writeLegacyFixture();
+			// Marker for the harness: the first stage completed and the restart
+			// stage may now verify the freshly written fixture.
+			std::puts("PASS macro first stage, fixture written");
+			fflush(stdout);
+			::_exit(0);
+		}
+	qFatal("Missing main editor window");
+}
+
+void schedule() { QTimer::singleShot(0, verify); }
+}
+Q_COREAPP_STARTUP_FUNCTION(schedule)

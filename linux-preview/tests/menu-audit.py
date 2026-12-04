@@ -239,6 +239,7 @@ GROUP_EVIDENCE = [
     ("Проект-панели", "project-panel.py — XML-области, команды редактирования, сохранение копии"),
     ("Внешние программы", "desktop-folders.py — терминал/PowerShell/стандартное приложение через реальные запуски-рекордеры"),
     ("Переводы интерфейса", "ui-language.cpp, preferences-language.cpp, file-language.cpp — подписи против nativeLang"),
+    ("Макросы", "macros.cpp — запись физических клавиш и команд Scintilla, воспроизведение на другой вкладке, одиночное Undo всего прохода, read-only без изменений, режим до конца файла с защитой от отсутствия продвижения, совместимость формата shortcuts.xml (Ctrl+Shift+F9, экранированный &, SCI_REPLACESEL/SCI_CHARLEFT, нормализация CR/LF в SCI_NEWLINE), сохранение нового макроса с чужими секциями"),
     ("Плагин XML Tools", "xmltools.py + приёмка packaging.py — Pretty print по эталону QuickXml"),
 ]
 

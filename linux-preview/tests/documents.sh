@@ -53,7 +53,7 @@ export TMPDIR="$case_dir"
 export QT_QPA_PLATFORM=offscreen QT_QPA_PLATFORMTHEME=generic
 unset NPP_PREVIEW_SNAPSHOT
 probe_flags=()
-if [[ $probe == run || $probe == document-list || $probe == windows-dialog || $probe == window-order-session || $probe == file-status || $probe == monitoring || $probe == new-document || $probe == hash-tools || $probe == about-tools || $probe == search-extras ]]; then
+if [[ $probe == run || $probe == document-list || $probe == windows-dialog || $probe == window-order-session || $probe == file-status || $probe == monitoring || $probe == new-document || $probe == hash-tools || $probe == about-tools || $probe == search-extras || $probe == macros ]]; then
     pkg-config --cflags --libs Qt6Test > "$case_dir/qt-test.flags"
     probe_flags+=("@$case_dir/qt-test.flags")
 fi
@@ -481,7 +481,7 @@ if [[ $probe == blank-operations ]]; then
     exit 0
 fi
 timeout 30s "${probe_env[@]}" "$preview/work/npp-linux-preview" -nosession second.txt unicode.txt
-if [[ $probe == file-history || $probe == find-history || $probe == column-editor || $probe == mark-styles || $probe == search-extras ]]; then
+if [[ $probe == file-history || $probe == find-history || $probe == column-editor || $probe == mark-styles || $probe == search-extras || $probe == macros ]]; then
     timeout 30s "${probe_env[@]}" PREVIEW_TEST_RESTART=1 "$preview/work/npp-linux-preview" -nosession
 fi
 if [[ $probe == find-history ]]; then

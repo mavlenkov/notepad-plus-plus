@@ -18,6 +18,7 @@ public:
 	QMenu *windowMenu() const { return _windowMenu; }
 	QMenu *pluginsMenu() const { return _pluginsMenu; }
 	QMenu *documentListMenu() const { return _documentListMenu; }
+	QMenu *macroMenu() const { return _macroMenu; }
 
 private:
 	QMenuBar *_bar = nullptr;
@@ -26,6 +27,7 @@ private:
 	QMenu *_windowMenu = nullptr;
 	QMenu *_pluginsMenu = nullptr;
 	QMenu *_documentListMenu = nullptr;
+	QMenu *_macroMenu = nullptr;
 };
 
 inline UpstreamMenu::UpstreamMenu(QMenuBar *bar) : QObject(bar), _bar(bar)
@@ -73,6 +75,8 @@ inline UpstreamMenu::UpstreamMenu(QMenuBar *bar) : QObject(bar), _bar(bar)
 					_windowMenu = menu;
 				if (entry.depth == 0 && std::string_view(entry.folderKey) == "Plugins")
 					_pluginsMenu = menu;
+				if (entry.depth == 0 && std::string_view(entry.folderKey) == "macro")
+					_macroMenu = menu;
 				if (entry.kind == Kind::DropList)
 					_documentListMenu = menu;
 				break;

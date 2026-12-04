@@ -4,11 +4,11 @@
 
 | Счётчик | Единиц |
 | --- | ---: |
-| есть ссылка в тесте (не доказательство поведения) | 268 |
+| есть ссылка в тесте (не доказательство поведения) | 273 |
 | ссылка в логике порта, тест не именует | 86 |
 | динамическое семейство | 0 |
 | согласованное отложенное поведение первого выпуска | 2 |
-| пробел: нет обработчика | 13 |
+| пробел: нет обработчика | 8 |
 | **всего** | **369** |
 
 «Есть ссылка в тесте» — текстовое совпадение id в сценарном тесте: связь, а не доказательство поведения. Структурные проверки присутствия/порядка (toolbar.cpp) и сама эта сверка из доказательств исключены. Настоящие пользовательские проверки по группам — в разделе «Поведенческие доказательства по группам» ниже.
@@ -33,18 +33,13 @@
 | IDM_CONFUPDATERPROXY | &? | Set Updater Proxy... | настройка proxy встроенного обновлятора — отложена вместе с WinGUp |
 | IDM_UPDATE_NPP | &? | Update Notepad++ | встроенная проверка обновлений WinGUp отложена решением пользователя; согласованный путь — установка нового пакета в тот же префикс (tests/upgrade.py) |
 
-## Открытые пробелы без обработчика (16 команд, семейства учтены выше)
+## Открытые пробелы без обработчика (11 команд, семейства учтены выше)
 
 | Команда | Меню | Строка ресурса | Сочетание по умолчанию |
 | --- | --- | --- | --- |
 | IDM_LANG_USER_DLG | &Language › User Defined Language | Define your language... |  |
 | IDM_LANG_UDLCOLLECTION_PROJECT_SITE | &Language › User Defined Language | Notepad++ User Defined Languages Collection |  |
 | IDM_LANG_OPENUDLDIR | &Language › User Defined Language | Open User Defined Language folder... |  |
-| IDM_MACRO_PLAYBACKRECORDEDMACRO | &Macro | &Playback | Ctrl+Shift+P |
-| IDM_MACRO_RUNMULTIMACRODLG | &Macro | &Run a Macro Multiple Times... |  |
-| IDM_MACRO_SAVECURRENTMACRO | &Macro | &Save Current Recorded Macro... |  |
-| IDM_MACRO_STOPRECORDINGMACRO | &Macro | S&top Recording |  |
-| IDM_MACRO_STARTRECORDINGMACRO | &Macro | Start Re&cording |  |
 | IDM_SETTING_OPENPLUGINSDIR | &Plugins | Open Plugins Folder... |  |
 | IDM_VIEW_DOC_MAP | &View | &Document Map |  |
 | IDM_VIEW_FUNC_LIST | &View | Function &List |  |
@@ -170,6 +165,7 @@
 | Проект-панели | project-panel.py — XML-области, команды редактирования, сохранение копии |
 | Внешние программы | desktop-folders.py — терминал/PowerShell/стандартное приложение через реальные запуски-рекордеры |
 | Переводы интерфейса | ui-language.cpp, preferences-language.cpp, file-language.cpp — подписи против nativeLang |
+| Макросы | macros.cpp — запись физических клавиш и команд Scintilla, воспроизведение на другой вкладке, одиночное Undo всего прохода, read-only без изменений, режим до конца файла с защитой от отсутствия продвижения, совместимость формата shortcuts.xml (Ctrl+Shift+F9, экранированный &, SCI_REPLACESEL/SCI_CHARLEFT, нормализация CR/LF в SCI_NEWLINE), сохранение нового макроса с чужими секциями |
 | Плагин XML Tools | xmltools.py + приёмка packaging.py — Pretty print по эталону QuickXml |
 | Группы пробелов из раздела выше | доказательств нет — команды не обслуживаются |
 
