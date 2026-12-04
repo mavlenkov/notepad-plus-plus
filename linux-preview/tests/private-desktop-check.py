@@ -23,11 +23,37 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import private_desktop as pd
 
 failures = []
+
+
+# Exact-ownership scan token: injected into the environment of the entry
+# point under test, inherited by every descendant (nothing in the isolation
+# contract unsets it — it is not a session pointer), and never present in
+# foreign processes such as the parent suite's own legitimate bus. Scanning
+# for the exact VAR=value environ entry is what makes "did MY run leak" a
+# different question from "does ANY marked process exist".
+TOKEN_VAR = "NPP_DESKTOP_CHECK_TOKEN"
+
+
+def scan_token(token):
+    """Pids of running processes carrying the exact token environ entry —
+    the proof of ownership for the run the token was injected into."""
+    needle = (TOKEN_VAR + "=" + token).encode()
+    found = []
+    for entry_proc in Path("/proc").iterdir():
+        if not entry_proc.name.isdecimal():
+            continue
+        try:
+            if entry_proc.stat().st_uid == os.getuid() and needle in (entry_proc / "environ").read_bytes().split(b"\0"):
+                found.append(int(entry_proc.name))
+        except (FileNotFoundError, PermissionError, ProcessLookupError):
+            pass
+    return found
 
 
 def check(label, ok, detail=""):
@@ -229,6 +255,8 @@ def main():
         DBUS_STARTER_BUS_TYPE="session", SESSION_MANAGER="foreign/ice",
         QT_QPA_PLATFORM="xcb", QT_QPA_PLATFORMTHEME="kde")
     entry = Path(__file__).resolve().parent / "startup.py"
+    run_token = uuid.uuid4().hex
+    hostile_input[TOKEN_VAR] = run_token
     control = subprocess.Popen([sys.executable, "-B", str(entry)],
                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                env=hostile_input)
@@ -248,16 +276,44 @@ def main():
              and p.name != "bus"]
     check("no writes anywhere inside the decoy profile", not grown, str(grown[:3]))
     check("decoy bus placeholder untouched", (decoy_runtime / "bus").read_bytes() == b"not a socket")
-    stray = []
-    for entry_proc in Path("/proc").iterdir():
-        if not entry_proc.name.isdecimal():
-            continue
-        try:
-            if entry_proc.stat().st_uid == os.getuid() and b"NPP_PRIVATE_DESKTOP_RUN" in (entry_proc / "environ").read_bytes():
-                stray.append(int(entry_proc.name))
-        except (FileNotFoundError, PermissionError, ProcessLookupError):
-            pass
+    stray = scan_token(run_token)
     check("no marked test processes survive the real entry point", not stray, str(stray[:4]))
+
+    # The scan must distinguish THIS run's leak from a foreign process: the
+    # full suite itself keeps its own legitimate supervisor and bus alive
+    # while this check runs, and they carry the generic marker — a plain
+    # substring scan false-positives on exactly that parent/neighbour. Prove
+    # the discrimination with a live neighbouring control: a real foreign
+    # supervised bus (generic marker, no token) must be invisible to the
+    # scan, while a process carrying this run's token must be caught.
+    foreign_root = scratch / "foreign-control"
+    foreign_root.mkdir()
+    foreign = subprocess.Popen([sys.executable, "-B", str(Path(__file__).resolve().parent / "private_desktop.py"),
+                                "supervise", str(foreign_root), str(foreign_root / "iso.env")],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    foreign_leak = subprocess.Popen(["sleep", "30"], env=dict(os.environ, **{TOKEN_VAR: run_token}))
+    try:
+        for _ in range(100):
+            if (foreign_root / "iso.env").exists() or foreign.poll() is not None:
+                break
+            time.sleep(0.05)
+        check("neighbouring foreign bus came up for the discrimination control",
+              (foreign_root / "iso.env").exists() and foreign.poll() is None, "")
+        visible = scan_token(run_token)
+        check("scan catches this run's own leak exactly", foreign_leak.pid in visible, str(visible[:4]))
+        foreign_pids = {foreign.pid}
+        try:
+            foreign_pids.update(int(p) for p in subprocess.run(["ps", "-o", "pid=", "--ppid", str(foreign.pid)],
+                                                               capture_output=True, text=True).stdout.split())
+        except (ValueError, OSError):
+            pass
+        check("scan ignores the foreign bus and its supervisor", not (foreign_pids & set(visible)),
+              str(sorted(foreign_pids & set(visible))[:4]))
+    finally:
+        foreign_leak.terminate()
+        foreign_leak.wait(5)
+        foreign.terminate()
+        foreign.wait(5)
 
     # 7. Shell entry points: the same hostile synthetic session, now with
     # real LISTENING decoy sockets (any accidental connection would be
@@ -316,6 +372,8 @@ def main():
         DBUS_STARTER_ADDRESS="unix:path=" + str(shell_runtime / "bus"),
         DBUS_STARTER_BUS_TYPE="session", SESSION_MANAGER="foreign/ice",
         QT_QPA_PLATFORM="xcb", QT_QPA_PLATFORMTHEME="kde")
+    shell_token = uuid.uuid4().hex
+    shell_hostile[TOKEN_VAR] = shell_token
     shell_entry = Path(__file__).resolve().parent / "editor-status.sh"
     neighbour = subprocess.Popen([sys.executable, "-B", str(script), "--lifecycle", "neighbour", str(scratch / "neighbour")],
                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=dict(os.environ, **hostile))
@@ -354,15 +412,7 @@ def main():
     leftover_runs = sorted(p.name for p in Path("/tmp").iterdir()
                            if p.name.startswith(("npprt-", "npdbus-")) and p.name not in before)
     check("aborted shell run: owned runtime/socket dirs removed", not leftover_runs, str(leftover_runs[:3]))
-    stray_shell = []
-    for proc_entry in Path("/proc").iterdir():
-        if not proc_entry.name.isdecimal():
-            continue
-        try:
-            if proc_entry.stat().st_uid == os.getuid() and b"editor-status-check" in (proc_entry / "environ").read_bytes():
-                stray_shell.append(int(proc_entry.name))
-        except (FileNotFoundError, PermissionError, ProcessLookupError):
-            pass
+    stray_shell = scan_token(shell_token)
     check("aborted shell run: no harness processes survive", not stray_shell, str(stray_shell[:4]))
 
     listening.clear()

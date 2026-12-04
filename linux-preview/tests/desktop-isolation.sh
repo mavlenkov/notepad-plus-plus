@@ -20,6 +20,7 @@
 
 npp_isolate_pid=
 npp_isolate_root=
+npp_isolate_dir=
 
 npp_isolate_begin() {
     local root=$1 mode=${2:-offscreen}
@@ -29,24 +30,38 @@ npp_isolate_begin() {
     local args=()
     [[ $mode == x11 ]] && args+=(--x11)
     mkdir -p -- "$root"
-    python3 -B "$module" supervise "$root/iso" "$root/iso.env" "${args[@]}" &
+    # Every invocation gets its own service directory and readiness fragment:
+    # the case directory is routinely reused (test.sh keeps one across the
+    # whole suite) and may even be shared concurrently, so a fixed iso.env
+    # path would hand a later invocation the OBSOLETE readiness fragment of
+    # an earlier, possibly already torn-down supervisor — same stale address
+    # and guid, dead bus. The unique directory is owned by this invocation
+    # alone and removed by npp_isolate_end.
+    local token
+    token=$(cat /proc/sys/kernel/random/uuid 2>/dev/null || echo "$$.${RANDOM}${RANDOM}")
+    npp_isolate_dir="$root/iso-$token"
+    mkdir -p -- "$npp_isolate_dir"
+    local envfile="$npp_isolate_dir/iso.env"
+    python3 -B "$module" supervise "$npp_isolate_dir" "$envfile" "${args[@]}" &
     npp_isolate_pid=$!
     local i
     for i in $(seq 1 200); do
-        [[ -s $root/iso.env ]] && break
+        [[ -s $envfile ]] && break
         kill -0 "$npp_isolate_pid" 2>/dev/null || break
         sleep 0.05
     done
-    if [[ ! -s $root/iso.env ]]; then
+    if [[ ! -s $envfile ]]; then
         echo "FAIL private desktop supervisor did not come up" >&2
         npp_isolate_end
         return 1
     fi
     # The fragment unsets the inherited session pointers first and only then
     # exports the private values — order inside the file is part of the
-    # contract, so a hostile DISPLAY never survives into any child.
+    # contract, so a hostile DISPLAY never survives into any child. It is
+    # published atomically by the supervisor, so sourcing it here can never
+    # observe a partial write.
     # shellcheck disable=SC1090
-    . "$root/iso.env"
+    . "$envfile"
     return 0
 }
 
@@ -67,6 +82,13 @@ npp_isolate_end() {
             [[ ! -e /proc/$pid ]] && break
             sleep 0.05
         done
+    fi
+    # The service directory belongs to this invocation alone (unique token),
+    # so removing it after the owner is reaped cannot steal a concurrent or
+    # later invocation's readiness fragment or logs.
+    if [[ -n ${npp_isolate_dir:-} ]]; then
+        rm -rf -- "$npp_isolate_dir"
+        npp_isolate_dir=
     fi
     return 0
 }

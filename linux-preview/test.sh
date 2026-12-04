@@ -38,6 +38,7 @@ c++ -std=c++17 -fPIC -pthread -Wall -Wextra "$preview/tests/find-file-paths.cpp"
 "$work/find-file-path-tests"
 python3 -B "$preview/tests/startup.py"
 python3 -B "$preview/tests/private-desktop-check.py"
+"$preview/tests/isolation-restart.sh"
 "$preview/tests/documents.sh"
 "$preview/tests/documents.sh" line-sort
 "$preview/tests/documents.sh" run

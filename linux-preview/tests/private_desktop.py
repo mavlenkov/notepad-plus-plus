@@ -406,7 +406,14 @@ def _cli():
                 lines.append("export " + var + "=" + _shell_quote(env[var]) + "\n")
             if display:
                 lines.append("export DISPLAY=" + _shell_quote(display) + "\n")
-            envfile.write_text("".join(lines))
+            # Atomic publication: the harness polls for the file's existence,
+            # so it must never observe a half-written fragment. The file is
+            # unique per invocation (the shell prepass mints the path), and
+            # this owner removes it in finally — a later or concurrent
+            # invocation can never consume an obsolete readiness fragment.
+            tmpfile = envfile.with_name(envfile.name + ".tmp")
+            tmpfile.write_text("".join(lines))
+            os.replace(tmpfile, envfile)
             # Wait until terminated; if an owned server dies on its own the
             # owner exits too — a silent half-dead session is worse than a
             # visible failure.
@@ -422,6 +429,10 @@ def _cli():
         finally:
             stop_all(owned)
             release(runtime)
+            try:
+                envfile.unlink()
+            except OSError:
+                pass
         raise SystemExit(0)
     raise SystemExit("usage: private_desktop.py xvfb <logfile> | bus <root> <addrfile> | supervise <root> <envfile> [--x11]")
 
