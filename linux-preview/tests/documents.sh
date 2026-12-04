@@ -399,6 +399,66 @@ EOFREG
     wait "$pair_b" || rc_b=$?
     echo "run-harness: pair instances rc=$rc_a/$rc_b"
     [[ $rc_a == 0 && $rc_b == 0 ]] || { echo "FAIL pair instances rc=$rc_a/$rc_b" >&2; exit 1; }
+    # UTF-16 shortcuts.xml with BOM, cyrillic, macro, comment and foreign
+    # whitespace: the saved file must stay consistently encoded.
+    rm -rf runprof-utfxml && mkdir -p runprof-utfxml/notepad-plus-plus
+    NPP_RUN_RECEIVER="$NPP_RUN_RECEIVER" python3 - <<'EOFUTF'
+import os
+receiver = os.environ["NPP_RUN_RECEIVER"]
+xml = """<?xml version="1.0" encoding="UTF-16" ?>
+<NotepadPlus>
+	<Macros>
+		<Macro name="МакросКириллица" Ctrl="no" Alt="no" Shift="no" Key="0">
+			<Action type="1" message="2170" wParam="0" lParam="0" s="я" />
+		</Macro>
+	</Macros>
+	<!-- заметка пользователя -->
+	<UnknownSection keep="yes">  <inner/>  </UnknownSection>
+	<UserDefinedCommands>
+		<Command name="Старая команда" Ctrl="no" Alt="yes" Shift="no" Key="83" customColour="синий">"%s" старое</Command>
+	</UserDefinedCommands>
+</NotepadPlus>
+""" % receiver
+data = b"\xff\xfe" + xml.encode("utf-16-le")
+open("runprof-utfxml/notepad-plus-plus/shortcuts.xml", "wb").write(data)
+import hashlib
+digest = hashlib.sha256(data).hexdigest()
+open("runprof-utfxml/notepad-plus-plus/linux-preview.ini", "w").write("[run]\nshortcutsTrustedHash=%s\n" % digest)
+EOFUTF
+    timeout 90s "${probe_env[@]}" XDG_CONFIG_HOME="$case_dir/runprof-utfxml" NPP_UI_LANGUAGE=english \
+        PREVIEW_RUN_STAGE=utfxml "$preview/work/npp-linux-preview" -nosession "документы probe/файл тест.txt"
+    # Independent verification with python's expat: the file parses whole.
+    python3 -c "
+import xml.dom.minidom
+with open('runprof-utfxml/notepad-plus-plus/shortcuts.xml','rb') as f: data=f.read()
+doc=xml.dom.minidom.parseString(data)
+names=[n.getAttribute('name') for n in doc.getElementsByTagName('Command')]
+assert any('Команда сохранена' in n for n in names), names
+assert any('Старая команда' in n for n in names), names
+macros=[n.getAttribute('name') for n in doc.getElementsByTagName('Macro')]
+assert any('МакросКириллица' in m for m in macros), macros
+print('PASS run utf16 independent expat parse')
+"
+    # Confirmed replacement racing an open save dialog: only the intended
+    # command joins; execution binds the confirmed version.
+    rm -rf runprof-reviewedreplace && mkdir -p runprof-reviewedreplace/notepad-plus-plus
+    NPP_RUN_RECEIVER="$NPP_RUN_RECEIVER" python3 - <<'EOFRR'
+import os, hashlib
+receiver = os.environ["NPP_RUN_RECEIVER"]
+xml = """<?xml version="1.0" encoding="UTF-8" ?>
+<NotepadPlus>
+	<UserDefinedCommands>
+		<Command name="существующая" Ctrl="no" Alt="no" Shift="no" Key="0">"%s" stalearg</Command>
+	</UserDefinedCommands>
+</NotepadPlus>
+""" % receiver
+data = xml.encode("utf-8")
+open("runprof-reviewedreplace/notepad-plus-plus/shortcuts.xml", "wb").write(data)
+digest = hashlib.sha256(data).hexdigest()
+open("runprof-reviewedreplace/notepad-plus-plus/linux-preview.ini", "w").write("[run]\nshortcutsTrustedHash=%s\n" % digest)
+EOFRR
+    timeout 90s "${probe_env[@]}" XDG_CONFIG_HOME="$case_dir/runprof-reviewedreplace" NPP_UI_LANGUAGE=english \
+        PREVIEW_RUN_STAGE=reviewedreplace "$preview/work/npp-linux-preview" -nosession "документы probe/файл тест.txt"
     exit 0
 fi
 if [[ $probe == blank-operations ]]; then

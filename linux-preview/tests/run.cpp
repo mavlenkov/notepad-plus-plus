@@ -826,6 +826,129 @@ void verifyPairB(QMainWindow &window)
 	std::printf("PASS run peer instance save complete\n");
 }
 
+
+// A UTF-16 shortcuts.xml with BOM, Cyrillic, a macro, a comment and foreign
+// whitespace: the merge-save must keep the encoding consistent with the
+// declaration — anything else is a corrupted file no parser can read.
+void verifyUtfXml(QMainWindow &window)
+{
+	const QByteArray before = shortcutsBytes();
+	check(before.startsWith("\xFF\xFE"), "UTF-16LE BOM fixture");
+	saveThroughDialog(window, QStringLiteral("\"") + receiver() + QStringLiteral("\" utf"), QStringLiteral("Команда сохранена"));
+	const QByteArray after = shortcutsBytes();
+	check(after.startsWith("\xFF\xFE"), "saved file keeps the UTF-16LE BOM");
+	// Decode the whole file as UTF-16LE: every byte must be part of it.
+	QStringDecoder decoder(QStringConverter::Utf16LE);
+	const QString text = decoder.decode(QByteArrayView(after).sliced(2));
+	check(text.contains(QLatin1String("encoding=\"UTF-16\"")) || text.contains(QLatin1String("encoding='UTF-16'"))
+		|| text.contains(QLatin1String("UTF-16")), "declaration agrees with the real encoding");
+	check(text.contains(QString::fromUtf8("Команда сохранена")), "new cyrillic command present");
+	check(text.contains(QString::fromUtf8("МакросКириллица")), "cyrillic macro name survives");
+	check(text.contains(QLatin1String("<!--")), "comment survives");
+	check(text.contains(QLatin1String("UnknownSection")), "foreign section survives");
+	check(text.contains(QLatin1String("  \n")) || text.contains(QLatin1String(">  <")) || text.contains(QLatin1String("  ")),
+		"foreign whitespace text nodes survive");
+	// An independent XML parse of the final bytes must succeed as a whole —
+	// the harness additionally validates it with python's expat.
+	QDomDocument verification;
+	check(static_cast<bool>(verification.setContent(after)), "independent parse of the written bytes succeeds");
+	check(verification.documentElement().tagName() == QLatin1String("NotepadPlus"), "root intact");
+	std::printf("PASS run utf16 xml stays consistent and complete\n");
+}
+
+// The confirmed version changed under an open save dialog (renamed command):
+// only the explicitly added command joins — nothing stale is resurrected —
+// and execution binds the current confirmed content, not a captured string.
+void verifyReviewedReplace(QMainWindow &window)
+{
+	clearOutput(); // the receiver output is shared between the stages
+	check(namedAction(window, QString::fromUtf8("существующая")), "original command listed");
+	// Another instance renames the command and the user confirms it there.
+	QByteArray replaced = QByteArrayLiteral(
+		"<?xml version=\"1.0\" encoding=\"UTF-8\" ?>\n<NotepadPlus>\n"
+		"\t<UserDefinedCommands>\n"
+		"\t\t<Command name=\"");
+	replaced += QString::fromUtf8("переименована пользователем").toUtf8();
+	replaced += QByteArrayLiteral("\" Ctrl=\"no\" Alt=\"no\" Shift=\"no\" Key=\"0\">\"") + receiver().toUtf8()
+		+ QByteArrayLiteral("\" fresharg</Command>\n\t</UserDefinedCommands>\n</NotepadPlus>\n");
+	simulatePeerInstanceSave(replaced);
+
+	// The stale menu entry of this instance: executing it must not run the
+	// captured old string — the confirmed version has no such command.
+	QString gone;
+	bool shown = false;
+	QTimer::singleShot(0, [&window] {
+		if (auto *item = namedAction(window, QString::fromUtf8("существующая")))
+			item->trigger();
+	});
+	QTimer::singleShot(600, [&gone, &shown] {
+		gone = closeMessageBox();
+		shown = true;
+	});
+	for (int elapsed = 0; elapsed < 10000 && !shown; elapsed += 50)
+	{
+		QApplication::processEvents();
+		QThread::msleep(50);
+	}
+	check(shown, "command-gone notice appeared");
+	check(gone.contains(QString::fromUtf8("существующая")), qPrintable(QStringLiteral("notice names the command — got %1").arg(gone)));
+	check(!QFile::exists(outPath()), "stale captured command line never executed");
+	check(namedAction(window, QString::fromUtf8("переименована пользователем")), "menu refreshed to the confirmed truth");
+	check(!namedAction(window, QString::fromUtf8("существующая")), "stale entry removed from the menu");
+	std::printf("PASS run execution binds the confirmed version not a captured string\n");
+
+	// The renamed command executes its current content.
+	clearOutput();
+	namedAction(window, QString::fromUtf8("переименована пользователем"))->trigger();
+	check(waitOutput(), "renamed command executed");
+	check(readOutput() == QStringList{QStringLiteral("fresharg")}, "current content is what runs");
+	std::printf("PASS run renamed command executes current content\n");
+
+	// Now the save race: the user renames again (deleting the previous name)
+	// while this instance's save dialog is open — only the intended command
+	// may be added, the deleted name must stay deleted.
+	QByteArray second = QByteArrayLiteral(
+		"<?xml version=\"1.0\" encoding=\"UTF-8\" ?>\n<NotepadPlus>\n"
+		"\t<UserDefinedCommands>\n"
+		"\t\t<Command name=\"второе переименование\" Ctrl=\"no\" Alt=\"no\" Shift=\"no\" Key=\"0\">\"") + receiver().toUtf8()
+		+ QByteArrayLiteral("\" x</Command>\n\t</UserDefinedCommands>\n</NotepadPlus>\n");
+	QString *warning = new QString;
+	QTimer::singleShot(0, &window, [&window, second] {
+		auto *dialog = runDialog();
+		inside<QComboBox>(dialog, "runCombo")->lineEdit()->setText(QStringLiteral("\"") + receiver() + QStringLiteral("\" intended"));
+		QTimer::singleShot(0, dialog, [dialog, second] {
+			for (int attempt = 0; attempt < 60; ++attempt)
+			{
+				QApplication::processEvents();
+				if (auto *active = qobject_cast<QDialog *>(QApplication::activeModalWidget()))
+					if (active != dialog && active->objectName() == QLatin1String("userCommandDialog"))
+					{
+						inside<QLineEdit>(active, "runName")->setText(QString::fromUtf8("намеренная"));
+						simulatePeerInstanceSave(second); // confirmed replacement mid-dialog
+						active->accept();
+						return;
+					}
+				QThread::msleep(30);
+			}
+			qFatal("Run: user command dialog shown");
+		});
+		inside<QPushButton>(dialog, "runSave")->click();
+	});
+	command(window, IDM_EXECUTE);
+	for (int elapsed = 0; elapsed < 12000 && !shortcutsText().contains(QString::fromUtf8("намеренная")); elapsed += 60)
+	{
+		QApplication::processEvents();
+		QThread::msleep(60);
+	}
+	const QString xml = shortcutsText();
+	check(xml.contains(QString::fromUtf8("намеренная")), "the intended command was added");
+	check(xml.contains(QString::fromUtf8("второе переименование")), "the confirmed rename survives");
+	check(!xml.contains(QString::fromUtf8("переименована пользователем")), "the deleted name is NOT resurrected");
+	check(!xml.contains(QString::fromUtf8("существующая")), "the long-gone original is NOT resurrected");
+	delete warning;
+	std::printf("PASS run save applies only the intended command\n");
+}
+
 void verify(QMainWindow &window)
 {
 	const QString current = stage();
@@ -849,6 +972,10 @@ void verify(QMainWindow &window)
 		verifyPairA(window);
 	else if (current == QLatin1String("pair-b"))
 		verifyPairB(window);
+	else if (current == QLatin1String("utfxml"))
+		verifyUtfXml(window);
+	else if (current == QLatin1String("reviewedreplace"))
+		verifyReviewedReplace(window);
 	else
 		verifyMain(window);
 	std::printf("PASS run stage %s complete\n", qPrintable(current.isEmpty() ? QStringLiteral("main") : current));

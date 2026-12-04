@@ -1073,14 +1073,16 @@ private:
 	void showRunDialog();
 	bool runCommandLine(const QString &cmdline, bool reportError = true);
 	void loadUserCommands();
-	bool saveUserCommands(QString *error = nullptr);
+	bool saveUserCommands(const RunUserCommand &newCommand, QString *error = nullptr);
 	void rebuildRunMenu();
 	QVector<RunUserCommand> _userCommands;
 	QVector<QAction *> _userCommandActions;
 	QString _shortcutsBaseline; // sha256 hex of the shortcuts.xml bytes this instance loaded or wrote last
 	bool _shortcutsLoadAttempted = false;
 	bool _shortcutsLoadExisted = false; // the file was present when this instance first read it
-	bool checkUserCommandTrusted();
+	bool trustedShortcutsBytes(QByteArray *bytesOut);
+	void executeUserCommand(const QString &name);
+	void openShortcutsForReview();
 	void closePages(const QList<DocumentPage *> &targets, bool allOrCancel);
 	void reloadFile();
 	bool reloadDocument(DocumentPage *page, const NppFileStatus::Observation &disk, ReloadMode mode, const void *prepared = nullptr, std::optional<int> requested = std::nullopt);
@@ -3689,6 +3691,45 @@ inline QString stripQuotes(const QString &token)
 } // namespace NppRun
 namespace {
 
+// Parsing keeps the spacing-only text nodes of foreign extensions: the
+// default QDomDocument mode strips them, which would silently damage
+// sections this editor does not even know about.
+QDomDocument parseShortcutsXml(const QByteArray &bytes, bool *ok = nullptr)
+{
+	QDomDocument doc;
+	const auto result = doc.setContent(bytes, QDomDocument::ParseOption::PreserveSpacingOnlyNodes);
+	const bool parsed = static_cast<bool>(result);
+	if (ok)
+		*ok = parsed;
+	return parsed ? doc : QDomDocument();
+}
+
+// Serialization must never lie about the encoding: QDomDocument always
+// renders UTF-8, while a file originally saved as UTF-16 carries a matching
+// declaration — writing the UTF-8 bytes under the UTF-16 declaration
+// produces a document no XML parser can read. The original encoding family
+// is preserved: UTF-16 input is re-encoded as UTF-16 with its BOM, anything
+// else is normalized to UTF-8 with a truthful declaration. All character
+// data survives either way because parsing decoded it into QString first.
+QByteArray serializeShortcutsXml(QDomDocument &doc, const QByteArray &originalBytes)
+{
+	QString text = doc.toString(2);
+	const bool utf16le = originalBytes.startsWith("\xFF\xFE");
+	const bool utf16be = originalBytes.startsWith("\xFE\xFF") && !utf16le;
+	if (utf16le || utf16be)
+	{
+		QStringEncoder encoder(utf16le ? QStringConverter::Utf16LE : QStringConverter::Utf16BE,
+			QStringEncoder::Flag::WriteBom);
+		return encoder.encode(text);
+	}
+	// Normalize to UTF-8 with a declaration that tells the truth.
+	static const QRegularExpression encoding(QStringLiteral("encoding\\s*=\\s*([\"'])[^\"']*\\1"),
+		QRegularExpression::CaseInsensitiveOption);
+	if (text.contains(encoding))
+		text.replace(encoding, QStringLiteral("encoding=\"UTF-8\""));
+	return text.toUtf8();
+}
+
 QString boolYesNo(bool value)
 {
 	return value ? QStringLiteral("yes") : QStringLiteral("no");
@@ -3715,8 +3756,9 @@ void PreviewWindow::loadUserCommands()
 		return;
 	const QByteArray bytes = file.readAll();
 	_shortcutsBaseline = QString::fromLatin1(QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex());
-	QDomDocument doc;
-	if (!doc.setContent(bytes))
+	bool parsedOk = false;
+	const QDomDocument doc = parseShortcutsXml(bytes, &parsedOk);
+	if (!parsedOk)
 		return; // broken file: no commands, and the save path refuses to clobber it
 	// Like the original, the saved commands are always listed in the Run menu —
 	// the integrity check gates only their execution, never their visibility.
@@ -3741,13 +3783,35 @@ void PreviewWindow::loadUserCommands()
 	}
 }
 
+// Opens the real shortcuts.xml for review the way the original does. No
+// monitoring is ever implied here, and the read-only mode is applied only to
+// the page identified by path — never to whatever happens to be current. A
+// file the user already opened for editing keeps the user's unsaved edits
+// and its mode untouched: the review must not destroy user data.
+void PreviewWindow::openShortcutsForReview()
+{
+	const QString path = QFileInfo(_preferences.fileName()).absolutePath() + QStringLiteral("/shortcuts.xml");
+	if (auto *page = findFile(QFileInfo(path).absoluteFilePath()))
+	{
+		activatePage(page);
+		return;
+	}
+	openPaths(QStringList() << path);
+	if (auto *page = findFile(QFileInfo(path).absoluteFilePath()))
+	{
+		activatePage(page);
+		page->send(SCI_SETREADONLY, 1, 0);
+	}
+}
+
 // The execution-time integrity check of the original (NppCommands.cpp): the
 // saved commands are always visible, but running one requires the on-disk
 // content to be exactly what the user last confirmed with
 // "Validate shortcuts.xml" (or what this editor itself wrote). On a mismatch
-// the real file opens read-only for review and the warning explains the
-// confirmation step; the command is not executed.
-bool PreviewWindow::checkUserCommandTrusted()
+// the real file opens read-only for review and the upstream warning explains
+// the confirmation step; the command is not executed. Returns the confirmed
+// bytes on success.
+bool PreviewWindow::trustedShortcutsBytes(QByteArray *bytesOut)
 {
 	const QString path = QFileInfo(_preferences.fileName()).absolutePath() + QStringLiteral("/shortcuts.xml");
 	QFile file(path);
@@ -3759,17 +3823,57 @@ bool PreviewWindow::checkUserCommandTrusted()
 		const QSettings freshSettings(_preferences.fileName(), QSettings::IniFormat);
 		const QString trusted = freshSettings.value(QStringLiteral("run/shortcutsTrustedHash")).toString();
 		if (!trusted.isEmpty() && trusted == hash)
+		{
+			if (bytesOut)
+				*bytesOut = bytes;
 			return true;
-		key = trusted.isEmpty() ? QStringLiteral("run.warn-missing") : QStringLiteral("run.untrusted");
+		}
+		key = trusted.isEmpty() ? QStringLiteral("ShortcutsXmlHMACMissing") : QStringLiteral("ShortcutsXmlTampered");
 	}
 	else
-		key = QStringLiteral("run.untrusted");
-	// Open the real file read-only for review, exactly like the original.
-	openPaths(QStringList() << path, true);
-	if (auto *page = currentDocument())
-		page->send(SCI_SETREADONLY, 1, 0);
-	QMessageBox::warning(this, NppUiLanguage::port("run.untrusted-title"), NppUiLanguage::port(key.toLatin1().constData()));
+		key = QStringLiteral("ShortcutsXmlTampered");
+	openShortcutsForReview();
+	// The upstream nativeLang texts, with the real Linux settings file name.
+	const QString text = NppUiLanguage::message(key.toLatin1().constData(), "message")
+		.replace(QStringLiteral("config.xml"), QStringLiteral("linux-preview.ini"));
+	QMessageBox::warning(this, NppUiLanguage::message(key.toLatin1().constData(), "title"), text);
 	return false;
+}
+
+// Executes a user command by name. The command line is taken from the
+// CURRENT confirmed file content — never from a stale string captured when
+// the menu was built: if another instance confirmed a version where the
+// command was edited, renamed or deleted, it is that version which decides.
+void PreviewWindow::executeUserCommand(const QString &name)
+{
+	QByteArray bytes;
+	if (!trustedShortcutsBytes(&bytes))
+		return;
+	bool parsedOk = false;
+	const QDomDocument doc = parseShortcutsXml(bytes, &parsedOk);
+	QString cmdline;
+	if (parsedOk && doc.documentElement().tagName() == QStringLiteral("NotepadPlus"))
+	{
+		const auto section = doc.documentElement().firstChildElement(QStringLiteral("UserDefinedCommands"));
+		for (auto node = section.firstChildElement(QStringLiteral("Command")); !node.isNull();
+			node = node.nextSiblingElement(QStringLiteral("Command")))
+			if (node.attribute(QStringLiteral("name")) == name)
+			{
+				cmdline = node.text();
+				break;
+			}
+	}
+	if (cmdline.isEmpty())
+	{
+		// The confirmed version no longer carries this command: say so and
+		// refresh the menu to the file's truth.
+		QMessageBox::information(this, NppUiLanguage::port("run.command-gone-title"),
+			NppUiLanguage::port("run.command-gone").arg(name));
+		loadUserCommands();
+		rebuildRunMenu();
+		return;
+	}
+	runCommandLine(cmdline);
 }
 
 // Saving a user command NEVER rewrites the document from scratch: the file
@@ -3791,7 +3895,7 @@ bool PreviewWindow::checkUserCommandTrusted()
 //    validation) — the user must review it and use "Validate shortcuts.xml"
 //    first, exactly the confirmation the execution path requires;
 //  - the file existed when this instance read it and has since been removed.
-bool PreviewWindow::saveUserCommands(QString *errorOut)
+bool PreviewWindow::saveUserCommands(const RunUserCommand &newCommand, QString *errorOut)
 {
 	const QString profileDirectory = QFileInfo(_preferences.fileName()).absolutePath();
 	const QString path = profileDirectory + QStringLiteral("/shortcuts.xml");
@@ -3837,7 +3941,9 @@ bool PreviewWindow::saveUserCommands(QString *errorOut)
 	}
 	else
 	{
-		if (!doc.setContent(current))
+		bool parsedOk = false;
+		doc = parseShortcutsXml(current, &parsedOk);
+		if (!parsedOk)
 			return refuse(QStringLiteral("run.save-corrupt"));
 		const auto rootTag = doc.documentElement().tagName();
 		if (rootTag != QStringLiteral("NotepadPlus"))
@@ -3863,36 +3969,37 @@ bool PreviewWindow::saveUserCommands(QString *errorOut)
 		section = doc.createElement(QStringLiteral("UserDefinedCommands"));
 		root.appendChild(section);
 	}
-	// Append-only merge: skip commands already present (same name and same
-	// command line), add the missing ones with their full attribute set.
-	for (const auto &command : std::as_const(_userCommands))
+	// Only the one command the user just asked to save joins the confirmed
+	// document. Anything the user renamed, edited or deleted in this version
+	// (in another instance, then confirmed) must NOT be resurrected from this
+	// instance's stale in-memory copy.
+	bool present = false;
+	for (auto node = section.firstChildElement(QStringLiteral("Command")); !node.isNull();
+		node = node.nextSiblingElement(QStringLiteral("Command")))
 	{
-		bool present = false;
-		for (auto node = section.firstChildElement(QStringLiteral("Command")); !node.isNull();
-			node = node.nextSiblingElement(QStringLiteral("Command")))
+		if (node.attribute(QStringLiteral("name")) == newCommand.name && node.text() == newCommand.cmdline)
 		{
-			if (node.attribute(QStringLiteral("name")) == command.name && node.text() == command.cmdline)
-			{
-				present = true;
-				break;
-			}
+			present = true;
+			break;
 		}
-		if (present)
-			continue;
+	}
+	if (!present)
+	{
 		auto node = doc.createElement(QStringLiteral("Command"));
-		node.setAttribute(QStringLiteral("name"), command.name);
-		node.setAttribute(QStringLiteral("Ctrl"), boolYesNo(command.ctrl));
-		node.setAttribute(QStringLiteral("Alt"), boolYesNo(command.alt));
-		node.setAttribute(QStringLiteral("Shift"), boolYesNo(command.shift));
-		node.setAttribute(QStringLiteral("Key"), command.key);
-		node.appendChild(doc.createTextNode(command.cmdline));
+		node.setAttribute(QStringLiteral("name"), newCommand.name);
+		node.setAttribute(QStringLiteral("Ctrl"), boolYesNo(newCommand.ctrl));
+		node.setAttribute(QStringLiteral("Alt"), boolYesNo(newCommand.alt));
+		node.setAttribute(QStringLiteral("Shift"), boolYesNo(newCommand.shift));
+		node.setAttribute(QStringLiteral("Key"), newCommand.key);
+		node.appendChild(doc.createTextNode(newCommand.cmdline));
 		section.appendChild(node);
 	}
 	QSaveFile out(path);
 	if (!out.open(QIODevice::WriteOnly))
 		return refuse(QStringLiteral("run.save-write"));
-	const QByteArray bytes = doc.toByteArray(2);
-	out.write(bytes);
+	const QByteArray bytes = serializeShortcutsXml(doc, current);
+	if (out.write(bytes) != bytes.size())
+		return refuse(QStringLiteral("run.save-write"));
 	if (!out.commit())
 		return refuse(QStringLiteral("run.save-write"));
 	// What this instance writes is known content by construction: it is either
@@ -3940,12 +4047,12 @@ void PreviewWindow::rebuildRunMenu()
 		const auto sequence = command.sequence();
 		if (!sequence.isEmpty())
 			action->setShortcut(sequence);
-		const QString cmdline = command.cmdline;
-		connect(action, &QAction::triggered, this, [this, cmdline] {
+		const QString name = command.name;
+		connect(action, &QAction::triggered, this, [this, name] {
 			// The original's execution-time integrity check: the entries are
-			// always visible, but running one requires confirmed content.
-			if (checkUserCommandTrusted())
-				runCommandLine(cmdline);
+			// always visible, but running one requires confirmed content —
+			// and it is the current confirmed content which decides what runs.
+			executeUserCommand(name);
 		});
 	}
 }
@@ -4054,11 +4161,9 @@ void PreviewWindow::showRunDialog()
 			command.shift = modifiers.testFlag(Qt::ShiftModifier);
 			command.key = vkFromQtKey(static_cast<int>(combination.key()));
 		}
-		_userCommands.append(command);
 		QString error;
-		if (!saveUserCommands(&error))
+		if (!saveUserCommands(command, &error))
 		{
-			_userCommands.removeLast();
 			QMessageBox::warning(this, NppUiLanguage::port("run.save-title"), error);
 			return;
 		}
@@ -6934,8 +7039,9 @@ void PreviewWindow::addTabMenu()
 		if (!file.exists() || !file.open(QIODevice::ReadOnly))
 			return;
 		const QByteArray bytes = file.readAll();
-		QDomDocument doc;
-		if (!doc.setContent(bytes))
+		bool parsedOk = false;
+		const QDomDocument doc = parseShortcutsXml(bytes, &parsedOk);
+		if (!parsedOk || doc.documentElement().tagName() != QStringLiteral("NotepadPlus"))
 		{
 			QMessageBox::warning(this, NppUiLanguage::commandCaption(IDM_EXECUTE_VALIDATE_SHORTCUTSXML),
 				NppUiLanguage::port("run.validate-bad"));
