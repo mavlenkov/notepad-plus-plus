@@ -3209,8 +3209,9 @@ QDomDocument parseShortcutsXml(const QByteArray &bytes, bool *ok);
 // Playback of one macro on the active editor. Mirrors the original loop of
 // command(IDM_MACRO_PLAYBACKRECORDEDMACRO): every newly touched document
 // opens one undo action, so a single Undo reverts the whole playback per
-// document; type-2 steps trigger the recorded menu command on the port; the
-// Win32-only type-3 steps (saved find/replace commands) are not replayed.
+// document; type-2 steps trigger the recorded menu command on the port;
+// type-3 steps (saved find/replace commands) replay through the interactive
+// implementations, including the file/project/opened-document operations.
 void PreviewWindow::macroPlayback(const NppMacro::Macro &macro, QVector<sptr_t> *sharedUndoDocs)
 {
 	auto *editor = currentDocument();
@@ -3275,8 +3276,9 @@ void PreviewWindow::macroPlayback(const NppMacro::Macro &macro, QVector<sptr_t> 
 // the same search engine the interactive dialog uses. Supported in-document
 // commands of the original: find next/prev (IDOK/IDC_FINDNEXT/IDC_FINDPREV),
 // replace once (IDREPLACE), replace all in the current document
-// (IDREPLACEALL) and mark all (IDCMARKALL). File/project/scan operations and
-// the global multi-document replacements remain open in PORTING.md.
+// (IDREPLACEALL), mark all (IDCMARKALL) and the file/project/opened-document
+// scan operations, each replayed through the interactive implementation so
+// the confirmations and refusal paths match the original.
 void PreviewWindow::execSavedMacroCommand(const NppMacro::Step &step, NppMacro::SavedSnR &snr)
 {
 	switch (step.message)
@@ -3456,7 +3458,7 @@ void PreviewWindow::execSavedMacroCommand(const NppMacro::Step &step, NppMacro::
 		backwards = true;
 	}
 	else
-		return; // file/project/opened-files operations: the separate next stage
+		return; // unknown or malformed execution step: skipped, as in the original
 	if (backwards)
 		flags |= FindDialog::Backwards;
 	if (backwards && snr.searchType == 2
