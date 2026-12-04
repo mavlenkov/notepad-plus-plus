@@ -4,11 +4,11 @@
 
 | Счётчик | Единиц |
 | --- | ---: |
-| есть ссылка в тесте (не доказательство поведения) | 263 |
+| есть ссылка в тесте (не доказательство поведения) | 268 |
 | ссылка в логике порта, тест не именует | 86 |
 | динамическое семейство | 0 |
 | согласованное отложенное поведение первого выпуска | 2 |
-| пробел: нет обработчика | 18 |
+| пробел: нет обработчика | 13 |
 | **всего** | **369** |
 
 «Есть ссылка в тесте» — текстовое совпадение id в сценарном тесте: связь, а не доказательство поведения. Структурные проверки присутствия/порядка (toolbar.cpp) и сама эта сверка из доказательств исключены. Настоящие пользовательские проверки по группам — в разделе «Поведенческие доказательства по группам» ниже.
@@ -33,7 +33,7 @@
 | IDM_CONFUPDATERPROXY | &? | Set Updater Proxy... | настройка proxy встроенного обновлятора — отложена вместе с WinGUp |
 | IDM_UPDATE_NPP | &? | Update Notepad++ | встроенная проверка обновлений WinGUp отложена решением пользователя; согласованный путь — установка нового пакета в тот же префикс (tests/upgrade.py) |
 
-## Открытые пробелы без обработчика (21 команд, семейства учтены выше)
+## Открытые пробелы без обработчика (16 команд, семейства учтены выше)
 
 | Команда | Меню | Строка ресурса | Сочетание по умолчанию |
 | --- | --- | --- | --- |
@@ -46,11 +46,6 @@
 | IDM_MACRO_STOPRECORDINGMACRO | &Macro | S&top Recording |  |
 | IDM_MACRO_STARTRECORDINGMACRO | &Macro | Start Re&cording |  |
 | IDM_SETTING_OPENPLUGINSDIR | &Plugins | Open Plugins Folder... |  |
-| IDM_SEARCH_FINDINCREMENT | &Search | &Incremental Search | Ctrl+Alt+I |
-| IDM_SEARCH_FINDCHARINRANGE | &Search | Find characters in rang&e... |  |
-| IDM_SEARCH_CLEAR_CHANGE_HISTORY | &Search › Change History | Clear Change History |  |
-| IDM_SEARCH_CHANGED_NEXT | &Search › Change History | Go to Next Change |  |
-| IDM_SEARCH_CHANGED_PREV | &Search › Change History | Go to Previous Change |  |
 | IDM_VIEW_DOC_MAP | &View | &Document Map |  |
 | IDM_VIEW_FUNC_LIST | &View | Function &List |  |
 | IDM_SETTING_EDITCONTEXTMENU | Se&ttings | Edit Popup ContextMenu |  |
@@ -167,7 +162,7 @@
 | Файл: открытие/сохранение/сессии | documents.cpp, sessions.py, absent-files.py — открытие, правка, сохранение по байтам, авария и восстановление черновиков |
 | Правка строк/пробелы/сортировка | line-sort.cpp (16 команд на эталонах), blank-operations.cpp (8 команд, ожидания выведены из обработчиков оригинала), comments.cpp (5 команд по langs.model.xml), column-editor.cpp, edit-commands.cpp |
 | Буфер обмена | clipboard-history.cpp — история и вставка из панели |
-| Поиск и замена | find-in-files.py, replace-in-files.py, mark-dialog.cpp, mark-styles.cpp — включая пакетную замену с отменой |
+| Поиск и замена | find-in-files.py, replace-in-files.py, mark-dialog.cpp, mark-styles.cpp — включая пакетную замену с отменой; search-extras.cpp — инкрементальный поиск, поиск символов в диапазоне 0–255 с NUL, Change History (навигация, undo/redo, обе области, очистка без потери dirty) |
 | Кодировки и концы строк | encodings.cpp, file-language.cpp, sessions.py (CP932/CP950 по байтам), documents.cpp (EOL) |
 | Языки Lexilla | languages.cpp — выбор языка меняет подсветку и сохраняется |
 | Вкладки и две области | tab-context.cpp, split-views.py, pinned-tabs.cpp, windows-dialog.cpp |

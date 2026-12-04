@@ -109,6 +109,9 @@
 #include "project-panel.h"
 #include "editor-toolbar.h"
 #include "find-dialog.h"
+#include "find-chars-in-range.h"
+#include "incremental-find.h"
+#include "change-history.h"
 #include "find-file-paths.h"
 #include "file-rename.h"
 #include "file-status.h"
@@ -406,10 +409,16 @@ struct DocumentState
 	QString diskStamp;
 	// The disk revision the user chose to leave out of the buffer. Save still checks diskStamp.
 	QString acknowledgedChange;
+	// Clear Change History empties the undo buffer, and in this Scintilla that
+	// resets the save point: SCI_GETMODIFY alone can no longer report text that
+	// still differs from disk. The flag preserves the unsaved state until the
+	// buffer really matches a disk revision again (save, reload, open).
+	bool dirtyBeyondUndo = false;
 	void recordDiskRevision(const NppFileStatus::Observation &disk)
 	{
 		diskStamp = NppFileStatus::stampWithDigest(disk.stamp, QByteArray(reinterpret_cast<const char *>(info.digest), sizeof(info.digest)));
 		acknowledgedChange.clear();
+		dirtyBeyondUndo = false;
 	}
 	bool needsBackup = true;
 };
@@ -486,7 +495,7 @@ public:
 
 	bool isDirty() const
 	{
-		return !doc->unavailable && (send(SCI_GETMODIFY) || doc->info.encoding != doc->savedEncoding || !doc->acknowledgedChange.isEmpty());
+		return !doc->unavailable && (send(SCI_GETMODIFY) || doc->dirtyBeyondUndo || doc->info.encoding != doc->savedEncoding || !doc->acknowledgedChange.isEmpty());
 	}
 
 	void setMultiEditing(bool enabled, bool convertColumns)
@@ -958,6 +967,8 @@ private:
 	void updateRestoreButton();
 	void exitSpecialModes();
 	void setTextDirection(bool rtl);
+	IncrementalFindBar *_incrementalFind = nullptr;
+	FindCharsInRangeDialog *_findCharsDialog = nullptr;
 	QAction *_saveAction;
 	QAction *_saveAllAction;
 	QSettings _preferences{QSettings::IniFormat, QSettings::UserScope, "notepad-plus-plus", "linux-preview"};
@@ -1059,6 +1070,7 @@ private:
 		return item;
 	}
 	bool confirmSaveAll();
+	void clearChangesHistory();
 	bool saveDocument(DocumentPage *page);
 	void saveAll();
 	bool saveAs(DocumentPage *page);
@@ -2083,6 +2095,7 @@ void PreviewWindow::preparePage(DocumentPage &page)
 	NppMark::configure(page);
 	NppMarkStyles::configure(page);
 	NppFolding::install(page);
+	NppIncrementalFind::configureIndicator(page);
 }
 
 DocumentPage *PreviewWindow::clonePage(DocumentPage *source, DocumentTabs *target)
@@ -2205,6 +2218,11 @@ DocumentPage *PreviewWindow::attachPage(std::unique_ptr<DocumentPage> page, Docu
 		setViewZoom(view, _zoom[otherView(view) == _views[1]]);
 	selectView(view);
 	page->send(SCI_SETZOOM, _zoom[view == _views[1]]);
+	// Change history lives in the Scintilla document, which the loader installs
+	// after preparePage; enabling here — with content in place and an empty undo
+	// buffer — is what actually creates the edition log. The option is sticky
+	// per view, so clones only need the margin/indicator configuration.
+	NppChangeHistory::configure(*page);
 	_viewOptions->attach(*page);
 	auto *editor = page.get();
 	view->addTab(editor, editor->statusIcon(editor->isDirty()), editor->name().replace('&', "&&"));
@@ -2568,6 +2586,9 @@ bool PreviewWindow::reloadDocument(DocumentPage *page, const NppFileStatus::Obse
 			if (peer != page)
 				peer->send(SCI_SETDOCPOINTER, 0, newDocument);
 	setDocumentLanguage(page, page->doc->manualLanguage ? page->doc->language : page->detectLanguage(page->doc->path), replaced);
+	// A reload reinstalls the Scintilla document, dropping its edition log;
+	// re-enable change history on the fresh document (idempotent when kept).
+	NppChangeHistory::configure(*page);
 	if (replaced || returned)
 		for (const auto &[peer, location] : positions)
 		{
@@ -3092,6 +3113,40 @@ bool PreviewWindow::confirmSaveAll()
 	if (dialog.clickedButton() == always)
 		_preferences.setValue(saveAllConfirmation, false);
 	return dialog.clickedButton() == yes || dialog.clickedButton() == always;
+}
+
+// Notepad_plus.cpp clearChangesHistory: the original drops the undo buffer and
+// restarts change history with the same flags. In this Scintilla emptying the
+// undo buffer also resets the save point, so a document whose text still
+// differs from disk would lose its unsaved indicator; the dirtyBeyondUndo
+// flag captured before the reset keeps Ctrl+W/Ctrl+S semantics intact until
+// the buffer matches a disk revision again.
+void PreviewWindow::clearChangesHistory()
+{
+	auto *page = currentDocument();
+	if (!page)
+		return;
+	const bool wasDirty = page->send(SCI_GETMODIFY);
+	const auto pos = page->send(SCI_GETCURRENTPOS);
+	const auto flags = page->send(SCI_GETCHANGEHISTORY);
+	page->send(SCI_EMPTYUNDOBUFFER);
+	page->send(SCI_SETCHANGEHISTORY, SC_CHANGE_HISTORY_DISABLED);
+	page->send(SCI_SETCHANGEHISTORY, flags);
+	page->send(SCI_GOTOPOS, pos);
+	if (wasDirty)
+		page->doc->dirtyBeyondUndo = true;
+	// A cloned document shares the undo buffer and markers with its peer; redraw
+	// both sides like the original does for the other view.
+	for (auto *view : _views)
+		for (int i = 0; i < view->count(); ++i)
+		{
+			auto *peer = static_cast<DocumentPage *>(view->widget(i));
+			if (peer != page && peer->doc == page->doc)
+				peer->update();
+		}
+	updateCaption(page, page->isDirty());
+	updateSaveActions();
+	updateUndoActions(page);
 }
 
 bool PreviewWindow::saveDocument(DocumentPage *page)
@@ -7150,6 +7205,28 @@ void PreviewWindow::addSearchMenu()
 	};
 	for (int id : {IDM_SEARCH_FIND, IDM_SEARCH_REPLACE, IDM_SEARCH_MARK})
 		onCommand(id, [show, id] { show(id); });
+	onCommand(IDM_SEARCH_FINDINCREMENT, [this] {
+		if (!_incrementalFind->isVisible())
+			_incrementalFind->present(currentDocument());
+		else
+			_incrementalFind->focusOrAdvance();
+	});
+	onCommand(IDM_SEARCH_FINDCHARINRANGE, [this] {
+		if (!_findCharsDialog)
+			_findCharsDialog = new FindCharsInRangeDialog(this, [this]() -> ScintillaEditBase * { return currentDocument(); });
+		_findCharsDialog->show();
+		_findCharsDialog->raise();
+		_findCharsDialog->activateWindow();
+	});
+	onCommand(IDM_SEARCH_CHANGED_NEXT, [this] {
+		if (auto *editor = currentDocument())
+			NppChangeHistory::goTo(*editor, true);
+	});
+	onCommand(IDM_SEARCH_CHANGED_PREV, [this] {
+		if (auto *editor = currentDocument())
+			NppChangeHistory::goTo(*editor, false);
+	});
+	onCommand(IDM_SEARCH_CLEAR_CHANGE_HISTORY, [this] { clearChangesHistory(); });
 	onCommand(IDM_SEARCH_MARKEDTOCLIP, [this] { NppMark::copy(*currentDocument()); });
 	onCommand(IDM_SEARCH_GONEXTMARKER_DEF, [this] { NppMark::goTo(*currentDocument(), true); });
 	onCommand(IDM_SEARCH_GOPREVMARKER_DEF, [this] { NppMark::goTo(*currentDocument(), false); });
@@ -7453,7 +7530,20 @@ PreviewWindow::PreviewWindow(TrackEdit track, EditorGone editorGone, ForgetDocum
 	_views = {new DocumentTabs(this), new DocumentTabs(this)};
 	_tabs = _views[0];
 	_splitter = new EditorSplitter(_preferences, *_views[0], *_views[1], this);
-	setCentralWidget(_splitter);
+	auto *central = new QWidget(this);
+	auto *centralLayout = new QVBoxLayout(central);
+	centralLayout->setContentsMargins(0, 0, 0, 0);
+	centralLayout->setSpacing(0);
+	_incrementalFind = new IncrementalFindBar(central, &_preferences);
+	_incrementalFind->editor = [this]() -> ScintillaEditBase * { return currentDocument(); };
+	_incrementalFind->refocus = [this] {
+		activateWindow();
+		if (auto *editor = currentDocument())
+			editor->setFocus();
+	};
+	centralLayout->addWidget(_incrementalFind);
+	centralLayout->addWidget(_splitter, 1);
+	setCentralWidget(central);
 	for (auto *view : _views)
 	{
 		view->setDocumentMode(true);

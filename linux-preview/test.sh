@@ -68,6 +68,7 @@ python3 -B "$preview/tests/run-native-lifecycle.py"
 "$preview/tests/documents.sh" editor-context
 "$preview/tests/documents.sh" find-history
 "$preview/tests/documents.sh" find-selection
+"$preview/tests/documents.sh" search-extras
 "$preview/tests/documents.sh" mark-dialog
 "$preview/tests/documents.sh" mark-styles
 "$preview/tests/documents.sh" find-in-tabs

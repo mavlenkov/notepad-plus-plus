@@ -231,7 +231,7 @@ GROUP_EVIDENCE = [
     ("Файл: открытие/сохранение/сессии", "documents.cpp, sessions.py, absent-files.py — открытие, правка, сохранение по байтам, авария и восстановление черновиков"),
     ("Правка строк/пробелы/сортировка", "line-sort.cpp (16 команд на эталонах), blank-operations.cpp (8 команд, ожидания выведены из обработчиков оригинала), comments.cpp (5 команд по langs.model.xml), column-editor.cpp, edit-commands.cpp"),
     ("Буфер обмена", "clipboard-history.cpp — история и вставка из панели"),
-    ("Поиск и замена", "find-in-files.py, replace-in-files.py, mark-dialog.cpp, mark-styles.cpp — включая пакетную замену с отменой"),
+    ("Поиск и замена", "find-in-files.py, replace-in-files.py, mark-dialog.cpp, mark-styles.cpp — включая пакетную замену с отменой; search-extras.cpp — инкрементальный поиск, поиск символов в диапазоне 0–255 с NUL, Change History (навигация, undo/redo, обе области, очистка без потери dirty)"),
     ("Кодировки и концы строк", "encodings.cpp, file-language.cpp, sessions.py (CP932/CP950 по байтам), documents.cpp (EOL)"),
     ("Языки Lexilla", "languages.cpp — выбор языка меняет подсветку и сохраняется"),
     ("Вкладки и две области", "tab-context.cpp, split-views.py, pinned-tabs.cpp, windows-dialog.cpp"),
