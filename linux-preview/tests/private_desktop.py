@@ -49,6 +49,28 @@ def spawn(command, **kwargs):
     kwargs.setdefault("preexec_fn", _bind_to_parent)
     return subprocess.Popen(command, **kwargs)
 
+
+import contextlib
+
+
+@contextlib.contextmanager
+def deferred_signals():
+    """SIGTERM/SIGINT stay pending for the width of the block. Use it around
+    every acquire-and-register sequence (spawn + appending the handle to the
+    owner's list) so a signal can never land in the window where the child
+    exists but its handle is not yet owned by the finally teardown. The
+    signal is not swallowed: it is delivered the moment the block ends,
+    when every acquired handle is already registered."""
+    import threading
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM, signal.SIGINT})
+    try:
+        yield
+    finally:
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM, signal.SIGINT})
+
 # Variables that must never leak from the invoking shell into a test child:
 # they point at the user's real session and would either hijack it or make
 # the test depend on it.
@@ -160,9 +182,13 @@ def start_xvfb(env, log, binary="Xvfb"):
                 raise RuntimeError("refusing foreign or zero X display target " + display)
             env["DISPLAY"] = display
             return proc, display
-        except Exception as exc:
+        except BaseException as exc:
+            # BaseException on purpose: a SIGTERM-driven SystemExit must not
+            # leave the half-started server running either.
             errors.append(str(exc))
             stop(proc)
+            if not isinstance(exc, Exception):
+                raise
     raise RuntimeError("private Xvfb did not yield a usable nonzero display: " + "; ".join(errors))
 
 

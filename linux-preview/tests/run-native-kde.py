@@ -43,11 +43,15 @@ def main():
     signal.signal(signal.SIGTERM, term_exit)
     signal.signal(signal.SIGINT, term_exit)
 
+    # Signals stay pending until the finally machinery exists — a SIGTERM
+    # landing inside prepare() must not leak the bus it may have started.
+    signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM, signal.SIGINT})
     root = Path(tempfile.mkdtemp(prefix="run-native-", dir=work))
     env, runtime, bus = private_desktop.prepare(root)
     display = kwin = editor = None
     procs = []
     try:
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM, signal.SIGINT})
         env.update(QT_QPA_PLATFORM="xcb", QT_QPA_PLATFORMTHEME="generic", XDG_CURRENT_DESKTOP="generic")
         subprocess.run([preview / "run.sh", "--build-only"], env=env, check=True)
         # The receiver program in a spaced Cyrillic subdirectory — the exact
@@ -59,12 +63,15 @@ def main():
                         "-o", receiver], env=env, check=True)
         out = root / "receiver.out"
 
-        with (root / "xvfb.log").open("w+b") as log:
-            display, _number = private_desktop.start_xvfb(env, log)
-        with (root / "kwin.log").open("w+b") as log:
-            kwin = private_desktop.spawn(["kwin_x11", "--no-kactivities"], env=env, stdout=log,
-                                         stderr=subprocess.STDOUT)
-        procs += [display, kwin]
+        with private_desktop.deferred_signals():
+            with (root / "xvfb.log").open("w+b") as log:
+                display, _number = private_desktop.start_xvfb(env, log)
+            procs.append(display)  # registered inside the deferred-signal window
+        with private_desktop.deferred_signals():
+            with (root / "kwin.log").open("w+b") as log:
+                kwin = private_desktop.spawn(["kwin_x11", "--no-kactivities"], env=env, stdout=log,
+                                             stderr=subprocess.STDOUT)
+            procs.append(kwin)
         time.sleep(4)
 
         home = Path(env["HOME"])
@@ -80,9 +87,10 @@ def main():
                   XDG_CONFIG_HOME=str(profile), NPP_UI_LANGUAGE="russian",
                   RECEIVER_OUT=str(out))
         log = open(root / "editor.log", "w+b")
-        editor = private_desktop.spawn([work / "npp-linux-preview", "-nosession", str(doc)],
-                                       env=ce, stdout=log, stderr=subprocess.STDOUT)
-        procs.append(editor)
+        with private_desktop.deferred_signals():
+            editor = private_desktop.spawn([work / "npp-linux-preview", "-nosession", str(doc)],
+                                           env=ce, stdout=log, stderr=subprocess.STDOUT)
+            procs.append(editor)
         time.sleep(4)
 
         f5 = str(x11_keys.native_keycode(env["DISPLAY"], 0xFFC2))
@@ -315,7 +323,11 @@ def main():
         shutil.rmtree(root, ignore_errors=True)
         leftover = private_desktop.await_no_leftovers(env)
         if leftover:
-            raise SystemExit("test processes survived teardown: " + repr(leftover[:6]))
+            if sys.exc_info()[0] is not None:
+                print("warning: test processes survived teardown during an in-flight exit:",
+                      leftover[:6], file=sys.stderr)
+            else:
+                raise SystemExit("test processes survived teardown: " + repr(leftover[:6]))
 
 
 if __name__ == "__main__":

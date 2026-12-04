@@ -87,6 +87,9 @@ def main():
     signal.signal(signal.SIGTERM, term_exit)
     signal.signal(signal.SIGINT, term_exit)
 
+    # Signals stay pending until the finally machinery exists — a SIGTERM
+    # landing inside prepare() must not leak the bus it may have started.
+    signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM, signal.SIGINT})
     root = Path(tempfile.mkdtemp(prefix="run-native-wl-", dir=work))
     env, runtime, bus = private_desktop.prepare(root)
     procs = []
@@ -98,6 +101,7 @@ def main():
     sys_bus = None
     scripting_name = "npp-run-picker-seat"
     try:
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM, signal.SIGINT})
         env.update(KWIN_COMPOSE="Q", QT_QUICK_BACKEND="software", LIBGL_ALWAYS_SOFTWARE="1",
                    GALLIUM_DRIVER="llvmpipe", XDG_SESSION_TYPE="wayland", GVFS_DISABLE_FUSE="1",
                    NO_AT_BRIDGE="1", XDG_CURRENT_DESKTOP="KDE")
@@ -110,38 +114,44 @@ def main():
         outer_errors = []
         outer_display = None
         display = None
-        for _attempt in range(4):
-            candidate = str(private_desktop.free_display_base())
-            proc = private_desktop.spawn(
-                ["Xvfb", ":" + candidate, "-displayfd", "1", "-screen", "0", "1400x900x24",
-                 "-nolisten", "tcp", "-noreset"],
-                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env)
-            try:
-                ready = select.select([proc.stdout], [], [], 10)[0]
-                number = private_desktop.valid_display_number(proc.stdout.readline()) if ready else None
-                if number is None:
-                    raise RuntimeError("no usable nonzero outer display on displayfd")
-                outer_display = ":" + number
-                if outer_display in (":0", ":0.0"):
-                    raise RuntimeError("refusing zero X display target " + outer_display)
-                display = proc
-                break
-            except Exception as exc:
-                outer_errors.append(str(exc))
-                private_desktop.stop(proc)
-        if display is None:
-            raise RuntimeError("private outer Xvfb did not start: " + "; ".join(outer_errors))
-        procs.append(display)
+        with private_desktop.deferred_signals():
+            for _attempt in range(4):
+                candidate = str(private_desktop.free_display_base())
+                proc = private_desktop.spawn(
+                    ["Xvfb", ":" + candidate, "-displayfd", "1", "-screen", "0", "1400x900x24",
+                     "-nolisten", "tcp", "-noreset"],
+                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env)
+                try:
+                    ready = select.select([proc.stdout], [], [], 10)[0]
+                    number = private_desktop.valid_display_number(proc.stdout.readline()) if ready else None
+                    if number is None:
+                        raise RuntimeError("no usable nonzero outer display on displayfd")
+                    outer_display = ":" + number
+                    if outer_display in (":0", ":0.0"):
+                        raise RuntimeError("refusing zero X display target " + outer_display)
+                    display = proc
+                    break
+                except BaseException as exc:
+                    # BaseException on purpose: a pending SIGTERM unwinding as
+                    # SystemExit must not leave the half-started server behind.
+                    outer_errors.append(str(exc))
+                    private_desktop.stop(proc)
+                    if not isinstance(exc, Exception):
+                        raise
+            if display is None:
+                raise RuntimeError("private outer Xvfb did not start: " + "; ".join(outer_errors))
+            procs.append(display)  # registered inside the deferred-signal window
         seat_env = dict(env, DISPLAY=outer_display)
 
         socket_name = "npp-wl-" + os.urandom(3).hex()
         kwin_env = dict(env, DISPLAY=outer_display, WAYLAND_DISPLAY=socket_name)
-        with (root / "kwin.log").open("w+b") as kwinlog:
-            kwin = private_desktop.spawn(
-                ["kwin_wayland", "--x11-display", outer_display, "--width", "1280", "--height", "800",
-                 "--no-lockscreen", "--no-global-shortcuts", "--no-kactivities", "--socket", socket_name],
-                env=kwin_env, stdout=kwinlog, stderr=subprocess.STDOUT)
-        procs.append(kwin)
+        with private_desktop.deferred_signals():
+            with (root / "kwin.log").open("w+b") as kwinlog:
+                kwin = private_desktop.spawn(
+                    ["kwin_wayland", "--x11-display", outer_display, "--width", "1280", "--height", "800",
+                     "--no-lockscreen", "--no-global-shortcuts", "--no-kactivities", "--socket", socket_name],
+                    env=kwin_env, stdout=kwinlog, stderr=subprocess.STDOUT)
+            procs.append(kwin)
         deadline = time.monotonic() + 15
         while not (runtime / socket_name).is_socket():
             if kwin.poll() is not None or time.monotonic() > deadline:
@@ -270,19 +280,21 @@ report();
         # Clipboard sender: independent small wayland window owning the
         # payload, activated by a real click of external input.
         peer_env = dict(client, QT_QPA_PLATFORMTHEME="generic")
-        with (root / "peer.log").open("w+b") as peerlog:
-            peer = private_desktop.spawn([str(sender_binary)], env=peer_env, cwd=profile,
-                                         stdout=peerlog, stderr=subprocess.STDOUT)
-        procs.append(peer)
+        with private_desktop.deferred_signals():
+            with (root / "peer.log").open("w+b") as peerlog:
+                peer = private_desktop.spawn([str(sender_binary)], env=peer_env, cwd=profile,
+                                             stdout=peerlog, stderr=subprocess.STDOUT)
+            procs.append(peer)
         pw = wait("clipboard peer mapped", lambda: pick(lambda w: w["pid"] == peer.pid))
         mouse(pw, pw["width"] / 2, pw["height"] / 2)
         wait("clipboard supplied", lambda: (profile / "sender-ready").exists())
 
-        editor = private_desktop.spawn(
-            [str(binary), "-nosession", str(doc)],
-            env=dict(client, NPP_ACCEPT_PICKER_TOKEN=token),
-            cwd=profile, stdout=editor_log, stderr=subprocess.STDOUT)
-        procs.append(editor)
+        with private_desktop.deferred_signals():
+            editor = private_desktop.spawn(
+                [str(binary), "-nosession", str(doc)],
+                env=dict(client, NPP_ACCEPT_PICKER_TOKEN=token),
+                cwd=profile, stdout=editor_log, stderr=subprocess.STDOUT)
+            procs.append(editor)
         main_window = wait("real document mapped", lambda: pick(lambda w: doc.name in w["title"]))
         mouse(main_window, main_window["width"] / 2, main_window["height"] / 2)
         key("Control_L", "End")
@@ -449,7 +461,11 @@ report();
                 pass
         leftover = private_desktop.await_no_leftovers(env)
         if leftover:
-            raise SystemExit("test processes survived teardown: " + repr(leftover[:6]))
+            if sys.exc_info()[0] is not None:
+                print("warning: test processes survived teardown during an in-flight exit:",
+                      leftover[:6], file=sys.stderr)
+            else:
+                raise SystemExit("test processes survived teardown: " + repr(leftover[:6]))
     if failure is not None:
         print("run native KDE picker wayland:", failure)
         raise SystemExit(1)
