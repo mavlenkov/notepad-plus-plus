@@ -819,10 +819,11 @@ void replaceCrashPrepare(QMainWindow &window, QTabWidget &tabs)
 	require(bytes(scanTargetName) == "\xef\xbb\xbf" + scanOriginal, "fixture restored through a real save");
 	typeQ();
 	// The actual test: accepted batch replacement of the recorded macro, then
-	// an immediate hard exit — no further event processing, no cleanup.
+	// an immediate hard exit. Nothing between the synchronous return and the
+	// exit may pump events: even one processed round lets the deferred snapshot
+	// publish a newer generation and hides the regression this stage proves.
 	answerReplaceConfirm();
 	command(window, IDM_MACRO_PLAYBACKRECORDEDMACRO);
-	pumpBatch();
 	const auto editorExpected = "Q" + replacedScan();
 	require(text(*page) == editorExpected, "editor shows the exact replacement synchronously");
 	require(!page->send(SCI_GETMODIFY), "document clean after the successful batch replacement");
