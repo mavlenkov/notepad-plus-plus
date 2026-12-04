@@ -41,6 +41,11 @@ def _bind_to_parent():
     # child when the parent thread group dies. Linux-specific, like the
     # harness itself.
     ctypes.CDLL(None).prctl(1, signal.SIGTERM)
+    # The parent's deferral is never part of the child's contract: a spawn
+    # inside a deferred_signals window inherits the blocked mask through
+    # fork/exec, which would neuter the very SIGTERM the parent-death
+    # binding and ordinary teardown rely on. Exec with a working mask.
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM, signal.SIGINT})
 
 
 def spawn(command, **kwargs):
@@ -65,11 +70,13 @@ def deferred_signals():
     if threading.current_thread() is not threading.main_thread():
         yield
         return
-    signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM, signal.SIGINT})
+    previous = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM, signal.SIGINT})
     try:
         yield
     finally:
-        signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM, signal.SIGINT})
+        # Exactly the mask the caller had — never a blind unblock, so a
+        # nested block or an intentionally masked section survives intact.
+        signal.pthread_sigmask(signal.SIG_SETMASK, previous)
 
 # Variables that must never leak from the invoking shell into a test child:
 # they point at the user's real session and would either hijack it or make

@@ -79,6 +79,21 @@ def runtime_dirs():
                   if p.name.startswith(("npprt-", "npdbus-")) and p.is_dir())
 
 
+def reap_child(proc, grace=25):
+    """Terminate, then honestly wait for the child's own finally — the seat
+    tests serialise several process stops and a bus teardown, which takes
+    seconds. SIGKILL only when the grace expires, and only ever through the
+    saved handle."""
+    if proc.poll() is not None:
+        return
+    proc.terminate()
+    try:
+        proc.wait(grace)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(5)
+
+
 def main():
     signal.signal(signal.SIGTERM, term_exit)
     signal.signal(signal.SIGINT, term_exit)
@@ -189,8 +204,8 @@ def main():
             # a SIGTERM landing between Popen and the assignment must still
             # find the child owned by this harness's finally.
             with private_desktop.deferred_signals():
-                proc = subprocess.Popen([sys.executable, "-B", str(ENTRIES[tag])],
-                                        env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                proc = private_desktop.spawn([sys.executable, "-B", str(ENTRIES[tag])],
+                                             env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
                 current = proc
             try:
                 if mode == "sigterm":
@@ -209,9 +224,7 @@ def main():
                         proc.send_signal(signal.SIGTERM)
                 out, err = proc.communicate(timeout=600)
             finally:
-                if proc.poll() is None:
-                    proc.kill()
-                    proc.wait(5)
+                reap_child(proc)
                 current = None
             return proc.returncode, out.decode(errors="replace"), err.decode(errors="replace"), token
 
@@ -235,15 +248,11 @@ def main():
         signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM, signal.SIGINT})
         run_cases()
     finally:
-        # The current child entry first, then the neighbour bus, then the
-        # owned runtime — on the normal, the error and the interrupted path.
-        if current is not None and current.poll() is None:
-            current.terminate()
-            try:
-                current.wait(4)
-            except subprocess.TimeoutExpired:
-                current.kill()
-                current.wait(4)
+        # The current child entry first — terminated, with the grace its own
+        # finally needs — then the neighbour bus, then the owned runtime, on
+        # the normal, the error and the interrupted path alike.
+        if current is not None:
+            reap_child(current)
         private_desktop.stop(neigh_bus)
         private_desktop.release(neigh_runtime)
         shutil.rmtree(root, ignore_errors=True)
