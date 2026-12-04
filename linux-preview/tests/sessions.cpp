@@ -25,6 +25,8 @@ const QString editedName = QStringLiteral("правки.txt");
 const QString draftName = QStringLiteral("новый 1");
 const QByteArray draft = u8"draft 🌍\r\nещё строка\r\n";
 const QByteArray original = "alpha\r\nbeta\r\n";
+const QString bomName = QStringLiteral("бом.txt");
+const QByteArray bomOriginal = "\xef\xbb\xbf" "alpha\r\nbeta\r\n";
 const QByteArray edit = u8"изменено\r\n";
 const QByteArray latest = u8"последняя правка";
 
@@ -731,6 +733,34 @@ void verify()
 		viewportStage(*window, *tabs, stage);
 	else if (stage == "selections-save" || stage == "selections-open")
 		selectionStage(*tabs, stage == "selections-save");
+	else if (stage == "clear-history-crash")
+	{
+		require(tabs->count() == 2 && tabs->tabText(1) == bomName, "clean neighbor and the UTF-8 BOM file opened");
+		auto &page = pageAt(*tabs, 1);
+		require(text(page) == original, "BOM file loads without its byte order mark");
+		append(page, "!");
+		command(*window, IDM_SEARCH_CLEAR_CHANGE_HISTORY);
+		// Clear Change History must keep the unsaved indicator in the live session
+		// and in every snapshot written afterwards — the parent SIGKILLs once the
+		// backup of exactly this text is published.
+		require(window->isWindowModified(), "clearing change history keeps the dirty state");
+		return;
+	}
+	else if (stage == "clear-history-restored")
+	{
+		require(tabs->count() == 2 && tabs->tabText(0) == cleanName, "recovered tab count with the clean neighbor");
+		require(tabs->tabText(1) == bomName + '*', "recovered document carries the unsaved indicator");
+		require(window->isWindowModified(), "recovered document is dirty");
+		auto &page = pageAt(*tabs, 1);
+		require(text(page) == original + "!", "recovered text contains the edit made before the crash");
+		require(text(pageAt(*tabs, 0)) == bytes(cleanName), "clean neighbor keeps its disk bytes");
+		// command() proves the save action is enabled before triggering it.
+		command(*window, IDM_FILE_SAVE);
+		require(!window->isWindowModified() && tabs->tabText(1) == bomName, "Ctrl+S clears the unsaved indicator");
+		require(bytes(bomName) == bomOriginal + "!", "Ctrl+S writes exact BOM and CRLF bytes");
+		require(text(pageAt(*tabs, 0)) == bytes(cleanName) && bytes(cleanName).startsWith("external line one"),
+			"clean neighbor untouched by the recovery and the save");
+	}
 	else if (stage == "edit-close" || stage == "edit-crash")
 	{
 		makeChanges(*window, *tabs);

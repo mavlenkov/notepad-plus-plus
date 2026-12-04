@@ -44,9 +44,10 @@ class Profile:
         env = dict(self.env, NPP_SESSION_TEST_STAGE=stage)
         with subprocess.Popen([self.binary, *paths], env=env, cwd=self.directory) as app:
             try:
-                if stage == "edit-crash":
+                if stage.endswith("-crash"):
+                    checkpoint = self.last_edit_backed_up if stage == "edit-crash" else lambda: self.file_backed_up(paths[-1], b"!")
                     deadline = time.monotonic() + 25
-                    while not self.last_edit_backed_up():
+                    while not checkpoint():
                         if app.poll() is not None or time.monotonic() >= deadline:
                             raise RuntimeError(f"{stage}: editor did not reach the snapshot checkpoint")
                         time.sleep(.08)
@@ -69,6 +70,17 @@ class Profile:
                 name = entry.get("backupFilePath")
                 if entry.get("filename") == str(self.directory / edited) and name and Path(name).name == name:
                     return (self.session / name).read_bytes().endswith("последняя правка".encode())
+        except FileNotFoundError:
+            pass  # First snapshot, or a newly published generation.
+        return False
+
+    def file_backed_up(self, name, suffix):
+        try:
+            manifest = ElementTree.parse(self.session / "session.xml")
+            for entry in manifest.findall("./Session/mainView/File"):
+                backup = entry.get("backupFilePath")
+                if entry.get("filename") == str(self.directory / name) and backup and Path(backup).name == backup:
+                    return (self.session / backup).read_bytes().endswith(suffix)
         except FileNotFoundError:
             pass  # First snapshot, or a newly published generation.
         return False
@@ -222,6 +234,35 @@ def exercise(root, env):
     (crash.directory / edited).write_bytes(external)
     crash.run("conflict")
     print("PASS SIGKILL after periodic snapshot, dirty file and untitled recovery, external overwrite confirmation")
+
+    # Clear Change History must not lose the unsaved-text state in snapshots:
+    # UTF-8 BOM + CRLF file, append "!", clear the history, crash, recover.
+    # The legacy variant rewrites linuxTextDirty to "no" — exactly what the
+    # defective preview wrote — and the recovery must still restore the edit
+    # as unsaved, because equal encodings and no acknowledged external change
+    # leave dirtyBeyondUndo as the only possible source of that combination.
+    for legacy in (False, True):
+        tag = "clear-history-legacy" if legacy else "clear-history"
+        profile = Profile(root / tag, env)
+        bom = "бом.txt"
+        original_bom = b"\xef\xbb\xbfalpha\r\nbeta\r\n"
+        (profile.directory / bom).write_bytes(original_bom)
+        profile.run("clear-history-crash", clean, bom)
+        assert (profile.directory / bom).read_bytes() == original_bom
+        if legacy:
+            manifest = profile.session / "session.xml"
+            tree = ElementTree.parse(manifest)
+            flipped = 0
+            for entry in tree.findall("./Session/mainView/File"):
+                if entry.get("filename") == str(profile.directory / bom) and entry.get("linuxTextDirty") == "yes":
+                    entry.set("linuxTextDirty", "no")
+                    flipped += 1
+            assert flipped == 1, "the fixed writer records the cleared-history edit as text-dirty"
+            tree.write(manifest, encoding="utf-8", xml_declaration=True)
+        profile.run("clear-history-restored")
+        assert (profile.directory / bom).read_bytes() == original_bom + b"!"
+        assert (profile.directory / clean).read_bytes() == b"external line one\nline two\n"
+        print(f"PASS {tag} crash recovery keeps the cleared-history edit unsaved and saves exact BOM/CRLF bytes")
 
     for option, stage in (("Snapshot", "remember-paths"), ("RememberSession", "empty")):
         profile = Profile(root / option, env)

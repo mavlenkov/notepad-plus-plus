@@ -1613,7 +1613,12 @@ bool PreviewWindow::snapshot(bool includeChanges, QString &error)
 			item.eolMode = page->send(SCI_GETEOLMODE);
 			item.endings = QString::fromUtf8(page->doc->info.endings);
 			item.dirty = includeChanges && page->isDirty();
-			item.textDirty = item.dirty && page->send(SCI_GETMODIFY);
+			// Clear Change History empties the undo buffer and this Scintilla resets
+			// the save point with it, but the text can still differ from the disk
+			// revision — dirtyBeyondUndo is exactly that state and must be captured
+			// as text-dirty, or a crash recovery would restore unsaved bytes while
+			// believing the document is already saved.
+			item.textDirty = item.dirty && (page->send(SCI_GETMODIFY) || page->doc->dirtyBeyondUndo);
 			if (item.dirty && page->doc->needsBackup && !captured.contains(page->doc.get()))
 			{
 				const auto length = page->send(SCI_GETLENGTH);
@@ -2197,7 +2202,14 @@ bool PreviewWindow::addDocument(Source source, const QString &path, DocumentPage
 			page->doc->info.nonRoundtripEncoding = entry->nonRoundtripEncoding;
 			page->doc->diskEncoding = requested;
 			page->send(SCI_SETEOLMODE, entry->eolMode);
-			if (entry->textDirty)
+			// Snapshots written before the textDirty fix recorded this state as
+			// dirty=yes/textDirty=no; the remaining dirty candidates are excluded
+			// by equal encodings and an empty acknowledgement, so the combination
+			// can only come from a Clear Change History revision and is recovered
+			// as text-dirty exactly like an explicit entry->textDirty.
+			const bool legacyClearedHistory = entry->dirty && !entry->textDirty
+				&& entry->currentEncoding == entry->savedEncoding && entry->acknowledgedChange.isEmpty();
+			if (entry->textDirty || legacyClearedHistory)
 				page->send(SCI_SETUNDOSAVEPOINT, static_cast<uintptr_t>(-1));
 		}
 		if (entry->manualLanguage && page->setLanguage(entry->language))
