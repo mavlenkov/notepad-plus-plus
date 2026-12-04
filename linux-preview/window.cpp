@@ -1077,6 +1077,7 @@ private:
 	void rebuildRunMenu();
 	QVector<RunUserCommand> _userCommands;
 	QVector<QAction *> _userCommandActions;
+	QStringList _runHistory; // session-local combo history of the Run dialog, like the original's persistent combo
 	QString _shortcutsBaseline; // sha256 hex of the shortcuts.xml bytes this instance loaded or wrote last
 	bool _shortcutsLoadAttempted = false;
 	bool _shortcutsLoadExisted = false; // the file was present when this instance first read it
@@ -3562,21 +3563,28 @@ QString variableValue(const QString &name, DocumentPage *page)
 		return QCoreApplication::applicationDirPath();
 	if (name == QStringLiteral("NPP_FULL_FILE_PATH"))
 		return QCoreApplication::applicationFilePath();
+	// The original passes the Scintilla values through unchanged — both are
+	// zero-based (SCI_LINEFROMPOSITION / SCI_GETCOLUMN of the caret), a
+	// documented quirk every upstream command line relies on.
 	if (name == QStringLiteral("CURRENT_LINE"))
-		return page ? QString::number(page->send(SCI_LINEFROMPOSITION, page->send(SCI_GETCURRENTPOS)) + 1) : QStringLiteral("0");
+		return page ? QString::number(page->send(SCI_LINEFROMPOSITION, page->send(SCI_GETCURRENTPOS))) : QStringLiteral("0");
 	if (name == QStringLiteral("CURRENT_COLUMN"))
-		return page ? QString::number(page->send(SCI_GETCOLUMN, page->send(SCI_GETCURRENTPOS)) + 1) : QStringLiteral("0");
+		return page ? QString::number(page->send(SCI_GETCOLUMN, page->send(SCI_GETCURRENTPOS))) : QStringLiteral("0");
 	if (name == QStringLiteral("CURRENT_LINESTR"))
 	{
 		if (!page)
 			return QString();
 		const auto caret = page->send(SCI_GETCURRENTPOS);
 		const auto line = page->send(SCI_LINEFROMPOSITION, caret);
+		// SCI_LINELENGTH counts the line ending too, and the original copies
+		// exactly those bytes — the trailing CR/LF is part of the value when
+		// the line has one; the final line without a terminator yields none.
+		const auto start = page->send(SCI_POSITIONFROMLINE, line);
 		const auto length = page->send(SCI_LINELENGTH, line);
 		QByteArray bytes(static_cast<int>(length + 1), '\0');
 		Sci_TextRangeFull range{};
-		range.chrg.cpMin = page->send(SCI_POSITIONFROMLINE, line);
-		range.chrg.cpMax = page->send(SCI_GETLINEENDPOSITION, line);
+		range.chrg.cpMin = start;
+		range.chrg.cpMax = start + length;
 		range.lpstrText = bytes.data();
 		page->send(SCI_GETTEXTRANGEFULL, 0, reinterpret_cast<sptr_t>(&range));
 		return QString::fromUtf8(bytes.constData());
@@ -3834,8 +3842,13 @@ bool PreviewWindow::trustedShortcutsBytes(QByteArray *bytesOut)
 		key = QStringLiteral("ShortcutsXmlTampered");
 	openShortcutsForReview();
 	// The upstream nativeLang texts, with the real Linux settings file name.
-	const QString text = NppUiLanguage::message(key.toLatin1().constData(), "message")
+	QString text = NppUiLanguage::message(key.toLatin1().constData(), "message")
 		.replace(QStringLiteral("config.xml"), QStringLiteral("linux-preview.ini"));
+	// The review can be showing unsaved buffer edits while the mismatch
+	// concerns the disk bytes: say so explicitly instead of letting the two
+	// versions be confused, and point at the way out before validating.
+	if (auto *review = findFile(QFileInfo(path).absoluteFilePath()); review && review->send(SCI_GETMODIFY))
+		text += u'\n' + NppUiLanguage::port("run.review-dirty");
 	QMessageBox::warning(this, NppUiLanguage::message(key.toLatin1().constData(), "title"), text);
 	return false;
 }
@@ -4083,8 +4096,18 @@ bool PreviewWindow::runCommandLine(const QString &cmdline, bool reportError)
 	if (!started && reportError)
 	{
 		// The failure text of the original: command, arguments and the reason.
+		// startDetached reports no errno, so the usual causes are classified
+		// from the file itself — a missing program must not read like a crash.
+		const QFileInfo binary(program);
+		QString reason;
+		if (!binary.exists())
+			reason = QStringLiteral("No such file or directory");
+		else if (!binary.isExecutable())
+			reason = QStringLiteral("Permission denied");
+		else
+			reason = QStringLiteral("start failed");
 		const QString text = NppUiLanguage::port("run.run-failed")
-			.arg(program, arguments.join(u' '), QStringLiteral("start failed"));
+			.arg(program, arguments.join(u' '), reason);
 		QMessageBox::information(this, NppUiLanguage::port("run.run-failed-title"), text);
 	}
 	return started;
@@ -4096,35 +4119,82 @@ void PreviewWindow::showRunDialog()
 		loadUserCommands();
 	QDialog dialog(this);
 	dialog.setObjectName(QStringLiteral("runDialog"));
-	dialog.setWindowTitle(NppUiLanguage::commandCaption(IDM_EXECUTE));
+	// The upstream dialog: caption from <Run title="Run...">, the group label
+	// is control 1903, the buttons are ids 1/1904/2 of the same nativeLang
+	// section — mnemonics travel with the catalog texts.
+	dialog.setWindowTitle(NppUiLanguage::attribute("Run", "title", QStringLiteral("Run...")));
 	auto *layout = new QVBoxLayout(&dialog);
-	auto *combo = new QComboBox(&dialog);
+	auto *group = new QGroupBox(NppUiLanguage::dialog("Run", 1903, QStringLiteral("The Program to Run")), &dialog);
+	group->setObjectName(QStringLiteral("runGroup"));
+	group->setAlignment(Qt::AlignHCenter); // BS_CENTER of the original resource
+	auto *row = new QHBoxLayout(group);
+	auto *combo = new QComboBox(group);
 	combo->setEditable(true);
 	combo->setObjectName(QStringLiteral("runCombo"));
-	layout->addWidget(combo);
+	combo->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+	// CBS_SORT of the original combo: the history shows sorted, the exact
+	// string is never duplicated and the failure path can remove it again.
+	_runHistory.sort();
+	combo->addItems(_runHistory);
+	auto *browse = new QPushButton(QStringLiteral("..."), group);
+	browse->setObjectName(QStringLiteral("runBrowse"));
+	auto *variables = new QPushButton(QStringLiteral("+"), group);
+	variables->setObjectName(QStringLiteral("runVariables"));
+	row->addWidget(combo);
+	row->addWidget(browse);
+	row->addWidget(variables);
+	layout->addWidget(group);
 	auto *buttons = new QHBoxLayout;
-	auto *runButton = new QPushButton(NppUiLanguage::port("run.button-run"), &dialog);
-	auto *saveButton = new QPushButton(NppUiLanguage::port("run.button-save"), &dialog);
-	auto *cancelButton = new QPushButton(NppUiLanguage::port("run.button-cancel"), &dialog);
+	auto *runButton = new QPushButton(NppUiLanguage::dialog("Run", 1, QStringLiteral("&Run")), &dialog);
+	auto *saveButton = new QPushButton(NppUiLanguage::dialog("Run", 1904, QStringLiteral("&Save...")), &dialog);
+	auto *cancelButton = new QPushButton(NppUiLanguage::dialog("Run", 2, QStringLiteral("&Cancel")), &dialog);
 	runButton->setObjectName(QStringLiteral("runRun"));
 	saveButton->setObjectName(QStringLiteral("runSave"));
 	cancelButton->setObjectName(QStringLiteral("runCancel"));
 	runButton->setDefault(true);
+	buttons->addStretch(1);
 	buttons->addWidget(runButton);
 	buttons->addWidget(saveButton);
 	buttons->addWidget(cancelButton);
+	buttons->addStretch(1);
 	layout->addLayout(buttons);
+
+	// addTextToCombo of the original: exact strings only once, the new text
+	// becomes the current command. The history itself persists for the whole
+	// instance across dialog openings, like the original's single combo.
+	const auto addToCombo = [this, combo](const QString &text) {
+		if (!_runHistory.contains(text))
+		{
+			_runHistory.append(text);
+			_runHistory.sort();
+			combo->clear();
+			combo->addItems(_runHistory);
+		}
+		combo->setCurrentText(text);
+	};
+	const auto removeFromCombo = [this, combo](const QString &text) {
+		if (!_runHistory.removeAll(text))
+			return;
+		combo->clear();
+		combo->addItems(_runHistory);
+	};
+
 	// Cancel is exactly the original's: nothing is executed, nothing is stored.
 	connect(cancelButton, &QPushButton::clicked, &dialog, &QDialog::reject);
-	connect(runButton, &QPushButton::clicked, &dialog, [this, &dialog, combo] {
+	connect(runButton, &QPushButton::clicked, &dialog, [this, &dialog, combo, addToCombo, removeFromCombo] {
 		const QString cmdline = combo->currentText();
 		if (cmdline.trimmed().isEmpty())
 			return;
 		if (runCommandLine(cmdline))
 		{
-			if (combo->findText(cmdline) == -1)
-				combo->addItem(cmdline);
+			addToCombo(cmdline);
 			dialog.accept();
+		}
+		else
+		{
+			// The original removes the failed command from the combo and the
+			// dialog stays open for correction — the error box already spoke.
+			removeFromCombo(cmdline);
 		}
 	});
 	connect(saveButton, &QPushButton::clicked, &dialog, [this, &dialog, combo] {
@@ -4170,6 +4240,48 @@ void PreviewWindow::showRunDialog()
 		loadUserCommands();
 		rebuildRunMenu();
 		dialog.accept();
+	});
+	// IDC_BUTTON_FILE_BROWSER: pick the program with the desktop's own file
+	// dialog (KDE shows the real KFileWidget). Cancelling the picker leaves
+	// the typed command untouched; a picked path replaces the combo content,
+	// quoted when it contains a space — exactly the upstream rule.
+	connect(browse, &QPushButton::clicked, &dialog, [&dialog, combo, addToCombo] {
+		QFileDialog picker(&dialog, NppUiLanguage::attribute("Run", "title", QStringLiteral("Run...")));
+		picker.setFileMode(QFileDialog::ExistingFile);
+		picker.setObjectName(QStringLiteral("runFilePicker"));
+		if (picker.exec() != QDialog::Accepted || picker.selectedFiles().isEmpty())
+			return;
+		QString fn = picker.selectedFiles().constFirst();
+		if (fn.contains(u' '))
+			fn = u'"' + fn + u'"';
+		addToCombo(fn);
+	});
+	// IDC_BUTTON_VARIABLES: the upstream popup lists the 11 variables in the
+	// resource order; choosing one appends $(NAME) at the END of the command
+	// already typed — insertVariable of the original, not a cursor insert.
+	connect(variables, &QPushButton::clicked, &dialog, [variables, combo] {
+		static const char *entries[][2] = {
+			{"FULL_CURRENT_PATH", "Full path to active file"},
+			{"CURRENT_DIRECTORY", "Active file's directory"},
+			{"FILE_NAME", "Active file's name"},
+			{"NAME_PART", "File name without extension"},
+			{"EXT_PART", "File extension (with .)"},
+			{"CURRENT_WORD", "Selected word or word under caret"},
+			{"NPP_DIRECTORY", "notepad++.exe directory"},
+			{"NPP_FULL_FILE_PATH", "Full path of notepad++.exe"},
+			{"CURRENT_LINE", "Line number of caret"},
+			{"CURRENT_COLUMN", "Column number of caret"},
+			{"CURRENT_LINESTR", "Current line text"},
+		};
+		QMenu popup(variables);
+		popup.setObjectName(QStringLiteral("runVariablesMenu"));
+		for (const auto &entry : entries)
+		{
+			const QString variable = QString::fromLatin1(entry[0]);
+			popup.addAction(QString::fromLatin1(entry[0]) + u'\t' + QString::fromLatin1(entry[1]), variables,
+				[combo, variable] { combo->setCurrentText(combo->currentText() + QStringLiteral("$(") + variable + u')'); });
+		}
+		popup.exec(variables->mapToGlobal(QPoint(variables->width(), 0)));
 	});
 	combo->lineEdit()->selectAll();
 	dialog.exec();
@@ -7035,6 +7147,18 @@ void PreviewWindow::addTabMenu()
 		// trusted one and the user commands load. Like the original this is
 		// silent on success; the appearing menu entries are the visible result.
 		const QString path = QFileInfo(_preferences.fileName()).absolutePath() + QStringLiteral("/shortcuts.xml");
+		// When the file is open in an editor buffer with UNSAVED edits, what
+		// the user reviewed is not what this confirmation would bless: the
+		// buffer shows the edits, the disk carries different bytes. The
+		// mismatch is explained and nothing is confirmed — save or revert the
+		// buffer first so that reviewed and confirmed content are identical.
+		if (auto *review = findFile(QFileInfo(path).absoluteFilePath()); review && review->send(SCI_GETMODIFY))
+		{
+			activatePage(review);
+			QMessageBox::warning(this, NppUiLanguage::commandCaption(IDM_EXECUTE_VALIDATE_SHORTCUTSXML),
+				NppUiLanguage::port("run.validate-dirty"));
+			return;
+		}
 		QFile file(path);
 		if (!file.exists() || !file.open(QIODevice::ReadOnly))
 			return;

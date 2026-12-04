@@ -142,5 +142,7 @@
   "message/ShortcutsXmlTampered/title": "Security Warning",
   "message/ShortcutsXmlTampered/message": "The shortcuts.xml file appears to have been modified manually.\n\nFor security reasons, please review the opened shortcuts.xml. If the file content is OK, use \"Validate shortcuts.xml\" from the \"Run\" menu to confirm it.",
   "run.command-gone": "The command \"%1\" is no longer present in the confirmed shortcuts.xml. The menu will be refreshed.",
-  "run.command-gone-title": "Run"
+  "run.command-gone-title": "Run",
+  "run.validate-dirty": "The open shortcuts.xml buffer has unsaved changes, but \"Validate shortcuts.xml\" confirms the file content on disk — a different version would be confirmed silently. Save the buffer or revert it with File → Reload first, then validate again.",
+  "run.review-dirty": "The shown editor buffer also has unsaved changes of its own: what you see is not the disk content. Save or revert the buffer before validating, so that the reviewed and confirmed versions match."
 }

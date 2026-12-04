@@ -17,6 +17,7 @@ int main(int argc, char **argv)
 	if (!file)
 		return 3;
 	fprintf(file, "argc %d\n", argc);
+	fprintf(file, "argv0 %zu %s\n", strlen(argv[0]), argv[0]);
 	char cwd[4096];
 	if (getcwd(cwd, sizeof cwd))
 		fprintf(file, "cwd %zu %s\n", strlen(cwd), cwd);

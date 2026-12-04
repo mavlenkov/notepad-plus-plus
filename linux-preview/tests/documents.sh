@@ -308,14 +308,16 @@ if [[ $probe == run ]]; then
     c++ -std=c++17 -O2 -Wall -Wextra "$preview/tests/run-receiver.cpp" -o "probe bin/receiver"
     mkdir -p "документы probe"
     printf 'hello \xd0\xbc\xd0\xb8\xd1\x80 testword\n' > "документы probe/файл тест.txt"
+    printf 'multi\n' > "документы probe/архив тест.tar.GZ"
     export NPP_RUN_RECEIVER="$case_dir/probe bin/receiver" RECEIVER_OUT="$case_dir/receiver.out"
     export NPP_RUN_DOC="$case_dir/документы probe/файл тест.txt"
+    export NPP_RUN_DOC2="$case_dir/документы probe/архив тест.tar.GZ"
     for run in english russian; do
         rm -rf "runprof-$run" && mkdir -p "runprof-$run/notepad-plus-plus"
         for stage in main restart; do
             echo "run-harness: starting $run/$stage"
             timeout 90s "${probe_env[@]}" XDG_CONFIG_HOME="$case_dir/runprof-$run" NPP_UI_LANGUAGE="$run" \
-                PREVIEW_RUN_STAGE="$stage" "$preview/work/npp-linux-preview" -nosession "документы probe/файл тест.txt"
+                PREVIEW_RUN_STAGE="$stage" "$preview/work/npp-linux-preview" -nosession "документы probe/файл тест.txt" "документы probe/архив тест.tar.GZ"
             echo "run-harness: finished $run/$stage rc=$?"
         done
     done

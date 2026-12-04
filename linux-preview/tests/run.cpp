@@ -6,10 +6,15 @@
 #include <cstdio>
 #include <cstdlib>
 
+#include <algorithm>
+#include <functional>
+
 #include <QApplication>
 #include <QtXml/QDomDocument>
 #include <QComboBox>
 #include <QDialog>
+#include <QFileDialog>
+#include <QGroupBox>
 #include <QDialogButtonBox>
 #include <QFile>
 #include <QKeySequenceEdit>
@@ -131,6 +136,38 @@ QStringList readOutput()
 			const int space = line.indexOf(u' ', 4);
 			args.append(line.mid(space + 1));
 		}
+	return args;
+}
+
+// Length-exact variant: the receiver prepends the byte length of every
+// argument, so values carrying a trailing or inner line ending are still
+// parsed byte-perfectly. Record layout: "arg <len> " then exactly len raw
+// bytes then a terminating newline.
+QStringList readOutputExact()
+{
+	QFile file(outPath());
+	check(file.open(QIODevice::ReadOnly), "receiver output readable");
+	const QByteArray data = file.readAll();
+	QStringList args;
+	int pos = 0;
+	while (pos + 4 < data.size())
+	{
+		if (!data.mid(pos, 4).startsWith("arg "))
+		{
+			pos = data.indexOf('\n', pos) + 1;
+			if (pos <= 0)
+				break;
+			continue;
+		}
+		int cursor = pos + 4;
+		int len = 0;
+		while (cursor < data.size() && data[cursor] >= '0' && data[cursor] <= '9')
+			len = len * 10 + (data[cursor++] - '0');
+		++cursor; // the single space after the length
+		const QByteArray value = data.mid(cursor, len);
+		args.append(QString::fromUtf8(value));
+		pos = cursor + len + 1; // skip the record newline
+	}
 	return args;
 }
 
@@ -329,6 +366,500 @@ void expectRun(const QString &cmdline, const QStringList &expected, const char *
 	std::printf("PASS run %s\n", label);
 }
 
+
+QString triggerBlockedExecution(QAction *item);
+
+// Opens the Run dialog, hands it to the body inside its own exec loop and
+// leaves the body in charge of closing it. Same nested-modal pattern as the
+// save flow: the zero timer fires inside the dialog loop, never before it.
+void driveRunDialog(QMainWindow &window, const std::function<void(QDialog *)> &body)
+{
+	QTimer::singleShot(0, [&window, body] { body(runDialog()); });
+	command(window, IDM_EXECUTE);
+}
+
+void pumpEvents(int ms)
+{
+	for (int elapsed = 0; elapsed < ms; elapsed += 25)
+	{
+		QApplication::processEvents();
+		QThread::msleep(25);
+	}
+}
+
+// The upstream dialog layout: caption from <Run title>, the group label is
+// control 1903, the buttons are ids 1/1904/2 — all in the active language.
+void verifyDialogStructure(QMainWindow &window)
+{
+	const bool russian = qEnvironmentVariable("NPP_UI_LANGUAGE") == QLatin1String("russian");
+	bool *done = new bool(false);
+	driveRunDialog(window, [russian, done](QDialog *dialog) {
+		const QString title = dialog->windowTitle();
+		check(title == (russian ? QString::fromUtf8("Запуск...") : QLatin1String("Run...")),
+			qPrintable(QStringLiteral("dialog caption follows nativeLang Run — got '%1'").arg(title)));
+		auto *group = dialog->findChild<QGroupBox *>("runGroup");
+		check(group, "program group present");
+		const QString label = group->title();
+		check(label == (russian ? QString::fromUtf8("Введите параметры запуска программы") : QLatin1String("The Program to Run")),
+			qPrintable(QStringLiteral("group caption id 1903 — got '%1'").arg(label)));
+		const QString run = inside<QPushButton>(dialog, "runRun")->text();
+		const QString save = inside<QPushButton>(dialog, "runSave")->text();
+		const QString cancel = inside<QPushButton>(dialog, "runCancel")->text();
+		const QString wantRun = russian ? QString::fromUtf8("Запустить") : QLatin1String("Run");
+		const QString wantSave = russian ? QString::fromUtf8("Сохранить...") : QLatin1String("Save...");
+		const QString wantCancel = russian ? QString::fromUtf8("Отмена") : QLatin1String("Cancel");
+		check(run.contains(wantRun) && save.contains(wantSave) && cancel.contains(wantCancel),
+			qPrintable(QStringLiteral("button captions — got '%1' '%2' '%3'").arg(run, save, cancel)));
+		check(dialog->findChild<QPushButton *>("runBrowse") && dialog->findChild<QPushButton *>("runVariables"),
+			"file browser and variables buttons present");
+		std::printf("PASS run dialog structure and captions\n");
+		*done = true;
+		dialog->reject();
+	});
+	pumpEvents(400);
+	check(*done, "dialog structure verified");
+	delete done;
+}
+
+// insertVariable of the original: $(NAME) is appended at the END of the
+// command already typed — the popup lists the eleven variables in the
+// resource order.
+void verifyVariableInsertion(QMainWindow &window)
+{
+	bool *done = new bool(false);
+	QStringList *order = new QStringList;
+	driveRunDialog(window, [done, order](QDialog *dialog) {
+		inside<QComboBox>(dialog, "runCombo")->lineEdit()->setText(QStringLiteral("prefix "));
+		QTimer::singleShot(0, dialog, [dialog, done, order] {
+			for (int attempt = 0; attempt < 60; ++attempt)
+			{
+				QApplication::processEvents();
+				for (auto *widget : QApplication::topLevelWidgets())
+					if (auto *popup = qobject_cast<QMenu *>(widget))
+						if (popup->objectName() == QLatin1String("runVariablesMenu") && popup->isVisible())
+						{
+							for (auto *action : popup->actions())
+								order->append(action->text().section(u'\t', 0, 0));
+							popup->actions().first()->trigger();
+							popup->close();
+							*done = true;
+							return;
+						}
+				QThread::msleep(25);
+			}
+			qFatal("Run: variables popup shown");
+		});
+		inside<QPushButton>(dialog, "runVariables")->click();
+		const QString text = inside<QComboBox>(dialog, "runCombo")->currentText();
+		check(text == QLatin1String("prefix $(FULL_CURRENT_PATH)"),
+			qPrintable(QStringLiteral("variable appended at the end — got '%1'").arg(text)));
+		dialog->reject();
+	});
+	pumpEvents(600);
+	check(*done, "variables popup driven");
+	const QStringList expected{QStringLiteral("FULL_CURRENT_PATH"), QStringLiteral("CURRENT_DIRECTORY"),
+		QStringLiteral("FILE_NAME"), QStringLiteral("NAME_PART"), QStringLiteral("EXT_PART"),
+		QStringLiteral("CURRENT_WORD"), QStringLiteral("NPP_DIRECTORY"), QStringLiteral("NPP_FULL_FILE_PATH"),
+		QStringLiteral("CURRENT_LINE"), QStringLiteral("CURRENT_COLUMN"), QStringLiteral("CURRENT_LINESTR")};
+	check(*order == expected, qPrintable(QStringLiteral("eleven variables in the resource order — got %1").arg(order->join(u' '))));
+	delete order;
+	delete done;
+	std::printf("PASS run variable popup order and end-append insertion\n");
+}
+
+// IDC_BUTTON_FILE_BROWSER: cancel leaves the typed command untouched, a pick
+// replaces the combo content with the quoted-when-spaced path — and the
+// picked program actually runs.
+void verifyFilePicker(QMainWindow &window)
+{
+	const QString typed = QStringLiteral("typed-but-not-picked");
+	bool *done = new bool(false);
+	// Cancel first: nothing changes.
+	driveRunDialog(window, [typed, done](QDialog *dialog) {
+		inside<QComboBox>(dialog, "runCombo")->lineEdit()->setText(typed);
+		QTimer::singleShot(0, dialog, [done] {
+			for (int attempt = 0; attempt < 60; ++attempt)
+			{
+				QApplication::processEvents();
+				if (auto *picker = qobject_cast<QFileDialog *>(QApplication::activeModalWidget()))
+				{
+					picker->reject();
+					*done = true;
+					return;
+				}
+				QThread::msleep(25);
+			}
+			qFatal("Run: file picker shown for cancel");
+		});
+		inside<QPushButton>(dialog, "runBrowse")->click();
+		check(inside<QComboBox>(dialog, "runCombo")->currentText() == typed, "cancelled picker keeps the typed command");
+		std::printf("PASS run file picker cancel preserves input\n");
+		dialog->reject();
+	});
+	pumpEvents(500);
+	check(*done, "picker cancel driven");
+
+	// Pick the receiver binary: its path contains spaces, so the combo must
+	// hold it quoted — and running it then starts exactly that program.
+	*done = false;
+	clearOutput();
+	driveRunDialog(window, [done](QDialog *dialog) {
+		inside<QComboBox>(dialog, "runCombo")->lineEdit()->setText(QStringLiteral("will-be-replaced"));
+		QTimer::singleShot(0, dialog, [done] {
+			for (int attempt = 0; attempt < 80; ++attempt)
+			{
+				QApplication::processEvents();
+				if (auto *picker = qobject_cast<QFileDialog *>(QApplication::activeModalWidget()))
+				{
+					// What the user does: type the path into the file name
+					// field and confirm with Enter — the non-native dialog
+					// accepts the existing file directly. selectFile() cannot
+					// be trusted here: the populating directory model drops it.
+					if (auto *edit = picker->findChild<QLineEdit *>())
+					{
+						edit->setText(receiver());
+						QTest::keyClick(edit, Qt::Key_Return);
+					}
+					if (picker->result() == QDialog::Accepted)
+					{
+						*done = true;
+						return;
+					}
+				}
+				QThread::msleep(25);
+			}
+			qFatal("Run: file picker shown for pick");
+		});
+		inside<QPushButton>(dialog, "runBrowse")->click();
+		const QString picked = inside<QComboBox>(dialog, "runCombo")->currentText();
+		check(picked == u'"' + receiver() + u'"',
+			qPrintable(QStringLiteral("picked spaced path quoted — got '%1'").arg(picked)));
+		inside<QPushButton>(dialog, "runRun")->click();
+	});
+	check(waitOutput(), "picked program executed");
+	check(readOutput().isEmpty(), "picked program ran with no arguments");
+	std::printf("PASS run file picker pick replaces quoted and executes\n");
+	delete done;
+}
+
+// Session history of the original combo: the successful exact command is
+// stored once and offered again at the next F5, a repeat never duplicates
+// it, a failed start neither enters nor stays in the history and the dialog
+// remains open for correction.
+void verifyHistoryFlow(QMainWindow &window)
+{
+	const QString cmdline = u'"' + receiver() + QStringLiteral("\" historymark");
+	// First successful run stores it.
+	clearOutput();
+	driveRunDialog(window, [cmdline](QDialog *dialog) {
+		fillAndPress(dialog, cmdline, "runRun");
+	});
+	check(waitOutput(), "history run executed");
+	// Reopen: exactly one entry, present in the combo items.
+	int *count = new int(0);
+	bool *sorted = new bool(false);
+	driveRunDialog(window, [cmdline, count, sorted](QDialog *dialog) {
+		auto *combo = inside<QComboBox>(dialog, "runCombo");
+		for (int i = 0; i < combo->count(); ++i)
+			if (combo->itemText(i) == cmdline)
+				++*count;
+		QStringList items;
+		for (int i = 0; i < combo->count(); ++i)
+			items.append(combo->itemText(i));
+		QStringList sortedItems = items;
+		std::sort(sortedItems.begin(), sortedItems.end());
+		*sorted = items == sortedItems;
+		dialog->reject();
+	});
+	pumpEvents(300);
+	check(*count == 1, qPrintable(QStringLiteral("successful command once in history — got %1").arg(*count)));
+	check(*sorted, "combo sorted like the original CBS_SORT");
+	// Run it once more: still one entry.
+	clearOutput();
+	driveRunDialog(window, [cmdline](QDialog *dialog) {
+		auto *combo = inside<QComboBox>(dialog, "runCombo");
+		combo->lineEdit()->setText(cmdline);
+		inside<QPushButton>(dialog, "runRun")->click();
+	});
+	check(waitOutput(), "history repeat executed");
+	*count = 0;
+	driveRunDialog(window, [cmdline, count](QDialog *dialog) {
+		auto *combo = inside<QComboBox>(dialog, "runCombo");
+		for (int i = 0; i < combo->count(); ++i)
+			if (combo->itemText(i) == cmdline)
+				++*count;
+		dialog->reject();
+	});
+	pumpEvents(300);
+	check(*count == 1, "repeat never duplicates the entry");
+	// A failing command: error box, dialog stays open, nothing is stored.
+	const QString failing = QStringLiteral("/definitely/missing/program x");
+	bool *stayedOpen = new bool(false);
+	driveRunDialog(window, [failing, stayedOpen](QDialog *dialog) {
+		inside<QComboBox>(dialog, "runCombo")->lineEdit()->setText(failing);
+		QTimer::singleShot(200, dialog, [dialog, stayedOpen] {
+			closeMessageBox();
+			// The dialog is still here for correction — the original behavior.
+			*stayedOpen = !dialog->isHidden();
+			dialog->reject();
+		});
+		inside<QPushButton>(dialog, "runRun")->click();
+	});
+	pumpEvents(500);
+	check(*stayedOpen, "failed start leaves the dialog open");
+	delete stayedOpen;
+	bool *absent = new bool(false);
+	bool *present = new bool(false);
+	driveRunDialog(window, [cmdline, failing, absent, present](QDialog *dialog) {
+		auto *combo = inside<QComboBox>(dialog, "runCombo");
+		bool seenFail = false, seenGood = false;
+		for (int i = 0; i < combo->count(); ++i)
+		{
+			seenFail |= combo->itemText(i) == failing;
+			seenGood |= combo->itemText(i) == cmdline;
+		}
+		*absent = !seenFail;
+		*present = seenGood;
+		dialog->reject();
+	});
+	pumpEvents(300);
+	check(*absent, "failed command never pollutes the history");
+	check(*present, "successful command survives the failure");
+	delete absent;
+	delete present;
+	delete count;
+	delete sorted;
+	std::printf("PASS run history dedup persistence and failure hygiene\n");
+}
+
+
+// Zero-based Scintilla coordinates of the original: on the second line the
+// numbers are line 1 / column N — never shifted by one — and CURRENT_LINESTR
+// keeps the document's own line ending when the line has one.
+void verifyZeroBasedAndLinestr(QMainWindow &window)
+{
+	auto &edit = editor(window);
+	const QByteArray two = "alpha beta\nomega";
+	edit.send(SCI_SETTEXT, 0, reinterpret_cast<sptr_t>(two.constData()));
+	edit.send(SCI_SETSEL, 13, 13); // second line, column 2 — both zero-based
+	clearOutput();
+	QTimer::singleShot(0, [&window] {
+		fillAndPress(runDialog(), QStringLiteral("\"") + receiver() + QStringLiteral("\" ln$(CURRENT_LINE) cl$(CURRENT_COLUMN)"), "runRun");
+	});
+	command(window, IDM_EXECUTE);
+	check(waitOutput(), "second line output");
+	check(readOutput() == QStringList{QStringLiteral("ln1"), QStringLiteral("cl2")},
+		"second line reports zero-based line 1 column 2");
+	std::printf("PASS run zero-based coordinates on the second line\n");
+
+	edit.send(SCI_SETSEL, 2, 2); // first line, carries its \n
+	clearOutput();
+	QTimer::singleShot(0, [&window] {
+		fillAndPress(runDialog(), QStringLiteral("\"") + receiver() + QStringLiteral("\" \"$(CURRENT_LINESTR)\""), "runRun");
+	});
+	command(window, IDM_EXECUTE);
+	check(waitOutput(), "linestr output");
+	{
+		const QStringList exact = readOutputExact();
+		check(exact.size() == 1 && exact.first() == QLatin1String("alpha beta\n"),
+			qPrintable(QStringLiteral("linestr keeps the line ending — got [%1]").arg(exact.join(u'|'))));
+	}
+	std::printf("PASS run CURRENT_LINESTR keeps the line ending\n");
+
+	edit.send(SCI_SETSEL, 15, 15); // final line, no terminator in the document
+	clearOutput();
+	QTimer::singleShot(0, [&window] {
+		fillAndPress(runDialog(), QStringLiteral("\"") + receiver() + QStringLiteral("\" \"$(CURRENT_LINESTR)\""), "runRun");
+	});
+	command(window, IDM_EXECUTE);
+	check(waitOutput(), "linestr eof output");
+	check(readOutputExact() == QStringList{QStringLiteral("omega")}, "unterminated final line yields no ending");
+	std::printf("PASS run CURRENT_LINESTR without trailing newline\n");
+}
+
+// Path decoding details: several dots, a multi-letter extension in its
+// original case and spaces — NAME_PART drops only the last extension,
+// EXT_PART keeps the dot and the case.
+void verifyMultiDotPath(QMainWindow &window)
+{
+	const QString path2 = qEnvironmentVariable("NPP_RUN_DOC2");
+	check(!path2.isEmpty(), "second document path supplied");
+	auto *tabs = window.findChild<QTabWidget *>("mainDocumentTabs");
+	check(tabs && tabs->count() >= 2, "both fixture documents open");
+	tabs->setCurrentIndex(1);
+	QApplication::processEvents();
+	const QString name = path2.section(u'/', -1); // архив тест.tar.GZ
+	const QString base = name.left(name.lastIndexOf(u'.'));
+	const QString ext = QStringLiteral(".") + name.section(u'.', -1);
+	check(base == QString::fromUtf8("архив тест.tar") && ext == QLatin1String(".GZ"), "fixture shape sanity");
+	clearOutput();
+	QTimer::singleShot(0, [&window] {
+		fillAndPress(runDialog(), QStringLiteral("\"") + receiver() + QStringLiteral("\" \"$(FILE_NAME)\" \"$(NAME_PART)\" \"$(EXT_PART)\""), "runRun");
+	});
+	command(window, IDM_EXECUTE);
+	check(waitOutput(), "multidot output");
+	check(readOutput() == QStringList{name, base, ext},
+		"multi-dot spaced path: name part and case-preserved extension");
+	tabs->setCurrentIndex(0);
+	QApplication::processEvents();
+	std::printf("PASS run multi-dot path and extension case\n");
+}
+
+// The active view decides: the same document cloned into the second view
+// reports the caret position of the view the user is working in — switching
+// views switches the values.
+void verifySplitActiveView(QMainWindow &window)
+{
+	if (auto *tabs0 = window.findChild<QTabWidget *>("mainDocumentTabs"))
+	{
+		tabs0->setCurrentIndex(0);
+		QApplication::processEvents();
+	}
+	auto &edit = editor(window);
+	const QByteArray two = "zero\none\n";
+	edit.send(SCI_SETTEXT, 0, reinterpret_cast<sptr_t>(two.constData()));
+	command(window, IDM_VIEW_CLONE_TO_ANOTHER_VIEW);
+	pumpEvents(300);
+	auto *main = window.findChild<QTabWidget *>("mainDocumentTabs");
+	auto *sub = window.findChild<QTabWidget *>("subDocumentTabs");
+	check(main && sub && main->count() && sub->count(), "document cloned into both views");
+	auto *mainPage = static_cast<ScintillaEditBase *>(main->currentWidget());
+	auto *subPage = static_cast<ScintillaEditBase *>(sub->currentWidget());
+	// Independent carets of the clone: line 0 in one view, line 1 in the other.
+	mainPage->send(SCI_SETSEL, 1, 1);
+	subPage->send(SCI_SETSEL, 7, 7);
+	QStringList seen;
+	for (int round = 0; round < 2; ++round)
+	{
+		clearOutput();
+		QTimer::singleShot(0, [&window] {
+			fillAndPress(runDialog(), QStringLiteral("\"") + receiver() + QStringLiteral("\" ln$(CURRENT_LINE)"), "runRun");
+		});
+		command(window, IDM_EXECUTE);
+		check(waitOutput(), "split output");
+		const QStringList args = readOutput();
+		check(args.size() == 1, "split single value");
+		seen.append(args.first());
+		if (!round)
+			command(window, IDM_VIEW_SWITCHTO_OTHER_VIEW);
+		pumpEvents(200);
+	}
+	check(seen[0] != seen[1] && seen.contains(QLatin1String("ln0")) && seen.contains(QLatin1String("ln1")),
+		qPrintable(QStringLiteral("active view decides the values — got %1 then %2").arg(seen[0], seen[1])));
+	std::printf("PASS run split view active-area values\n");
+}
+
+// Validate must never silently confirm bytes the user is not actually
+// reviewing: with unsaved edits in the open shortcuts.xml buffer the
+// confirmation is refused with an explanation, the edit and its undo state
+// survive, and after restoring the reviewed content everything works again.
+void verifyExecutableNameAndDocumentState(QMainWindow &window)
+{
+	// The receiver must see its own real executable path in argv[0] — proof
+	// of direct execution with no shell reinterpretation — and a run must
+	// leave the modified open document and its undo history untouched.
+	auto &edit = editor(window);
+	const QByteArray base = "mutable document body\n";
+	edit.send(SCI_SETTEXT, 0, reinterpret_cast<sptr_t>(base.constData()));
+	edit.send(SCI_EMPTYUNDOBUFFER);
+	edit.send(SCI_APPENDTEXT, 4, reinterpret_cast<sptr_t>("tail"));
+	check(edit.send(SCI_CANUNDO), "document is dirty with undo before the run");
+	clearOutput();
+	QTimer::singleShot(0, [&window] {
+		fillAndPress(runDialog(), QStringLiteral("\"") + receiver() + QStringLiteral("\""), "runRun");
+	});
+	command(window, IDM_EXECUTE);
+	check(waitOutput(), "executable-name run produced output");
+	QString argv0;
+	{
+		QFile file(outPath());
+		check(file.open(QIODevice::ReadOnly), "receiver output readable");
+		for (const auto &line : QString::fromUtf8(file.readAll()).split(u'\n'))
+			if (line.startsWith(QLatin1String("argv0 ")))
+				argv0 = line.mid(line.indexOf(u' ', 6) + 1);
+	}
+	check(argv0 == receiver(), qPrintable(QStringLiteral("argv0 is the exact receiver path — got %1").arg(argv0)));
+	QByteArray body(int(edit.send(SCI_GETLENGTH)) + 1, 0);
+	edit.send(SCI_GETTEXT, body.size(), reinterpret_cast<sptr_t>(body.data()));
+	body.resize(int(strlen(body.constData())));
+	check(body == "mutable document body\ntail", "document content unchanged by the run");
+	check(edit.send(SCI_CANUNDO), "undo history intact after the run");
+	edit.send(SCI_UNDO);
+	body = QByteArray(int(edit.send(SCI_GETLENGTH)) + 1, 0);
+	edit.send(SCI_GETTEXT, body.size(), reinterpret_cast<sptr_t>(body.data()));
+	body.resize(int(strlen(body.constData())));
+	check(body == base, "undo still applies after the run");
+	edit.send(SCI_EMPTYUNDOBUFFER);
+	std::printf("PASS run executable argv0 and document/undo preservation\n");
+}
+
+void verifyDirtyValidation(QMainWindow &window)
+{
+	const QByteArray trustedBytes = shortcutsBytes();
+	check(!trustedBytes.isEmpty(), "trusted shortcuts.xml exists from the save tests");
+	// A foreign rewrite the user never confirmed, then the execution attempt
+	// opens the review tab.
+	QByteArray foreign = trustedBytes;
+	foreign.replace("savedargument", "tamperedarg");
+	writeShortcuts(foreign);
+	auto *item = namedAction(window, QStringLiteral("Probe Saved Cmd"));
+	check(item, "stale entry still listed");
+	const QString warning = triggerBlockedExecution(item);
+	check(warning.contains(QLatin1String("shortcuts.xml")), "blocked execution warning shown");
+	// The review tab is open. Put unsaved edits into the buffer — the user's
+	// own in-progress work, which must survive everything that follows.
+	auto *tabs = window.findChild<QTabWidget *>("mainDocumentTabs");
+	ScintillaEditBase *review = nullptr;
+	for (int i = 0; tabs && i < tabs->count(); ++i)
+	{
+		auto *page = static_cast<ScintillaEditBase *>(tabs->widget(i));
+		if (page->send(SCI_GETREADONLY) || tabs->tabToolTip(i).contains(QLatin1String("shortcuts.xml")))
+		{
+			review = page;
+			tabs->setCurrentIndex(i);
+			break;
+		}
+	}
+	check(review, "review tab open");
+	review->send(SCI_SETREADONLY, 0, 0); // it is the user's own buffer to edit
+	const QByteArray marker = " ";
+	review->send(SCI_APPENDTEXT, 1, reinterpret_cast<sptr_t>(marker.constData()));
+	QApplication::processEvents();
+	check(review->send(SCI_GETMODIFY), "buffer has unsaved edits");
+	// Validate now: refused with the explanation, nothing confirmed.
+	bool *refused = new bool(false);
+	QString *text = new QString;
+	QTimer::singleShot(0, [&window] {
+		if (auto *validate = menuAction(window, IDM_EXECUTE_VALIDATE_SHORTCUTSXML))
+			validate->trigger();
+	});
+	QTimer::singleShot(500, [refused, text] {
+		*text = closeMessageBox();
+		*refused = true;
+	});
+	for (int elapsed = 0; elapsed < 8000 && !*refused; elapsed += 50)
+	{
+		QApplication::processEvents();
+		QThread::msleep(50);
+	}
+	check(*refused, "validate refusal appeared");
+	const bool russian = qEnvironmentVariable("NPP_UI_LANGUAGE") == QLatin1String("russian");
+	check(text->contains(russian ? QString::fromUtf8("несохранённые правки") : QLatin1String("unsaved changes")),
+		qPrintable(QStringLiteral("refusal explains the unsaved buffer — got %1").arg(*text)));
+	// The edit and its undo survive; nothing was confirmed silently.
+	check(review->send(SCI_GETMODIFY), "unsaved edit preserved after the refusal");
+	check(review->send(SCI_CANUNDO), "undo state preserved after the refusal");
+	clearOutput();
+	const QString again = triggerBlockedExecution(item); // still blocked — the refusal confirmed nothing
+	check(again.contains(QLatin1String("shortcuts.xml")), "execution still blocked after the refusal");
+	check(!QFile::exists(outPath()), "refused validation confirmed nothing");
+	// Restore exactly the reviewed bytes: the ordinary path works again.
+	writeShortcuts(trustedBytes);
+	delete refused;
+	delete text;
+	std::printf("PASS run validate refuses dirty review buffer without silent mismatch\n");
+}
+
 void verifyMain(QMainWindow &window)
 {
 	// The Run menu carries the localized caption and the original entries.
@@ -338,7 +869,13 @@ void verifyMain(QMainWindow &window)
 	check(!execute->shortcut().isEmpty() && execute->shortcut() == QKeySequence(Qt::Key_F5), "F5 is the menu shortcut");
 	std::printf("PASS run menu entries and F5 shortcut\n");
 
-	// Document opened by the harness: path with spaces and Cyrillic.
+	// Document opened by the harness: path with spaces and Cyrillic. Two
+	// fixtures are on the command line — start from the first one.
+	if (auto *tabs0 = window.findChild<QTabWidget *>("mainDocumentTabs"))
+	{
+		tabs0->setCurrentIndex(0);
+		QApplication::processEvents();
+	}
 	auto &edit = editor(window);
 	QString docPath;
 	{
@@ -367,8 +904,8 @@ void verifyMain(QMainWindow &window)
 	check(waitOutput(), "editor variables output");
 	{
 		const QStringList env = readOutput();
-		check(env.size() == 3 && !env[0].isEmpty() && env[1] == QLatin1String("line1") && env[2] == QLatin1String("col1"),
-			"editor and installation variables expand");
+		check(env.size() == 3 && !env[0].isEmpty() && env[1] == QLatin1String("line0") && env[2] == QLatin1String("col0"),
+			"editor and installation variables expand zero-based like the original");
 		std::printf("PASS run editor variables\n");
 	}
 
@@ -508,6 +1045,16 @@ void verifyMain(QMainWindow &window)
 	args = readOutput();
 	check(args == QStringList{QStringLiteral("savedargument")}, "shortcut execution exact");
 	std::printf("PASS run saved command executes through Ctrl+Alt+T\n");
+
+	verifyDialogStructure(window);
+	verifyVariableInsertion(window);
+	verifyFilePicker(window);
+	verifyHistoryFlow(window);
+	verifyZeroBasedAndLinestr(window);
+	verifyMultiDotPath(window);
+	verifyExecutableNameAndDocumentState(window);
+	verifySplitActiveView(window);
+	verifyDirtyValidation(window);
 }
 
 void verifyRestart(QMainWindow &window)
@@ -611,16 +1158,23 @@ void verifyForeign(QMainWindow &window)
 	check(xml.contains(QLatin1String("customColour=")), "unknown attribute of the old command survives");
 	check(xml.contains(QLatin1String("Foreign Cmd")) && xml.contains(QLatin1String("Fresh Cmd")), "both commands present after the merge-save");
 	check(namedAction(window, QStringLiteral("Fresh Cmd")), "fresh command joins the menu");
-	for (auto *menu : window.findChildren<QMenu *>())
+	// The separator discipline of this feature is the RUN menu's own: repeated
+	// rebuilds must not stack separators there. Other menus carry their own
+	// static upstream separators (recent-files.cpp verifies the File menu) and
+	// are outside what a Run save may rearrange.
+	auto *validateEntry = menuAction(window, IDM_EXECUTE_VALIDATE_SHORTCUTSXML);
+	check(validateEntry, "validate entry present for the separator scan");
+	auto *runMenu = qobject_cast<QMenu *>(validateEntry->parent());
+	check(runMenu, "run menu found");
 	{
-		const auto actions = menu->actions();
+		const auto actions = runMenu->actions();
 		for (int i = 0; i + 1 < actions.size(); ++i)
 			if (actions[i]->isSeparator() && actions[i + 1]->isSeparator())
 			{
 				QStringList dump;
 				for (auto *a : actions)
 					dump.append(a->isSeparator() ? QStringLiteral("|") : a->text());
-				qFatal("Run: doubled separators in menu '%s': %s", qPrintable(menu->title()), qPrintable(dump.join(QLatin1String(" "))));
+				qFatal("Run: doubled separators in the Run menu: %s", qPrintable(dump.join(QLatin1String(" "))));
 			}
 	}
 	std::printf("PASS run merge-save preserves foreign content without menu decay\n");
