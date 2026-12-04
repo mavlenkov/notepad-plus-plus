@@ -26,6 +26,7 @@ c++ -std=c++17 -fPIC -Wall -Wextra "$preview/tests/file-rename.cpp" "@$work/qt-w
 c++ -std=c++17 -fPIC -pthread -Wall -Wextra "$preview/tests/find-file-paths.cpp" "@$work/qt-widgets.flags" -o "$work/find-file-path-tests"
 "$work/find-file-path-tests"
 python3 "$preview/tests/startup.py"
+python3 "$preview/tests/private-desktop-check.py"
 "$preview/tests/documents.sh"
 "$preview/tests/documents.sh" line-sort
 "$preview/tests/documents.sh" run

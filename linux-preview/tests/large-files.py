@@ -287,18 +287,19 @@ def x11_exercise(binary, big):
 
 
 def wayland(root, env, binary, big):
-    base = dict(env)
-    for n in ("DISPLAY", "XAUTHORITY", "QT_QPA_PLATFORM", "WAYLAND_DISPLAY",
-              "XDG_SESSION_ID", "XDG_SEAT", "SESSION_MANAGER", "DBUS_SESSION_BUS_ADDRESS",
-              "DBUS_STARTER_ADDRESS", "DBUS_STARTER_BUS_TYPE"):
-        base.pop(n, None)
-    runtime = Path(tempfile.mkdtemp(prefix="nppwl-", dir="/tmp"))
-    runtime.chmod(0o700)
+    # The compositor environment is initialized through the common contract:
+    # scrubbed of every inherited session pointer, private HOME and all XDG
+    # directories, private runtime — and one real private bus without service
+    # directories, because KWin talks to D-Bus and a dummy address would
+    # leave it probing the user session.
+    (root / "wl-desktop").mkdir(exist_ok=True)
+    base, runtime, bus = private_desktop.prepare(root / "wl-desktop", base=env)
     base.update(XDG_SESSION_TYPE="wayland", LIBGL_ALWAYS_SOFTWARE="1", QT_QUICK_BACKEND="software",
-                KWIN_COMPOSE="Q", GALLIUM_DRIVER="llvmpipe", NO_AT_BRIDGE="1",
-                XDG_RUNTIME_DIR=str(runtime))
+                KWIN_COMPOSE="Q", GALLIUM_DRIVER="llvmpipe", NO_AT_BRIDGE="1")
     base.pop("LD_PRELOAD", None)
     base.pop("LD_LIBRARY_PATH", None)
+    base.pop("DISPLAY", None)
+    base.pop("QT_QPA_PLATFORM", None)
     socket = private_desktop.unique_socket_name("npp-large-wl")
     probe_path = env["LD_LIBRARY_PATH"]
     probe_name = env["LD_PRELOAD"]
@@ -322,6 +323,8 @@ def wayland(root, env, binary, big):
             except subprocess.TimeoutExpired:
                 wm.kill()
                 wm.wait()
+            private_desktop.stop(bus)
+            shutil.rmtree(runtime, ignore_errors=True)
     print("PASS wayland: same large-file scenarios through the installed binary", flush=True)
 
 
@@ -339,7 +342,7 @@ def main():
         # Wayland round inside the same scratch but outside the X11 harness.
         with tempfile.TemporaryDirectory(prefix="large-wl-", dir=scratch) as temp_wl:
             wl_root = Path(temp_wl)
-            env = dict(os.environ)
+            env = private_desktop.scrubbed_env()
             env["LD_PRELOAD"] = "libsession-probe.so"
             # The probe lives in the sessions scratch temp dir, which is already gone;
             # compile our own copy here for the compositor round.

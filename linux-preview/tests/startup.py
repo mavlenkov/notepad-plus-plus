@@ -15,20 +15,13 @@ work = preview / "work"
 subprocess.run([preview / "run.sh", "--build-only"], check=True)
 with tempfile.TemporaryDirectory(dir=work) as directory:
     root = Path(directory)
-    env = dict(os.environ, NPP_UI_LANGUAGE="russian", QT_QPA_PLATFORM="xcb", QT_QPA_PLATFORMTHEME="generic",
-               XDG_CONFIG_HOME=directory, XDG_RUNTIME_DIR=directory, TMPDIR=directory,
-               DBUS_SESSION_BUS_ADDRESS="unix:path=" + directory + "/unused")
-    for var in ("WAYLAND_DISPLAY", "NPP_PREVIEW_SNAPSHOT", "XAUTHORITY", "SESSION_MANAGER",
-                "DBUS_STARTER_ADDRESS", "DBUS_STARTER_BUS_TYPE", "DISPLAY"):
-        env.pop(var, None)
-    with private_desktop.spawn(["Xvfb", "-displayfd", "1", "-screen", "0", "1280x800x24",
-                                "-nolisten", "tcp"], stdout=subprocess.PIPE, env=env) as server:
-        try:
-            raw = server.stdout.readline()
-            check_valid = private_desktop.valid_display_number(raw)
-            assert check_valid is not None, "private Xvfb did not yield a usable nonzero display"
-            env["DISPLAY"] = ":" + str(int(raw))
-            assert env["DISPLAY"] != os.environ.get("DISPLAY")
+    env, _runtime, bus = private_desktop.prepare(root)
+    env.update(NPP_UI_LANGUAGE="russian", QT_QPA_PLATFORM="xcb", QT_QPA_PLATFORMTHEME="generic")
+    server = None
+    try:
+        server, _number = private_desktop.start_xvfb(env, open(root / "xvfb.log", "w+b"))
+        assert env["DISPLAY"] != os.environ.get("DISPLAY")
+        if True:
 
             def verify(args, expected, switch="ctrl+Page_Up"):
                 with subprocess.Popen([preview / "run.sh", *args], cwd=root, env=env) as app:
@@ -65,5 +58,6 @@ with tempfile.TemporaryDirectory(dir=work) as directory:
             (root / "-openSession").write_text("literal filename")
             verify(["-nosession", "--", "-openSession"], [str(root / "-openSession")])
             print("PASS blank startup, demo, relative paths, Unicode, option-like filenames, duplicate tabs and -openSession")
-        finally:
-            server.terminate()
+    finally:
+        private_desktop.stop(server)
+        private_desktop.stop(bus)

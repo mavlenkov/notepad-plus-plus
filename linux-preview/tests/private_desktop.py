@@ -89,8 +89,12 @@ def private_profile(env, root):
     home = root / "home"
     for sub in ("", "xdg-config", "xdg-cache", "xdg-data", "xdg-state"):
         (home / sub).mkdir(parents=True, exist_ok=True)
-    runtime = root / "runtime"
-    runtime.mkdir(parents=True, exist_ok=True)
+    # The runtime dir holds unix sockets (the Wayland socket is bound inside
+    # it), and unix socket paths are limited to ~108 bytes — the Cyrillic
+    # project tree is far too long. A short unique /tmp directory, mode 0700,
+    # is just as private; the caller removes it in finally.
+    import tempfile
+    runtime = Path(tempfile.mkdtemp(prefix="npprt-", dir="/tmp"))
     runtime.chmod(0o700)
     env.update(HOME=str(home),
                XDG_CONFIG_HOME=str(home / "xdg-config"),
@@ -115,28 +119,49 @@ def valid_display_number(raw):
     return number.decode()
 
 
+def free_display_base():
+    """First apparently-free nonzero display number at/above a randomized
+    nonzero base. Only a hint: the authoritative allocation is Xvfb's own
+    atomic bind, but starting clear of obvious collisions saves retries."""
+    base = 64 + (os.getpid() + int(uuid.uuid4().hex[:4], 16)) % 8000
+    number = base
+    while Path("/tmp/.X11-unix/X" + str(number)).exists():
+        number += 1
+    return number
+
+
 def start_xvfb(env, log, binary="Xvfb"):
     """Start a private Xvfb and return (proc, display) with DISPLAY already
-    set in env. Raises on any startup failure — the caller's finally still
-    reaps the partial process. The display is proven: read from the server's
-    own displayfd, nonzero, and never inherited."""
-    proc = spawn(
-        [binary, "-displayfd", "1", "-screen", "0", "1280x800x24", "-nolisten", "tcp", "-noreset"],
-        stdout=subprocess.PIPE, stderr=log, env=env)
-    try:
-        ready = select.select([proc.stdout], [], [], 10)[0]
-        number = valid_display_number(proc.stdout.readline()) if ready else None
-        if number is None:
-            raise RuntimeError("private Xvfb did not yield a usable nonzero display")
-    except Exception:
-        stop(proc)
-        raise
-    display = ":" + number
-    if display in (":0", ":0.0") or display == env.get("DISPLAY"):
-        stop(proc)
-        raise RuntimeError("refusing foreign or zero X display target " + display)
-    env["DISPLAY"] = display
-    return proc, display
+    set in env. The display is assigned explicitly and never zero: on an
+    empty X namespace Xvfb's own scan would otherwise hand out :0 — the real
+    desktop on machines this project is developed on. Xvfb accepts an
+    explicit display together with -displayfd: it binds that number (or the
+    next free one above it, which is the collision protection between
+    concurrent harnesses) and reports the truth on the fd. The reported
+    number is validated nonzero before any client or WM is invoked. Raises
+    on any startup failure — the caller's finally still reaps the partial
+    process."""
+    errors = []
+    for _attempt in range(4):
+        candidate = str(free_display_base())
+        proc = spawn(
+            [binary, ":" + candidate, "-displayfd", "1", "-screen", "0", "1280x800x24",
+             "-nolisten", "tcp", "-noreset"],
+            stdout=subprocess.PIPE, stderr=log, env=env)
+        try:
+            ready = select.select([proc.stdout], [], [], 10)[0]
+            number = valid_display_number(proc.stdout.readline()) if ready else None
+            if number is None:
+                raise RuntimeError("no usable nonzero display on displayfd")
+            display = ":" + number
+            if display in (":0", ":0.0") or display == env.get("DISPLAY"):
+                raise RuntimeError("refusing foreign or zero X display target " + display)
+            env["DISPLAY"] = display
+            return proc, display
+        except Exception as exc:
+            errors.append(str(exc))
+            stop(proc)
+    raise RuntimeError("private Xvfb did not yield a usable nonzero display: " + "; ".join(errors))
 
 
 def start_bus(env, root):
@@ -157,20 +182,8 @@ def start_bus(env, root):
         "<auth>EXTERNAL</auth><policy context=\"default\">"
         "<allow send_destination=\"*\" eavesdrop=\"true\"/>"
         "<allow eavesdrop=\"true\"/><allow own=\"*\"/><allow receive_sender=\"*\"/></policy></busconfig>\n")
-    # Inside a desktop-boundary the mediated /usr/bin/dbus-daemon path is a
-    # validator which deliberately does not mediate bus creation — the
-    # boundary itself starts buses from the real binary it keeps at
-    # scope/real. Use exactly that binary when present; the plain name
-    # otherwise. Nothing is bypassed: the validation of compositor/display
-    # launches is unaffected and the socket stays unique per run.
-    daemon = "dbus-daemon"
-    scope = os.environ.get("NPP_DESKTOP_SCOPE")
-    if scope:
-        real = Path(scope) / "real" / "dbus-daemon"
-        if real.is_file():
-            daemon = str(real)
     proc = spawn(
-        [daemon, "--nofork", "--print-address=1", "--config-file=" + str(config)],
+        ["dbus-daemon", "--nofork", "--print-address=1", "--config-file=" + str(config)],
         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env)
     try:
         line = proc.stdout.readline().decode().strip() if select.select([proc.stdout], [], [], 10)[0] else ""
@@ -181,6 +194,28 @@ def start_bus(env, root):
         raise
     env["DBUS_SESSION_BUS_ADDRESS"] = line
     return proc, line
+
+
+def prepare(root, base=None, with_bus=True):
+    """The one initialization applied to the actually-executed test path
+    BEFORE any Xvfb/compositor/bus/editor process exists: a scrubbed
+    environment (no inherited display, bus or session pointers), private
+    HOME and all XDG directories inside `root`, a private runtime dir, and —
+    unless with_bus=False — one real private session bus without service
+    directories. Returns (env, runtime, bus-or-None); the caller stops the
+    bus in finally through stop()/stop_all() and removes the short private
+    runtime dir (shutil.rmtree(runtime)) — processes AND temporary sockets
+    must be gone on the normal path and on every error path. Editor
+    profiles may still
+    override the XDG homes per profile — the shared runtime dir and bus
+    address must survive that override, because they belong to the harness,
+    not to any single editor instance."""
+    env = scrubbed_env(base)
+    runtime = private_profile(env, root)
+    bus = None
+    if with_bus:
+        bus, _address = start_bus(env, root)
+    return env, runtime, bus
 
 
 def unique_socket_name(prefix):
@@ -269,6 +304,11 @@ def _cli():
     if mode == "xvfb":
         # Prints the validated nonzero display number on stdout, then waits.
         logpath = Path(sys.argv[2]) if len(sys.argv) > 2 else Path("/dev/null")
+        # The server itself — not only its future clients — runs inside the
+        # private profile: HOME and the XDG directories must never be the
+        # real desktop ones, whoever invoked the harness.
+        profile_root = logpath.resolve().parent if str(logpath) != "/dev/null" else Path.cwd()
+        private_profile(env, profile_root)
         with logpath.open("w+b") as log:
             display, _number = start_xvfb(env, log)
             sys.stdout.write(env["DISPLAY"][1:] + "\n")
@@ -278,6 +318,7 @@ def _cli():
     if mode == "bus":
         # Writes the unique private bus address into the given file, then waits.
         root = Path(sys.argv[2]) if len(sys.argv) > 2 else Path.cwd()
+        private_profile(env, root)
         bus, address = start_bus(env, root)
         target = Path(sys.argv[3]) if len(sys.argv) > 3 else root / "bus.address"
         target.write_text(address + "\n")

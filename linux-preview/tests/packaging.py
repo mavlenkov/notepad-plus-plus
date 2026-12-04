@@ -331,7 +331,6 @@ def x11_scenarios(root, env, probe, binary):
         ("packaging-pretty", "pretty.xml", PRETTY_SAMPLE),
     ):
         p = profile(root / ("x11-" + stage), base)
-        p.env.update(base)
         fixture = p.directory / fixture_name
         fixture.write_bytes(data)
         run_editor(binary, stage, p.directory, fixture_name, p.env)
@@ -342,7 +341,6 @@ def x11_scenarios(root, env, probe, binary):
     # --version honors the `--` separator: after it, even a file literally
     # called --version is a document, not the version flag.
     p = profile(root / "x11-version-separator", base)
-    p.env.update(base)
     (p.directory / "--version").write_bytes("одноимённый файл\n".encode())
     proc = subprocess.Popen([binary, "-nosession", "--", "--version"], cwd=p.directory,
                             env=p.env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
@@ -365,19 +363,18 @@ def x11_scenarios(root, env, probe, binary):
 
 
 def wayland_scenarios(root, env, probe, binary):
+    # The compositor environment descends from the prepared harness env:
+    # private HOME and all XDG directories, a short private runtime dir and
+    # the harness-private real bus all stay. What goes away is only what a
+    # Wayland compositor must not see: the X11 display and the probe
+    # preload (it intercepts file operations — inside KWin that is fatal).
     wl = dict(env)
-    for n in ("DISPLAY", "XAUTHORITY", "QT_QPA_PLATFORM", "WAYLAND_DISPLAY",
-              "XDG_SESSION_ID", "XDG_SEAT", "SESSION_MANAGER", "DBUS_SESSION_BUS_ADDRESS",
-              "DBUS_STARTER_ADDRESS", "DBUS_STARTER_BUS_TYPE"):
+    for n in ("DISPLAY", "XAUTHORITY", "QT_QPA_PLATFORM", "WAYLAND_DISPLAY"):
         wl.pop(n, None)
-    # Unix socket paths are limited to ~108 bytes; the Cyrillic project prefix
-    # is too long, so the compositor runtime dir lives in a short /tmp path.
-    runtime = Path(tempfile.mkdtemp(prefix="nppwl-", dir="/tmp"))
-    runtime.chmod(0o700)
+    runtime = Path(wl["XDG_RUNTIME_DIR"])
     # KWin itself must NOT inherit the probe: it intercepts file ops in the compositor.
     wl.update(XDG_SESSION_TYPE="wayland", LIBGL_ALWAYS_SOFTWARE="1", QT_QUICK_BACKEND="software",
-              KWIN_COMPOSE="Q", GALLIUM_DRIVER="llvmpipe", NO_AT_BRIDGE="1",
-              XDG_RUNTIME_DIR=str(runtime))
+              KWIN_COMPOSE="Q", GALLIUM_DRIVER="llvmpipe", NO_AT_BRIDGE="1")
     wl.pop("LD_PRELOAD", None)
     wl.pop("LD_LIBRARY_PATH", None)
     socket = private_desktop.unique_socket_name("npp-pkg-wl")
@@ -398,7 +395,7 @@ def wayland_scenarios(root, env, probe, binary):
                 ("wayland-pretty", "packaging-pretty", "pretty.xml", PRETTY_SAMPLE),
             ):
                 p = profile(root / dirname, wl)
-                p.env.update(wl, LD_PRELOAD=probe.name, LD_LIBRARY_PATH=str(root))
+                p.env.update(LD_PRELOAD=probe.name, LD_LIBRARY_PATH=str(root))
                 fixture = p.directory / fixture_name
                 fixture.write_bytes(data)
                 run_editor(binary, stage, p.directory, fixture_name, p.env)

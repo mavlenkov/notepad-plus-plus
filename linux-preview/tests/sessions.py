@@ -29,6 +29,8 @@ class Profile:
         directory.mkdir()
         for var in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME",
                     "XDG_RUNTIME_DIR", "TMPDIR", "HOME"):
+            if var == "XDG_RUNTIME_DIR" and var in base_env:
+                continue  # shared harness-private runtime: compositor sockets cannot live on the long profile path
             path = directory / var.lower()
             path.mkdir(mode=0o700)
             self.env[var] = str(path)
@@ -245,11 +247,13 @@ def main(exercise=exercise, probe_source=preview / "tests/sessions.cpp", scratch
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     with tempfile.TemporaryDirectory(prefix="sessions-", dir=scratch) as temp:
         root = Path(temp)
-        env = dict(os.environ, TMPDIR=temp, QT_QPA_PLATFORM="xcb", QT_QPA_PLATFORMTHEME="generic",
-                   XDG_CURRENT_DESKTOP="generic", DBUS_SESSION_BUS_ADDRESS="unix:path=" + temp + "/unused")
-        for var in ("DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "SESSION_MANAGER", "NPP_PREVIEW_SNAPSHOT",
-                    "DBUS_STARTER_ADDRESS", "DBUS_STARTER_BUS_TYPE", "LD_PRELOAD"):
-            env.pop(var, None)
+        # The common initialization happens before ANY display server, bus or
+        # editor exists: scrubbed environment, private HOME and all XDG
+        # directories, private runtime, one real private bus without service
+        # directories. Editor profiles still override their own XDG homes per
+        # profile; the bus address belongs to the harness and stays.
+        env, _runtime, bus = private_desktop.prepare(root)
+        env.update(QT_QPA_PLATFORM="xcb", QT_QPA_PLATFORMTHEME="generic", XDG_CURRENT_DESKTOP="generic")
         subprocess.run([preview / "run.sh", "--build-only"], env=env, check=True)
         scintilla = preview.parent / "scintilla"
         probe = root / "libsession-probe.so"
@@ -258,23 +262,17 @@ def main(exercise=exercise, probe_source=preview / "tests/sessions.cpp", scratch
                         "-I" + str(scintilla / "src"), "-I" + str(preview.parent / "PowerEditor/src"),
                         probe_source, "@" + str(work / "qt-widgets.flags"),
                         "-o", probe], env=env, check=True)
-        with (root / "xvfb.log").open("w+b") as log, private_desktop.spawn(
-            ["Xvfb", "-displayfd", "1", "-screen", "0", "1280x800x24", "-nolisten", "tcp", "-noreset"],
-            stdout=subprocess.PIPE, stderr=log, env=env,
-        ) as display:
-            try:
-                number = display.stdout.readline().strip() if select.select([display.stdout], [], [], 10)[0] else b""
-                if private_desktop.valid_display_number(number) is None:
-                    log.seek(0)
-                    raise RuntimeError("private Xvfb did not yield a usable nonzero display: " + log.read().decode(errors="replace"))
-                env["DISPLAY"] = ":" + number.decode()
-                # ld.so splits LD_PRELOAD on spaces. Search for the probe by name even in a checkout with spaces.
-                env["LD_PRELOAD"] = probe.name
-                env["LD_LIBRARY_PATH"] = str(root) + (":" + env["LD_LIBRARY_PATH"] if env.get("LD_LIBRARY_PATH") else "")
-                exercise(root, env)
-            finally:
-                display.terminate()
-                display.wait(timeout=8)
+        display = None
+        try:
+            with (root / "xvfb.log").open("w+b") as log:
+                display, _number = private_desktop.start_xvfb(env, log)
+            # ld.so splits LD_PRELOAD on spaces. Search for the probe by name even in a checkout with spaces.
+            env["LD_PRELOAD"] = probe.name
+            env["LD_LIBRARY_PATH"] = str(root) + (":" + env["LD_LIBRARY_PATH"] if env.get("LD_LIBRARY_PATH") else "")
+            exercise(root, env)
+        finally:
+            private_desktop.stop(display)
+            private_desktop.stop(bus)
 
 
 if __name__ == "__main__":

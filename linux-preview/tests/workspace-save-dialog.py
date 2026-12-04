@@ -85,13 +85,11 @@ def run_mode(mode, language, probe, root, base_env):
     shutil.copy2(probe, mode_root / probe.name)
     results = {}
     bus = None
-    with private_desktop.spawn(["Xvfb", "-displayfd", "1", "-screen", "0", "1280x800x24", "-nolisten", "tcp", "-noreset"],
-                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as server:
-        try:
-            assert select.select([server.stdout], [], [], 10)[0], "Xvfb did not start"
-            raw = server.stdout.readline().strip()
-            assert private_desktop.valid_display_number(raw) is not None, "no usable nonzero display from the private Xvfb"
-            display = ":" + raw.decode()
+    server, display = None, None
+    try:
+        log = open(mode_root / "xvfb.log", "w+b")
+        server, display = private_desktop.start_xvfb(dict(base_env), log)
+        if True:
             env = isolated_env(mode_root, base_env, display, mode, language)
             if mode == "kde":
                 # A private bus owned by this harness — never dbus-run-session,
@@ -130,12 +128,12 @@ def run_mode(mode, language, probe, root, base_env):
                     fields = dict(item.split("=", 1) for item in line.split()[1:])
                     name = fields.pop("scenario")
                     results[name] = {key: int(value) for key, value in fields.items()}
-        finally:
-            server.terminate()
-            if bus is not None:
-                private_desktop.stop(bus)
-            subprocess.run(["fusermount3", "-u", str(mode_root / "runtime/doc")],
-                           check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    finally:
+        if bus is not None:
+            private_desktop.stop(bus)
+        private_desktop.stop(server)
+        subprocess.run(["fusermount3", "-u", str(mode_root / "runtime/doc")],
+                       check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     assert "ALL-DONE" in output, f"probe did not finish in {mode}: {output[-1500:]}"
     return results
 
@@ -149,22 +147,28 @@ def check_results(mode, results):
 
 
 def exercise():
-    env = dict(os.environ)
-    for var in ("DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "SESSION_MANAGER", "LD_PRELOAD"):
-        env.pop(var, None)
-    subprocess.run([preview / "run.sh", "--build-only"], env=env, check=True)
+    subprocess.run([preview / "run.sh", "--build-only"], check=True)
     with tempfile.TemporaryDirectory(prefix="workspace-save-", dir=work, ignore_cleanup_errors=True) as temp:
         root = Path(temp)
+        # One prepared harness environment before the first Xvfb exists:
+        # scrubbed session pointers, private HOME/XDG/runtime, one real
+        # private bus. The X server, the compositor-facing KDE theme and the
+        # probes all descend from it — nothing inherits the user session.
+        env, runtime, harness_bus = private_desktop.prepare(root)
         probe = compile_probe(root, env)
-        for mode in ("kde", "qt"):
-            if mode == "kde" and not kde_theme_available():
-                print("SKIP kde: KDEPlasmaPlatformTheme plugin is not installed", flush=True)
-                continue
-            for language in ("english", "russian"):
-                results = run_mode(mode, language, probe, root, env)
-                check_results(mode, results)
-                print(f"PASS {mode}/{language}: exactly one confirmation with explicit Overwrite/Cancel captions "
-                      "for the final path, Cancel preserves bytes, Overwrite writes valid XML", flush=True)
+        try:
+            for mode in ("kde", "qt"):
+                if mode == "kde" and not kde_theme_available():
+                    print("SKIP kde: KDEPlasmaPlatformTheme plugin is not installed", flush=True)
+                    continue
+                for language in ("english", "russian"):
+                    results = run_mode(mode, language, probe, root, env)
+                    check_results(mode, results)
+                    print(f"PASS {mode}/{language}: exactly one confirmation with explicit Overwrite/Cancel captions "
+                          "for the final path, Cancel preserves bytes, Overwrite writes valid XML", flush=True)
+        finally:
+            private_desktop.stop(harness_bus)
+            shutil.rmtree(runtime, ignore_errors=True)
 
 
 if __name__ == "__main__":

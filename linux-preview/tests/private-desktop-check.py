@@ -15,6 +15,7 @@ Proves, with real servers and deliberately hostile input:
    after the harness is SIGKILLed (parent-death binding) no process
    carrying the run marker survives.
 """
+import hashlib
 import os
 from pathlib import Path
 import shutil
@@ -68,6 +69,7 @@ def lifecycle(root, tag):
                 raise RuntimeError("deliberate mid-scenario failure")
             finally:
                 reaped, total = pd.stop_all(procs)
+                shutil.rmtree(runtime, ignore_errors=True)
             check(f"{tag}: children reaped despite the exception", reaped == total, f"{reaped}/{total}")
     except RuntimeError as exc:
         if "deliberate" not in str(exc):
@@ -138,6 +140,66 @@ def main():
     # 5. Wayland socket uniqueness is structural.
     first_sock, second_sock = pd.unique_socket_name("wl"), pd.unique_socket_name("wl")
     check("wayland socket names unique per run", first_sock != second_sock)
+
+    # 6. Hostile synthetic session as input to a REAL entry point: decoy
+    # HOME with canary KDE configs, decoy XDG dirs, DISPLAY=:0, foreign bus
+    # and starter variables — the exact shape of the incident environment.
+    # startup.py is the fastest real harness: it must ignore every decoy,
+    # run its own server, and leave both the decoys and the process table
+    # exactly as they were.
+    decoy = scratch / "decoy"
+    canaries = {}
+    for rel in ("home/.config/kwinrc", "home/.config/kwinoutputconfig.json",
+                "home/.config/kglobalshortcutsrc", "home/.cache/seed",
+                "config/plasma-org.kde.plasma.desktop-appletsrc"):
+        target = decoy / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(("canary " + rel + "\n").encode() * 4)
+        canaries[rel] = hashlib.sha256(target.read_bytes()).hexdigest()
+    decoy_runtime = decoy / "runtime"
+    decoy_runtime.mkdir(parents=True)
+    (decoy_runtime / "bus").write_bytes(b"not a socket")
+    hostile_input = dict(os.environ)
+    hostile_input.update(
+        HOME=str(decoy / "home"),
+        XDG_CONFIG_HOME=str(decoy / "config"), XDG_CACHE_HOME=str(decoy / "home/.cache"),
+        XDG_DATA_HOME=str(decoy / "data"), XDG_STATE_HOME=str(decoy / "state"),
+        XDG_RUNTIME_DIR=str(decoy_runtime),
+        DISPLAY=":0", XAUTHORITY=str(decoy / "xauth"), WAYLAND_DISPLAY="wayland-0",
+        DBUS_SESSION_BUS_ADDRESS="unix:path=" + str(decoy_runtime / "bus"),
+        DBUS_STARTER_ADDRESS="unix:path=" + str(decoy_runtime / "bus"),
+        DBUS_STARTER_BUS_TYPE="session", SESSION_MANAGER="foreign/ice",
+        QT_QPA_PLATFORM="xcb", QT_QPA_PLATFORMTHEME="kde")
+    entry = Path(__file__).resolve().parent / "startup.py"
+    control = subprocess.Popen([sys.executable, "-B", str(entry)],
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                               env=hostile_input)
+    try:
+        out, _ = control.communicate(timeout=420)
+    except subprocess.TimeoutExpired:
+        control.kill()
+        out, _ = control.communicate()
+    text = out.decode(errors="replace")
+    check("real entry point passes under a hostile session environment",
+          control.returncode == 0 and "PASS" in text,
+          (text.strip().splitlines() or ["no output"])[-1][:110])
+    broken = [rel for rel, digest in canaries.items()
+              if not (decoy / rel).exists() or hashlib.sha256((decoy / rel).read_bytes()).hexdigest() != digest]
+    check("decoy home profile and configs byte-identical afterwards", not broken, str(broken))
+    grown = [p for p in decoy.rglob("*") if p.is_file() and str(p.relative_to(decoy)) not in canaries
+             and p.name != "bus"]
+    check("no writes anywhere inside the decoy profile", not grown, str(grown[:3]))
+    check("decoy bus placeholder untouched", (decoy_runtime / "bus").read_bytes() == b"not a socket")
+    stray = []
+    for entry_proc in Path("/proc").iterdir():
+        if not entry_proc.name.isdecimal():
+            continue
+        try:
+            if entry_proc.stat().st_uid == os.getuid() and b"NPP_PRIVATE_DESKTOP_RUN" in (entry_proc / "environ").read_bytes():
+                stray.append(int(entry_proc.name))
+        except (FileNotFoundError, PermissionError, ProcessLookupError):
+            pass
+    check("no marked test processes survive the real entry point", not stray, str(stray[:4]))
 
     shutil.rmtree(scratch, ignore_errors=True)
     if failures:

@@ -775,19 +775,31 @@ def scenario_x11(root, env, probe, pinbin):
             time.sleep(1.0)  # past the 1000ms pass, inside the pre-1800ms window
             fx, fy, fw, fh = mv_normal["frame"]
             tx, ty = fx + 94, fy + 62
-            subprocess.run(["xdotool", "mousemove", str(int(fx + fw * 0.4)), str(fy + 12),
-                            "mousedown", "1",
-                            "mousemove", str(int(fx + fw * 0.4 + 30)), str(fy + 12 + 20),
-                            "mousemove", str(int(tx + fw * 0.4)), str(ty + 12),
-                            "mouseup", "1"],
-                           env=env, capture_output=True, timeout=8)
-            drag_deadline = time.monotonic() + 5
-            while time.monotonic() < drag_deadline:
-                rect = frame_rect_x11(env, editor.pid)
-                if rect and abs(rect["frame"][0] - tx) <= 4 and abs(rect["frame"][1] - ty) <= 4:
-                    mv_dragged = rect
+            # The drag is synthesized physical input: under heavy parallel
+            # load individual motion events can be processed late or dropped,
+            # so a drag that did not land is retried a bounded number of
+            # times. The verification itself (the frame must reach the drop
+            # point and stay there) is unchanged — the retry only makes the
+            # stimulus reliable, never the assertion weaker.
+            for _attempt in range(3):
+                cur = frame_rect_x11(env, editor.pid)
+                if cur:
+                    fx, fy, fw, fh = cur["frame"]
+                subprocess.run(["xdotool", "mousemove", str(int(fx + fw * 0.4)), str(fy + 12),
+                                "mousedown", "1",
+                                "mousemove", str(int(fx + fw * 0.4 + 30)), str(fy + 12 + 20),
+                                "mousemove", str(int(tx + fw * 0.4)), str(ty + 12),
+                                "mouseup", "1"],
+                               env=env, capture_output=True, timeout=8)
+                drag_deadline = time.monotonic() + 5
+                while time.monotonic() < drag_deadline:
+                    rect = frame_rect_x11(env, editor.pid)
+                    if rect and abs(rect["frame"][0] - tx) <= 4 and abs(rect["frame"][1] - ty) <= 4:
+                        mv_dragged = rect
+                        break
+                    time.sleep(0.25)
+                if mv_dragged:
                     break
-                time.sleep(0.25)
         if mv_dragged:
             # Past every deferred pass of the original series (1800ms after
             # the restore) plus margin: nothing may move the window any more.
@@ -1303,6 +1315,10 @@ def scenario_wayland(root, env, probe):
         # the entry — the harness only confirms the real compositor state.
         maximized = False
         if normal:
+            # Release the probe's own client-side maximization only now that
+            # the normal rect is measured — the ordering race otherwise lets
+            # the first observation already be the maximized frame.
+            (root / "ack-normal-maxrestore").write_text("measured")
             max_deadline = time.monotonic() + 8
             while time.monotonic() < max_deadline:
                 line = poll("maxrestore", editor.pid) or ""
@@ -1707,9 +1723,13 @@ def main():
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     with tempfile.TemporaryDirectory(prefix="vmcomp-", dir=scratch) as temp:
         root = Path(temp)
-        env = private_desktop.scrubbed_env()
-        env.update(TMPDIR=temp, QT_QPA_PLATFORMTHEME="generic",
-                   DBUS_SESSION_BUS_ADDRESS="unix:path=" + temp + "/unused")
+        # The whole test lives in the common prepared environment: private
+        # HOME and all XDG directories before any compositor exists (the
+        # compositor must never read the user's kwinrc or outputs config),
+        # private runtime, scrubbed session pointers. Each scenario starts
+        # and reaps its own real private bus on top.
+        env, runtime, harness_bus = private_desktop.prepare(root, with_bus=False)
+        env.update(QT_QPA_PLATFORMTHEME="generic")
         subprocess.run([preview / "run.sh", "--build-only"], env=env, check=True)
         scintilla = preview.parent / "scintilla"
         probe = root / "libvm-probe.so"
@@ -1721,9 +1741,14 @@ def main():
         pinbin = root / "vm-x11-pin"
         subprocess.run(["c++", "-std=c++17", "-O2", "-o", str(pinbin),
                         str(preview / "tests/vm-x11-pin.c"), "-lxcb"], env=env, check=True)
-        scenario_x11(root, env, probe, pinbin)
-        scenario_wayland(root, env, probe)
-        scenario_wayland_nested(root, env, probe)
+        try:
+            scenario_x11(root, env, probe, pinbin)
+            scenario_wayland(root, env, probe)
+            scenario_wayland_nested(root, env, probe)
+        finally:
+            private_desktop.stop(harness_bus)
+            import shutil as _shutil
+            _shutil.rmtree(runtime, ignore_errors=True)
     if failures:
         print("FAIL view-modes-compositor:", failures, flush=True)
         return 1

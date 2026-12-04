@@ -340,9 +340,29 @@ void run()
 					// same maximized the user's titlebar double click produces,
 					// and the client side of Qt is guaranteed to know it — a
 					// scripting-driven maximize in the headless compositor does
-					// not carry that guarantee.
-					window->showMaximized();
-					std::printf("STAGE maxrestore SELFMAX state=%d\n", int(window->windowState()));
+					// not carry that guarantee. The maximize must wait for the
+					// driver to measure the NORMAL geometry first — otherwise
+					// the first observation can already be the maximized frame
+					// and the harness mis-records it as the normal rect (the
+					// width comparison can never hold afterwards). The gate
+					// file is dropped by the driver once the measurement is in.
+					const QString normalGate = QString::fromUtf8(qgetenv("PREVIEW_VM_ROOT")) + "/ack-normal-maxrestore";
+					auto *maxGate = new QTimer(window);
+					maxGate->setInterval(120);
+					auto *maxElapsed = new int(0);
+					QObject::connect(maxGate, &QTimer::timeout, window, [maxGate, normalGate, maxElapsed, window]() {
+						*maxElapsed += 120;
+						const bool go = QFile::exists(normalGate) || *maxElapsed >= 12000;
+						if (!go)
+							return;
+						maxGate->stop();
+						maxGate->deleteLater();
+						delete maxElapsed;
+						window->showMaximized();
+						std::printf("STAGE maxrestore SELFMAX state=%d\n", int(window->windowState()));
+						std::fflush(stdout);
+					});
+					maxGate->start();
 				}
 				std::printf("STAGE maxrestore READY\n");
 				std::fflush(stdout);

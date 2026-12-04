@@ -100,24 +100,16 @@ def main():
         assert query_installed() is None, "baseline still present after the private erase"
         print(f"baseline {baseline} removed inside the private layer only", flush=True)
 
-    env = dict(os.environ)
-    for var in ("DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "SESSION_MANAGER",
-                "DBUS_STARTER_ADDRESS", "DBUS_STARTER_BUS_TYPE", "LD_PRELOAD"):
-        env.pop(var, None)
+    # The same common initialization as every other harness: scrubbed
+    # environment, private HOME/XDG/runtime, real private bus — established
+    # before the first Xvfb process exists.
+    env, runtime, bus = private_desktop.prepare(scratch)
     env["QT_QPA_PLATFORM"] = "xcb"
-    env["DBUS_SESSION_BUS_ADDRESS"] = "unix:path=" + str(scratch / "xvfb-unused")
 
-    # Private Xvfb exactly like the session suite does.
     xvfb_log = open(scratch / "xvfb.log", "w+b")
-    display = private_desktop.spawn(
-        ["Xvfb", "-displayfd", "1", "-screen", "0", "1280x800x24", "-nolisten", "tcp", "-noreset"],
-        stdout=subprocess.PIPE, stderr=xvfb_log, env=env)
+    display = None
     try:
-        number = display.stdout.readline().strip() if select.select([display.stdout], [], [], 10)[0] else b""
-        if private_desktop.valid_display_number(number) is None:
-            xvfb_log.seek(0)
-            raise RuntimeError("private Xvfb did not yield a usable nonzero display: " + xvfb_log.read().decode(errors="replace"))
-        env["DISPLAY"] = ":" + number.decode()
+        display, _number = private_desktop.start_xvfb(env, xvfb_log)
         env["LD_PRELOAD"] = "librpm-probe.so"
         env["LD_LIBRARY_PATH"] = str(scratch / "probe")
 
@@ -224,8 +216,10 @@ def main():
                 print(f"NOTE baseline {baseline} matches neither rpm of the pair — "
                       "the throwaway layer finishes clean", flush=True)
     finally:
-        display.terminate()
-        display.wait(timeout=8)
+        private_desktop.stop(display)
+        private_desktop.stop(bus)
+        import shutil
+        shutil.rmtree(runtime, ignore_errors=True)
     print("PASS rpm-package: install, dependency-checked upgrade with profile/draft "
           "survival and precise erase in a private namespace", flush=True)
 
@@ -318,7 +312,7 @@ def run_namespace(old_rpm, new_rpm, scratch):
     # itself lives — home directory or a space/cyrillic-named /tmp clone.
     pylib = scratch / "pylib"
     pylib.mkdir()
-    for module in ("sessions.py", "upgrade.py", "packaging.py"):
+    for module in ("sessions.py", "upgrade.py", "packaging.py", "private_desktop.py"):
         shutil.copy2(preview / "tests" / module, pylib / module)
     # Directories the package writes into, symlink-merged per the comment above.
     # /usr/share is merged once with every write chain recreated as real dirs.
