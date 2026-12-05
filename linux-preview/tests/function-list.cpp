@@ -77,13 +77,23 @@ ScintillaEditBase *editor(QTabWidget &tabs)
 	return qobject_cast<ScintillaEditBase *>(tabs.currentWidget());
 }
 
-QString editorText(ScintillaEditBase &page)
+QByteArray editorBytes(ScintillaEditBase &page)
 {
 	const auto length = page.send(SCI_GETLENGTH);
 	QByteArray bytes(static_cast<int>(length) + 1, '\0');
 	page.send(SCI_GETTEXT, length + 1, reinterpret_cast<sptr_t>(bytes.data()));
 	bytes.chop(1);
-	return QString::fromUtf8(bytes);
+	return bytes;
+}
+
+QString editorText(ScintillaEditBase &page)
+{
+	return QString::fromUtf8(editorBytes(page));
+}
+
+sptr_t bytePositionOf(ScintillaEditBase &page, const QByteArray &needle)
+{
+	return editorBytes(page).indexOf(needle);
 }
 
 int lineOf(ScintillaEditBase &page, const QString &needle, int fromLine = 0)
@@ -124,6 +134,48 @@ QJsonObject treeShape(QTreeWidget &tree)
 	result.insert(QStringLiteral("leaves"), leaves);
 	result.insert(QStringLiteral("nodes"), nodes);
 	return result;
+}
+
+// Canonical comparison shape of the upstream unitTest.ps1 harness: CRLF
+// inside captured texts becomes LF, empty arrays drop their keys, and the
+// node array is ordered by name because export order and visible position
+// order legitimately differ when the parse order is not the document order
+// (perl packages). Leaf order stays strict.
+QJsonObject normalizedTreeShape(QJsonObject object)
+{
+	auto cleanText = [](QString text) {
+		text.replace(QStringLiteral("\r\n"), QStringLiteral("\n"));
+		return text;
+	};
+	auto cleanLeaves = [&](QJsonArray leaves) {
+		QJsonArray out;
+		for (const auto &leaf : leaves)
+			out.append(cleanText(leaf.toString()));
+		return out;
+	};
+	object.insert(QStringLiteral("leaves"), cleanLeaves(object.value(QStringLiteral("leaves")).toArray()));
+	QJsonArray nodes = object.value(QStringLiteral("nodes")).toArray();
+	for (int i = 0; i < nodes.size(); ++i)
+	{
+		auto node = nodes[i].toObject();
+		node.insert(QStringLiteral("leaves"), cleanLeaves(node.value(QStringLiteral("leaves")).toArray()));
+		node.insert(QStringLiteral("name"), cleanText(node.value(QStringLiteral("name")).toString()));
+		nodes[i] = node;
+	}
+	std::vector<QJsonObject> ordered;
+	for (const auto &node : nodes)
+		ordered.push_back(node.toObject());
+	std::sort(ordered.begin(), ordered.end(), [](const QJsonObject &a, const QJsonObject &b) {
+		return a.value(QStringLiteral("name")).toString() < b.value(QStringLiteral("name")).toString();
+	});
+	QJsonArray normalizedNodes;
+	for (const auto &node : ordered)
+		normalizedNodes.append(node);
+	object.insert(QStringLiteral("nodes"), normalizedNodes);
+	for (const auto &key : {QStringLiteral("nodes"), QStringLiteral("leaves")})
+		if (object.value(key).toArray().isEmpty())
+			object.remove(key);
+	return object;
 }
 
 QStringList flatTexts(QTreeWidget &tree)
@@ -217,56 +269,35 @@ void exercise(QMainWindow &window)
 		QFile file(expectedPath);
 		check(file.open(QIODevice::ReadOnly), "expected result file opens");
 		auto expected = QJsonDocument::fromJson(file.readAll()).object();
-		// The upstream serializer emits the nodes/leaves keys only when they
-		// have entries; compare canonical shapes without empty arrays.
-		// Normalization of the upstream unitTest.ps1 harness: CRLF inside the
-		// captured texts turns into LF on both sides, empty arrays drop their
-		// keys, and the node ARRAY order is normalized by name — the expected
-		// files are export-order while the fresh visible tree is position
-		// order, which legitimately differ when the parse order is not the
-		// document order (perl packages). Leaf order stays strict.
-		auto normalized = [](QJsonObject object) {
-			auto cleanText = [](QString text) {
-				text.replace(QStringLiteral("\r\n"), QStringLiteral("\n"));
-				return text;
-			};
-			auto cleanLeaves = [&](QJsonArray leaves) {
-				QJsonArray out;
-				for (const auto &leaf : leaves)
-					out.append(cleanText(leaf.toString()));
-				return out;
-			};
-			object.insert(QStringLiteral("leaves"), cleanLeaves(object.value(QStringLiteral("leaves")).toArray()));
-			QJsonArray nodes = object.value(QStringLiteral("nodes")).toArray();
-			for (int i = 0; i < nodes.size(); ++i)
-			{
-				auto node = nodes[i].toObject();
-				node.insert(QStringLiteral("leaves"), cleanLeaves(node.value(QStringLiteral("leaves")).toArray()));
-				node.insert(QStringLiteral("name"), cleanText(node.value(QStringLiteral("name")).toString()));
-				nodes[i] = node;
-			}
-			// order the node array by name on both sides
-			std::vector<QJsonObject> ordered;
-			for (const auto &node : nodes)
-				ordered.push_back(node.toObject());
-			std::sort(ordered.begin(), ordered.end(), [](const QJsonObject &a, const QJsonObject &b) {
-				return a.value(QStringLiteral("name")).toString() < b.value(QStringLiteral("name")).toString();
-			});
-			QJsonArray normalizedNodes;
-			for (const auto &node : ordered)
-				normalizedNodes.append(node);
-			object.insert(QStringLiteral("nodes"), normalizedNodes);
-			for (const auto &key : {QStringLiteral("nodes"), QStringLiteral("leaves")})
-				if (object.value(key).toArray().isEmpty())
-					object.remove(key);
-			return object;
-		};
-		if (normalized(shape) != normalized(expected))
+		if (normalizedTreeShape(shape) != normalizedTreeShape(expected))
 			qFatal("Function List coverage mismatch\nactual:   %s\nexpected: %s",
-				QJsonDocument(normalized(shape)).toJson(QJsonDocument::Compact).constData(),
-				QJsonDocument(normalized(expected)).toJson(QJsonDocument::Compact).constData());
+				QJsonDocument(normalizedTreeShape(shape)).toJson(QJsonDocument::Compact).constData(),
+				QJsonDocument(normalizedTreeShape(expected)).toJson(QJsonDocument::Compact).constData());
 		check(window.close(), "close after coverage");
 		std::printf("PASS coverage %s\n", qgetenv("PREVIEW_FL_LANG_NAME").constData());
+		return;
+	}
+
+	if (stage == "cli-javascript")
+	{
+		// The language arrived through the real process command line (-ljavascript)
+		// or through extension detection for the adjacent .js file — no menu action
+		// or direct parser call is involved in this regression.
+		run(toggle);
+		settle(180);
+		auto p = panel(window);
+		check(p.dock.isVisible(), "panel visible for the command-line language route");
+		const auto shape = treeShape(p.tree);
+		const QString expectedPath = QString::fromUtf8(qgetenv("PREVIEW_FL_EXPECTED"));
+		QFile file(expectedPath);
+		check(file.open(QIODevice::ReadOnly), "expected javascript result file opens");
+		const auto expected = QJsonDocument::fromJson(file.readAll()).object();
+		if (normalizedTreeShape(shape) != normalizedTreeShape(expected))
+			qFatal("Function List command-line javascript mismatch\nactual:   %s\nexpected: %s",
+				QJsonDocument(normalizedTreeShape(shape)).toJson(QJsonDocument::Compact).constData(),
+				QJsonDocument(normalizedTreeShape(expected)).toJson(QJsonDocument::Compact).constData());
+		check(window.close(), "close after command-line javascript");
+		std::printf("PASS cli-javascript %s\n", qgetenv("PREVIEW_FL_ROUTE").constData());
 		return;
 	}
 
@@ -327,13 +358,7 @@ void exercise(QMainWindow &window)
 		settle(120);
 		auto *page = editor(*tabs);
 		check(page != nullptr, "cpp fixture open");
-		const QByteArray originalBytes = [&] {
-			const auto length = page->send(SCI_GETLENGTH);
-			QByteArray bytes(static_cast<int>(length) + 1, '\0');
-			page->send(SCI_GETTEXT, length + 1, reinterpret_cast<sptr_t>(bytes.data()));
-			bytes.chop(1);
-			return bytes;
-		}();
+		const QByteArray originalBytes = editorBytes(*page);
 
 		// hidden by default, opened by the view menu command
 		{
@@ -358,22 +383,42 @@ void exercise(QMainWindow &window)
 			nodeNames.append(node.toObject().value(QStringLiteral("name")).toString());
 		for (const auto &leaf : leaves)
 			leafNames.append(leaf.toString());
-		// Upstream parity boundary of the vendored boost engine: \w is
-		// ASCII-only (C-locale ctype, no ICU — exactly like the original
-		// Windows build), so the Cyrillic class Метео and the Cyrillic
-		// methods are absent from the C++ tree IN THE ORIGINAL TOO, while
-		// the ASCII class groups its ASCII method and free functions parse.
-		check(!nodeNames.contains(QStringLiteral("Метео")), "cyrillic class absent exactly like the original engine");
+		// The Windows engine behind the same XML classifies \w through the
+		// Unicode-aware GetStringTypeExW table: Cyrillic identifiers are not a
+		// port-specific extension but the original behavior proven by the
+		// Windows export. Both the Cyrillic class and its methods keep the same
+		// hierarchy here.
+		check(nodeNames.contains(QStringLiteral("Метео")), "cyrillic class node present exactly like the original engine");
 		check(nodeNames.contains(QStringLiteral("Station")), "ascii class node present");
 		check(leafNames.contains(QStringLiteral("main()")) || leafNames.contains(QStringLiteral("main")),
 			"free function at the root level");
-		QStringList stationMethods;
+		QStringList stationMethods, meteoMethods, greekMethods, cjkMethods;
 		for (const auto &node : nodes)
-			if (node.toObject().value(QStringLiteral("name")).toString() == QStringLiteral("Station"))
-				for (const auto &leaf : node.toObject().value(QStringLiteral("leaves")).toArray())
-					stationMethods.append(leaf.toString());
+		{
+			const auto name = node.toObject().value(QStringLiteral("name")).toString();
+			const auto nodeLeaves = node.toObject().value(QStringLiteral("leaves")).toArray();
+			QStringList *out = nullptr;
+			if (name == QStringLiteral("Station"))
+				out = &stationMethods;
+			else if (name == QStringLiteral("Метео"))
+				out = &meteoMethods;
+			else if (name == QStringLiteral("Ελληνικά"))
+				out = &greekMethods;
+			else if (name == QStringLiteral(""))
+				out = &cjkMethods;
+			if (out)
+				for (const auto &leaf : nodeLeaves)
+					out->append(leaf.toString());
+		}
 		check(stationMethods.join(' ').contains(QStringLiteral("read")), "ascii method grouped under its class");
-		check(!stationMethods.join(' ').contains(QStringLiteral("читать")), "cyrillic method absent exactly like the original engine");
+		check(stationMethods.join(' ').contains(QStringLiteral("читать")), "cyrillic method grouped under its ascii class");
+		check(meteoMethods.join(' ').contains(QStringLiteral("измерить")), "cyrillic method grouped under its cyrillic class");
+		check(meteoMethods.join(' ').contains(QStringLiteral("температура")), "second cyrillic method grouped under its cyrillic class");
+		// The same Windows character-class table is script-independent, not a
+		// Cyrillic special case: Greek and CJK identifiers keep their hierarchy
+		// while punctuation/operators remain outside \w exactly as upstream.
+		check(greekMethods.join(' ').contains(QStringLiteral("μέτρο")), "greek method grouped under its greek class");
+		check(cjkMethods.join(' ').contains(QStringLiteral("")), "cjk method grouped under its cjk class");
 
 		// false declarations inside comments and strings are absent
 		const QString everything = QString::fromUtf8(QJsonDocument(shape).toJson(QJsonDocument::Compact));
@@ -408,11 +453,29 @@ void exercise(QMainWindow &window)
 			"enter jumped to the declaration line");
 		check(QApplication::focusWidget() != &p.tree, "focus returned to the editor after navigation");
 
-		// double-click on a leaf navigates exactly like Enter
+		// Byte positions are exact after multibyte UTF-8 text: Enter on a
+		// Cyrillic method leaf lands at the first byte of that method name.
 		page->send(SCI_GOTOPOS, 0);
 		settle(60);
-		auto *mainLeaf = findLeaf(QStringLiteral("main"));
-		check(mainLeaf != nullptr, "main leaf exists");
+		auto *unicodeLeaf = findLeaf(QStringLiteral("измерить"));
+		check(unicodeLeaf != nullptr, "cyrillic method leaf exists");
+		p.tree.setCurrentItem(unicodeLeaf);
+		key(p.tree, Qt::Key_Return);
+		settle(120);
+		const sptr_t unicodePos = bytePositionOf(*page, QStringLiteral("измерить").toUtf8());
+		check(unicodePos >= 0 && page->send(SCI_GETCURRENTPOS) == unicodePos,
+			"enter lands on the exact byte position after the UTF-8 prefix");
+
+		// double-click on a leaf navigates exactly like Enter — here on the
+		// Cyrillic method of the ASCII class, again behind multibyte bytes.
+		page->send(SCI_GOTOPOS, 0);
+		settle(60);
+		if (auto *top = p.tree.topLevelItem(0))
+			for (int i = 0; i < top->childCount(); ++i)
+				if (top->child(i)->text(0) == QStringLiteral("Station"))
+					p.tree.expandItem(top->child(i));
+		auto *mainLeaf = findLeaf(QStringLiteral("читать"));
+		check(mainLeaf != nullptr, "cyrillic leaf exists for double-click");
 		const QRect rect = p.tree.visualItemRect(mainLeaf);
 		check(rect.isValid() && !rect.isEmpty(), "leaf has a visible rect");
 		// A real user single-click selects the leaf before the double-click —
@@ -422,8 +485,9 @@ void exercise(QMainWindow &window)
 		check(p.tree.currentItem() == mainLeaf, "single click selects the leaf");
 		QTest::mouseDClick(p.tree.viewport(), Qt::LeftButton, Qt::NoModifier, rect.center());
 		settle(120);
-		check(static_cast<int>(page->send(SCI_LINEFROMPOSITION, page->send(SCI_GETCURRENTPOS))) == lineOf(*page, QStringLiteral("main") + QStringLiteral("()")),
-			"double-click jumped to the declaration line");
+		const sptr_t dclickPos = bytePositionOf(*page, QStringLiteral("читать").toUtf8());
+		check(dclickPos >= 0 && page->send(SCI_GETCURRENTPOS) == dclickPos,
+			"double-click lands on the exact byte position after the UTF-8 prefix");
 
 		// Enter on a class node toggles expansion instead of navigating
 		QTreeWidgetItem *stationNode = nullptr;
@@ -532,17 +596,22 @@ void exercise(QMainWindow &window)
 			QStringList pyNodeNames;
 			for (const auto &node : pyNodes)
 				pyNodeNames.append(node.toObject().value(QStringLiteral("name")).toString());
-			// python.xml matches function names with .+? so Cyrillic def names
-			// parse in the original as well; the class name rule uses \w and
-			// the Cyrillic class is absent upstream too — its methods surface
-			// as root-level orphans, exactly like the original tree.
+			// python.xml captures function names with .+? and class names with
+			// \w. With the original Unicode character classes both sides of the
+			// hierarchy survive: Cyrillic free functions at the root and
+			// Cyrillic methods under their Cyrillic class node.
 			const auto pyLeaves = pyShape.value(QStringLiteral("leaves")).toArray();
 			QStringList pyLeafNames;
 			for (const auto &leaf : pyLeaves)
 				pyLeafNames.append(leaf.toString());
 			check(pyLeafNames.join('\n').contains(QStringLiteral("читать")), "python unicode function parsed after the tab switch");
-			check(pyLeafNames.join('\n').contains(QStringLiteral("измерить")), "python unicode method of the unnamed class surfaces as an orphan");
-			check(!pyNodeNames.contains(QStringLiteral("Датчик")), "cyrillic class node absent exactly like the original engine");
+			check(pyNodeNames.contains(QStringLiteral("Датчик")), "cyrillic python class node present exactly like the original engine");
+			QStringList sensorMethods;
+			for (const auto &node : pyNodes)
+				if (node.toObject().value(QStringLiteral("name")).toString() == QStringLiteral("Датчик"))
+					for (const auto &leaf : node.toObject().value(QStringLiteral("leaves")).toArray())
+						sensorMethods.append(leaf.toString());
+			check(sensorMethods.join('\n').contains(QStringLiteral("измерить(self)")), "python unicode method nested under its unicode class");
 		}
 		// and back to cpp
 		tabs->setCurrentIndex(0);

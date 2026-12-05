@@ -85,6 +85,14 @@ struct Station {
 	void read() { }
 	void читать() { }
 };
+class Ελληνικά {
+public:
+	void μέτρο() { }
+};
+class  {
+public:
+	void () { }
+};
 static void helper() { }
 int main() { return 0; }
 const char *s = "void inString() { }";
@@ -117,6 +125,29 @@ PYFIX
     done
     timeout 40s "${probe_env[@]}" PREVIEW_FL_STAGE=big NPP_UI_LANGUAGE=english \
         "$preview/work/npp-linux-preview" -multiInst -nosession "большой.py"
+
+    # The original command-line language route: getLangIDFromStr resolves the
+    # hidden embedded-JavaScript name "javascript" before the standalone
+    # javascript.js row, and the Function List then sees all 18 fixture
+    # entries. The extension-detection route of an adjacent .js file remains
+    # covered by the same real executable and visible tree comparison.
+    mkdir -p jscli
+    cp -- "$repo/PowerEditor/Test/FunctionList/javascript/unitTest" jscli/unitTest
+    cp -- "$repo/PowerEditor/Test/FunctionList/javascript/unitTest" jscli/unitTest.js
+    cp -- "$repo/PowerEditor/Test/FunctionList/javascript/unitTest.expected.result" jscli/expected-cli.json
+    python3 - <<'JSEXPECTED'
+import json
+from pathlib import Path
+expected = json.loads(Path("jscli/expected-cli.json").read_text(encoding="utf-8-sig"))
+expected["root"] = "unitTest.js"
+Path("jscli/expected-extension.json").write_text(json.dumps(expected, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+JSEXPECTED
+    timeout 30s "${probe_env[@]}" PREVIEW_FL_STAGE=cli-javascript PREVIEW_FL_ROUTE=cli \
+        PREVIEW_FL_EXPECTED=jscli/expected-cli.json NPP_UI_LANGUAGE=english \
+        "$preview/work/npp-linux-preview" -nosession -ljavascript jscli/unitTest
+    timeout 30s "${probe_env[@]}" PREVIEW_FL_STAGE=cli-javascript PREVIEW_FL_ROUTE=extension \
+        PREVIEW_FL_EXPECTED=jscli/expected-extension.json NPP_UI_LANGUAGE=english \
+        "$preview/work/npp-linux-preview" -nosession jscli/unitTest.js
 
     # The user profile functionList directory wins over the installed rules
     # for its language; every other language keeps the installed definition.
@@ -190,6 +221,30 @@ OVRX
             exit 1
         fi
     done
+    # Byte-exact EOL sensitivity of the original Windows editor, confirmed by
+    # its own export: the LF checkout of bash/unitTest produces six functions
+    # and omits setenv, while the CRLF form above produces the seven entries
+    # of the checked-in expected JSON. This is an original-engine boundary,
+    # not a port normalization: compare the LF bytes against the independent
+    # LF result as strictly as every other fixture.
+    lf="$case_dir/cov-bash-lf"
+    mkdir -p "$lf"
+    cp -- "$repo/PowerEditor/Test/FunctionList/bash/unitTest" "$lf/unitTest"
+    python3 - <<'LFEXPECTED' "$repo/PowerEditor/Test/FunctionList/bash/unitTest.expected.result" "$lf/expected.json"
+import json, sys
+from pathlib import Path
+expected = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8-sig"))
+expected["leaves"].remove("setenv")
+Path(sys.argv[2]).write_text(json.dumps(expected, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+LFEXPECTED
+    timeout 30s "${probe_env[@]}" PREVIEW_FL_STAGE=coverage PREVIEW_FL_LANG_NAME=bash \
+        PREVIEW_FL_EXPECTED="$lf/expected.json" NPP_UI_LANGUAGE=english \
+        "$preview/work/npp-linux-preview" -nosession "$lf/unitTest" > "$lf/out.log" 2>&1 || {
+            echo "COVERAGE-FAIL bash-lf" >&2
+            cat "$lf/out.log" >&2
+            exit 1
+        }
+    echo "PASS coverage bash LF original boundary"
     echo "PASS coverage languages: $covered${skipped:+ skipped:$skipped}"
     exit 0
 fi

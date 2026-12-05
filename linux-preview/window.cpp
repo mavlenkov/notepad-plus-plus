@@ -9034,6 +9034,15 @@ extern "C" int open_window(int argc, char **argv, TrackEdit track, EditorGone ed
 					window.setDocumentLanguagePublic(page, command);
 					break;
 				}
+			// getLangIDFromStr of the original scans the complete
+			// _langNameInfoArray, where the embedded-JavaScript row carries
+			// the exact public name "javascript" before the standalone
+			// "javascript.js" row. langTypeToCommandID maps both rows to
+			// the same JavaScript menu command, so honouring that hidden
+			// alias here preserves the user's -ljavascript route without
+			// inventing a separate embedded-language menu entry.
+			if (needle == "javascript")
+				window.setDocumentLanguagePublic(page, IDM_LANG_JS);
 		}
 	if (cmdlineLine > 0 || cmdlineColumn > 0)
 	{
