@@ -33,13 +33,10 @@
 | IDM_CONFUPDATERPROXY | &? | Set Updater Proxy... | настройка proxy встроенного обновлятора — отложена вместе с WinGUp |
 | IDM_UPDATE_NPP | &? | Update Notepad++ | встроенная проверка обновлений WinGUp отложена решением пользователя; согласованный путь — установка нового пакета в тот же префикс (tests/upgrade.py) |
 
-## Открытые пробелы без обработчика (9 команд, семейства учтены выше)
+## Открытые пробелы без обработчика (6 команд, семейства учтены выше)
 
 | Команда | Меню | Строка ресурса | Сочетание по умолчанию |
 | --- | --- | --- | --- |
-| IDM_LANG_USER_DLG | &Language › User Defined Language | Define your language... |  |
-| IDM_LANG_UDLCOLLECTION_PROJECT_SITE | &Language › User Defined Language | Notepad++ User Defined Languages Collection |  |
-| IDM_LANG_OPENUDLDIR | &Language › User Defined Language | Open User Defined Language folder... |  |
 | IDM_SETTING_OPENPLUGINSDIR | &Plugins | Open Plugins Folder... |  |
 | IDM_SETTING_EDITCONTEXTMENU | Se&ttings | Edit Popup ContextMenu |  |
 | IDM_SETTING_SHORTCUT_MAPPER | Se&ttings | Shortcut Mapper... |  |

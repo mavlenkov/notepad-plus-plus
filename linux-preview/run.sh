@@ -96,7 +96,7 @@ cp -f -- "$repo/PowerEditor/installer/functionList/"*.xml "$work/functionList/"
         "$preview/line-sort.h" -nt "$bridge" || "$preview/locale-sort.h" -nt "$bridge" || "$preview/blank-operations.h" -nt "$bridge" || "$preview/comments.h" -nt "$bridge" || "$preview/hash-tools.h" -nt "$bridge" || "$preview/about-tools.h" -nt "$bridge" || "$preview/print-support.h" -nt "$bridge" || "$preview/print-preferences.h" -nt "$bridge" || "$preview/autocompletion.h" -nt "$bridge" || "$preview/autocompletion-preferences.h" -nt "$bridge" || "$preview/quotes-data.inc" -nt "$bridge" || "$preview/about-licence.inc" -nt "$bridge" || "$work/bridge-version.inc" -nt "$bridge" || "$work/help-text.inc" -nt "$bridge" ||
         "$preview/column-edit.h" -nt "$bridge" || "$preview/column-dialog.h" -nt "$bridge" || "$preview/mark.h" -nt "$bridge" ||
         "$preview/mark-styles.h" -nt "$bridge" || "$work/mark-colours.inc" -nt "$bridge" ||
-        "$preview/languages.h" -nt "$bridge" || "$work/language-data.inc" -nt "$bridge" ||
+        "$preview/languages.h" -nt "$bridge" || "$preview/user-defined-languages.h" -nt "$bridge" || "$preview/windows.h" -nt "$bridge" || "$repo/lexilla/lexers/LexUser.cxx" -nt "$bridge" || "$work/language-data.inc" -nt "$bridge" ||
         "$preview/upstream-menu.h" -nt "$bridge" || "$preview/tab-context.h" -nt "$bridge" || "$work/tab-context.inc" -nt "$bridge" || "$menu_data" -nt "$bridge" || "$repo/PowerEditor/src/menuCmdID.h" -nt "$bridge" ||
         "$tab_icons" -nt "$bridge" || "$scih" -nt "$bridge" || "$boosth" -nt "$bridge" || "$lexh" -nt "$bridge" || "$0" -nt "$bridge" ]]; then
         # An edit during compilation must still be newer than the published output.
@@ -122,9 +122,9 @@ cp -f -- "$repo/PowerEditor/installer/functionList/"*.xml "$work/functionList/"
         } > "$verinc.new"
         if cmp -s -- "$verinc.new" "$verinc"; then rm -- "$verinc.new"; else mv -- "$verinc.new" "$verinc"; fi
         c++ -std=c++17 -O1 -fPIC -shared -Wl,-z,defs -DSCINTILLA_QT=1 -DSCI_OWNREGEX \
-            -include "$verinc" \
+            -include cstdint -include cstring -include "$verinc" \
             -I"$repo/scintilla/qt/ScintillaEditBase" -I"$repo/scintilla/include" \
-            -I"$repo/scintilla/src" -I"$repo/lexilla/include" -I"$work" "$preview/window.cpp" "$preview/encoding-detect.cpp" "$tab_icons" "$detector" \
+            -I"$repo/scintilla/src" -I"$repo/lexilla/include" -I"$repo/lexilla/lexlib" -I"$preview" -I"$work" "$preview/window.cpp" "$preview/encoding-detect.cpp" "$tab_icons" "$detector" "$repo/lexilla/lexers/LexUser.cxx" $repo/lexilla/lexlib/*.cxx \
             -L"$engines" -lScintillaEditBase -llexilla "@$work/qt-widgets.flags" "@$work/gio.flags" \
             "-Wl,--enable-new-dtags,-rpath,\$ORIGIN/engines" -o "$bridge.new"
         touch -r "$started" -- "$bridge.new"

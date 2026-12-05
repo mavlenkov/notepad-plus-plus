@@ -18,6 +18,7 @@
 #include "Lexilla.h"
 #include "SciLexer.h"
 #include "../PowerEditor/src/menuCmdID.h"
+#include "user-defined-languages.h"
 
 namespace Languages
 {
@@ -109,6 +110,8 @@ inline int fromLangType(int type)
 
 inline int langType(int command)
 {
+	if (NppUdl::isCommand(command))
+		return NppUdl::langTypeUser;
 	const auto *entry = Detail::definition(command);
 	return entry ? entry->langType : 0;
 }
@@ -125,6 +128,12 @@ inline QString nameForLangType(int type)
 
 inline QString defaultExtension(int command)
 {
+	if (NppUdl::isCommand(command))
+	{
+		if (const auto *def = NppUdl::Store::instance().at(command - IDM_LANG_USER - 1))
+			return def->extensions.section(u' ', 0, 0, QString::SectionSkipEmpty);
+		return {};
+	}
 	const auto *entry = Detail::definition(command);
 	return entry ? QString::fromLatin1(entry->extensions).section(' ', 0, 0, QString::SectionSkipEmpty) : QString();
 }
@@ -141,18 +150,24 @@ inline QString fileFilters(int command)
 
 inline QString label(int command)
 {
+	if (NppUdl::isCommand(command))
+		return NppUdl::Store::instance().nameForCommand(command);
 	const auto *language = Detail::definition(command);
 	return language ? QString::fromUtf8(language->label) : QString();
 }
 
 inline QString internalName(int command)
 {
+	if (NppUdl::isCommand(command))
+		return QStringLiteral("udf");
 	const auto *language = Detail::definition(command);
 	return language ? QString::fromUtf8(language->name) : QString();
 }
 
 inline int fromSessionName(const QString &name)
 {
+	if (const int udl = NppUdl::Store::instance().commandForName(name))
+		return udl;
 	const auto utf8 = name.toUtf8();
 	for (const auto &entry : Detail::sessionNames)
 		if (utf8 == entry.pattern)
@@ -162,6 +177,8 @@ inline int fromSessionName(const QString &name)
 
 inline QString description(int command)
 {
+	if (NppUdl::isCommand(command))
+		return NppUdl::Store::instance().nameForCommand(command);
 	const auto *language = Detail::definition(command);
 	return language ? QString::fromUtf8(language->description) : QString();
 }
@@ -187,6 +204,8 @@ inline int detect(const QString &path, const QByteArray &firstLine = {})
 	const auto dot = name.lastIndexOf('.');
 	if (dot >= 0)
 	{
+		if (const QString udl = NppUdl::Store::instance().detect(path); !udl.isEmpty())
+			return NppUdl::Store::instance().commandForName(udl);
 		const auto command = Detail::extensions().value(name.mid(dot + 1), IDM_LANG_TEXT);
 		if (command != IDM_LANG_TEXT)
 			return command;
@@ -225,6 +244,8 @@ inline int detect(const QString &path, const QByteArray &firstLine = {})
 inline bool apply(ScintillaEditBase &editor, int command, bool sharedLexer = false)
 {
 	using namespace Detail;
+	if (NppUdl::isCommand(command))
+		return NppUdl::apply(editor, NppUdl::Store::instance().nameForCommand(command), sharedLexer);
 	const auto *lang = definition(command);
 	if (!lang)
 		return false;

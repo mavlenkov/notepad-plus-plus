@@ -464,9 +464,9 @@ public:
 		return parserFor(langId) != nullptr;
 	}
 
-	bool parse(std::vector<Found> &out, int langId, ScintillaEditBase *editor)
+	bool parse(std::vector<Found> &out, int langId, ScintillaEditBase *editor, const QString &udlName = {})
 	{
-		FunctionParser *parser = parserFor(langId);
+		FunctionParser *parser = udlName.isEmpty() ? parserFor(langId) : parserForUdl(udlName);
 		if (!parser)
 			return false;
 		const NppRegexUnicode::RegexUnicodeLocaleScope unicodeClasses;
@@ -492,8 +492,12 @@ public:
 private:
 	QString _userDir, _installedDir;
 	QHash<int, QString> _overrides; // langID -> xml file name of overrideMap.xml
+	QHash<QString, QString> _udlOverrides; // userDefinedLangName -> xml file name
 	std::unordered_map<int, std::unique_ptr<FunctionParser>> _cache;
 	QHash<int, bool> _missing;
+	QHash<QString, FunctionParser *> _udlCache;
+	std::vector<std::unique_ptr<FunctionParser>> _udlOwned;
+	QHash<QString, bool> _udlMissing;
 
 	bool readOverrideMap(const QString &dir)
 	{
@@ -511,6 +515,9 @@ private:
 			const QString id = node.attribute(QStringLiteral("id"));
 			if (ok && langId >= 0 && !id.isEmpty())
 				_overrides.insert(langId, id);
+			const QString udlName = node.attribute(QStringLiteral("userDefinedLangName"));
+			if (!udlName.isEmpty() && !id.isEmpty())
+				_udlOverrides.insert(udlName, id);
 		}
 		return true;
 	}
@@ -631,6 +638,39 @@ private:
 		return nullptr;
 	}
 
+	QString fileNameForUdl(const QString &name) const
+	{
+		return _udlOverrides.value(name);
+	}
+
+	FunctionParser *parserForUdl(const QString &name)
+	{
+		if (auto it = _udlCache.find(name); it != _udlCache.end())
+			return it.value();
+		if (_udlMissing.contains(name))
+			return nullptr;
+		const QString file = fileNameForUdl(name);
+		if (!file.isEmpty())
+			for (const QString &dir : {_userDir, _installedDir})
+			{
+				if (dir.isEmpty())
+					continue;
+				const QString path = dir + '/' + file;
+				if (!QFileInfo::exists(path))
+					continue;
+				auto parser = loadFile(path);
+				if (parser)
+				{
+					auto *result = parser.get();
+					_udlOwned.push_back(std::move(parser));
+					_udlCache.insert(name, result);
+					return result;
+				}
+			}
+		_udlMissing.insert(name, true);
+		return nullptr;
+	}
+
 	FunctionParser *parserFor(int langId)
 	{
 		if (auto it = _cache.find(langId); it != _cache.end())
@@ -677,11 +717,12 @@ public:
 	FunctionListPanel(QWidget *parent, ParsersManager *manager,
 		std::function<ScintillaEditBase *()> activeEditor,
 		std::function<int()> activeLangType,
+		std::function<QString()> activeUdlName,
 		std::function<QString()> activePath,
 		std::function<QString()> activeName,
 		std::function<unsigned()> activeEncoding)
 		: QDockWidget(NppUiLanguage::panel("FunctionList", "PanelTitle"), parent), _manager(manager),
-		_activeEditor(std::move(activeEditor)), _activeLangType(std::move(activeLangType)),
+		_activeEditor(std::move(activeEditor)), _activeLangType(std::move(activeLangType)), _activeUdlName(std::move(activeUdlName)),
 		_activePath(std::move(activePath)), _activeName(std::move(activeName)), _activeEncoding(std::move(activeEncoding))
 	{
 		setObjectName(QStringLiteral("functionList"));
@@ -792,7 +833,7 @@ public:
 		std::vector<Found> found;
 		bool parsed = false;
 		if (editor && langType > 0)
-			parsed = _manager->parse(found, langType, editor);
+			parsed = _manager->parse(found, langType, editor, _activeUdlName ? _activeUdlName() : QString());
 		if (!parsed)
 		{
 			_displayedPath.clear();
@@ -897,6 +938,7 @@ private:
 	ParsersManager *_manager;
 	std::function<ScintillaEditBase *()> _activeEditor;
 	std::function<int()> _activeLangType;
+	std::function<QString()> _activeUdlName;
 	std::function<QString()> _activePath, _activeName;
 	std::function<unsigned()> _activeEncoding;
 	QToolBar *_toolbar;

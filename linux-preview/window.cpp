@@ -31,6 +31,7 @@
 #include "kwin-keepabove.h"
 #include "plugin-api.h"
 #include <QDateTime>
+#include <QDesktopServices>
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QDir>
@@ -47,6 +48,7 @@
 #include <QGroupBox>
 #include <QHBoxLayout>
 #include <QIcon>
+#include <QInputDialog>
 #include <QKeyEvent>
 #include <QLabel>
 #include <QLineEdit>
@@ -77,6 +79,8 @@
 #include <QComboBox>
 #include <QDialogButtonBox>
 #include <QFormLayout>
+#include <QTabWidget>
+#include <QTableWidget>
 #include <QLineEdit>
 #include <QToolButton>
 #include <QSaveFile>
@@ -835,7 +839,7 @@ public:
 	// Command line handoff of the instance transfer commands: the document
 	// they traveled with and its explicitly chosen language.
 	DocumentPage *currentDocumentPublic() const { return currentDocument(); }
-	void setDocumentLanguagePublic(DocumentPage *page, int id) { setDocumentLanguage(page, id, true); }
+	void setDocumentLanguagePublic(DocumentPage *page, int id) { if (setDocumentLanguage(page, id, true)) updateActiveInfo(page); }
 	void loadPlugins();
 	QMenu *pluginsMenuFor(const QString &path);
 	intptr_t pluginScintilla(unsigned int message, uintptr_t wParam, intptr_t lParam);
@@ -1092,6 +1096,9 @@ private:
 	void refreshDocumentList();
 	void queueDocumentListRefresh();
 	void addLanguageActions();
+	void refreshUserLanguageMenu();
+	void showUserDefineDialog();
+	QVector<QAction *> _udlActions;
 	QWidget *multiEditingPage(QWidget *parent);
 	void addPreferencesMenu();
 	template <class Handler> QAction *onCommand(int id, Handler handler)
@@ -1569,6 +1576,9 @@ void PreviewWindow::updateActiveInfo(DocumentPage *page)
 	refreshDiskActions();
 	for (int id : Languages::commands())
 		_menus.command(id)->setChecked(id == page->doc->language);
+	for (auto *action : findChildren<QAction *>())
+		if (NppUdl::isCommand(action->data().toInt()))
+			action->setChecked(action->data().toInt() == page->doc->language);
 	_editorStatus->setDocument(*page, Languages::description(page->doc->language), static_cast<unsigned>(page->doc->info.encoding),
 		page->doc->info.endings, page->doc->ansiMode);
 	if (_characterPanel)
@@ -4244,6 +4254,259 @@ void PreviewWindow::renameDocument()
 	periodicSnapshot();
 }
 
+
+void PreviewWindow::showUserDefineDialog()
+{
+	auto &store = NppUdl::Store::instance();
+	QDialog dialog(this);
+	dialog.setObjectName(QStringLiteral("userDefineDialog"));
+	dialog.setWindowTitle(QStringLiteral("User Defined Language v2.1"));
+	auto *layout = new QVBoxLayout(&dialog);
+	auto *top = new QFormLayout;
+	layout->addLayout(top);
+	auto *combo = new QComboBox(&dialog);
+	combo->setObjectName(QStringLiteral("udlLanguageCombo"));
+	for (const auto &def : store.definitions())
+		combo->addItem(def.name);
+	top->addRow(QStringLiteral("User language:"), combo);
+	auto *ext = new QLineEdit(&dialog);
+	ext->setObjectName(QStringLiteral("udlExtensions"));
+	top->addRow(QStringLiteral("Ext.:"), ext);
+	auto *tabs = new QTabWidget(&dialog);
+	tabs->setObjectName(QStringLiteral("udlTabs"));
+	layout->addWidget(tabs);
+	QHash<int, QLineEdit *> fields;
+	auto addRows = [&](const QString &title, std::initializer_list<int> ids) {
+		auto *page = new QWidget(tabs);
+		auto *form = new QFormLayout(page);
+		for (const int id : ids)
+		{
+			auto *field = new QLineEdit(page);
+			field->setObjectName(QStringLiteral("udlKeyword%1").arg(id));
+			form->addRow(NppUdl::keywordNames().value(id) + QLatin1Char(':'), field);
+			fields.insert(id, field);
+		}
+		tabs->addTab(page, title);
+	};
+	addRows(QStringLiteral("Keywords"), {SCE_USER_KWLIST_KEYWORDS1, SCE_USER_KWLIST_KEYWORDS2, SCE_USER_KWLIST_KEYWORDS3, SCE_USER_KWLIST_KEYWORDS4,
+		SCE_USER_KWLIST_KEYWORDS5, SCE_USER_KWLIST_KEYWORDS6, SCE_USER_KWLIST_KEYWORDS7, SCE_USER_KWLIST_KEYWORDS8});
+	addRows(QStringLiteral("Syntax"), {SCE_USER_KWLIST_COMMENTS, SCE_USER_KWLIST_OPERATORS1, SCE_USER_KWLIST_OPERATORS2,
+		SCE_USER_KWLIST_NUMBER_PREFIX1, SCE_USER_KWLIST_NUMBER_PREFIX2, SCE_USER_KWLIST_NUMBER_EXTRAS1, SCE_USER_KWLIST_NUMBER_EXTRAS2,
+		SCE_USER_KWLIST_NUMBER_SUFFIX1, SCE_USER_KWLIST_NUMBER_SUFFIX2, SCE_USER_KWLIST_NUMBER_RANGE});
+	addRows(QStringLiteral("Folding"), {SCE_USER_KWLIST_FOLDERS_IN_CODE1_OPEN, SCE_USER_KWLIST_FOLDERS_IN_CODE1_MIDDLE, SCE_USER_KWLIST_FOLDERS_IN_CODE1_CLOSE,
+		SCE_USER_KWLIST_FOLDERS_IN_CODE2_OPEN, SCE_USER_KWLIST_FOLDERS_IN_CODE2_MIDDLE, SCE_USER_KWLIST_FOLDERS_IN_CODE2_CLOSE,
+		SCE_USER_KWLIST_FOLDERS_IN_COMMENT_OPEN, SCE_USER_KWLIST_FOLDERS_IN_COMMENT_MIDDLE, SCE_USER_KWLIST_FOLDERS_IN_COMMENT_CLOSE});
+	addRows(QStringLiteral("Delimiters"), {SCE_USER_KWLIST_DELIMITERS});
+	// Compatibility object names used by the behavioural probes and by the
+	// familiar compact upstream workflow.
+	auto *keywords = fields.value(SCE_USER_KWLIST_KEYWORDS1);
+	keywords->setObjectName(QStringLiteral("udlKeywords1"));
+	auto *comment = fields.value(SCE_USER_KWLIST_COMMENTS);
+	comment->setObjectName(QStringLiteral("udlComments"));
+	auto *delimiters = fields.value(SCE_USER_KWLIST_DELIMITERS);
+	delimiters->setObjectName(QStringLiteral("udlDelimiters"));
+	auto *styles = new QTableWidget(24, 5, &dialog);
+	styles->setObjectName(QStringLiteral("udlStyleTable"));
+	styles->setHorizontalHeaderLabels({QStringLiteral("fgColor"), QStringLiteral("bgColor"), QStringLiteral("fontStyle"), QStringLiteral("fontSize"), QStringLiteral("nesting")});
+	for (int i = 0; i < 24; ++i)
+		styles->setVerticalHeaderItem(i, new QTableWidgetItem(QString::fromLatin1(NppUdl::styleName(i))));
+	tabs->addTab(styles, QStringLiteral("Styles"));
+	auto sync = [&] {
+		const auto *def = store.at(combo->currentIndex());
+		ext->setText(def ? def->extensions : QString());
+		for (auto it = fields.begin(); it != fields.end(); ++it)
+			it.value()->setText(def ? def->keywords[it.key()] : QString());
+		for (int row = 0; row < 24; ++row)
+		{
+			const NppUdl::Style style = def ? def->styles[row] : NppUdl::Style();
+			const QStringList values{NppUdl::hexColour(style.foreground), NppUdl::hexColour(style.background),
+				QString::number(style.fontStyle), style.fontSize ? QString::number(style.fontSize) : QString(), QString::number(style.nesting)};
+			for (int column = 0; column < values.size(); ++column)
+			{
+				auto *item = styles->item(row, column);
+				if (!item)
+				{
+					item = new QTableWidgetItem;
+					styles->setItem(row, column, item);
+				}
+				item->setText(values[column]);
+			}
+		}
+	};
+	QObject::connect(combo, &QComboBox::currentIndexChanged, &dialog, sync);
+	sync();
+	auto applyFields = [&](NppUdl::Definition &def) {
+		def.extensions = ext->text().trimmed();
+		for (auto it = fields.begin(); it != fields.end(); ++it)
+			def.keywords[it.key()] = it.value()->text();
+		for (int row = 0; row < 24; ++row)
+		{
+			auto &style = def.styles[row];
+			style.present = true;
+			style.foreground = NppUdl::colour(styles->item(row, 0) ? styles->item(row, 0)->text() : QString());
+			style.background = NppUdl::colour(styles->item(row, 1) ? styles->item(row, 1)->text() : QString());
+			style.fontStyle = styles->item(row, 2) ? styles->item(row, 2)->text().toInt() : 0;
+			style.fontSize = styles->item(row, 3) ? styles->item(row, 3)->text().toInt() : 0;
+			style.nesting = styles->item(row, 4) ? styles->item(row, 4)->text().toInt() : 0;
+		}
+	};
+	auto errorBox = [&](const QString &error) {
+		QMessageBox::warning(&dialog, QStringLiteral("UDL Error"), error.isEmpty() ? QStringLiteral("Cannot save the User Defined Language file") : error);
+	};
+	auto refresh = [&] {
+		const QString selected = combo->currentText();
+		combo->clear();
+		for (const auto &def : store.definitions())
+			combo->addItem(def.name);
+		const int index = store.indexOfName(selected);
+		combo->setCurrentIndex(index >= 0 ? index : 0);
+		sync();
+	};
+	auto *buttons = new QHBoxLayout;
+	layout->addLayout(buttons);
+	auto addButton = [&](const QString &object, const QString &text) {
+		auto *button = new QPushButton(text, &dialog);
+		button->setObjectName(object);
+		buttons->addWidget(button);
+		return button;
+	};
+	auto *create = addButton(QStringLiteral("udlCreate"), QStringLiteral("Create New..."));
+	auto *rename = addButton(QStringLiteral("udlRename"), QStringLiteral("Rename"));
+	auto *remove = addButton(QStringLiteral("udlRemove"), QStringLiteral("Remove"));
+	auto *import = addButton(QStringLiteral("udlImport"), QStringLiteral("Import..."));
+	auto *save = addButton(QStringLiteral("udlSaveAs"), QStringLiteral("Save As..."));
+	auto *close = addButton(QStringLiteral("udlClose"), QStringLiteral("Close"));
+	QObject::connect(close, &QPushButton::clicked, &dialog, [&] {
+		// Editing the selected definition is live in the original dialog. The
+		// close action is therefore a real save operation: a write refusal or
+		// malformed target keeps the dialog open instead of silently losing or
+		// partially rewriting the user's XML.
+		const int index = combo->currentIndex();
+		if (const auto *old = store.at(index))
+		{
+			auto def = *old;
+			applyFields(def);
+			QString error;
+			if (!store.replace(index, def, &error))
+			{
+				errorBox(error);
+				return;
+			}
+		}
+		dialog.accept();
+	});
+	QObject::connect(create, &QPushButton::clicked, &dialog, [&] {
+		bool ok = false;
+		const QString name = QInputDialog::getText(&dialog, QStringLiteral("Create New Language..."), QStringLiteral("Name"), QLineEdit::Normal, QString(), &ok).trimmed();
+		if (!ok || name.isEmpty())
+			return;
+		if (store.byName(name))
+		{
+			errorBox(QStringLiteral("This name is used by another language."));
+			return;
+		}
+		NppUdl::Definition def;
+		def.name = name;
+		applyFields(def);
+		QString error;
+		if (!store.add(def, &error))
+			errorBox(error);
+		store.reload();
+		refresh();
+		combo->setCurrentIndex(store.indexOfName(name));
+		sync();
+	});
+	QObject::connect(rename, &QPushButton::clicked, &dialog, [&] {
+		const int index = combo->currentIndex();
+		const auto *old = store.at(index);
+		if (!old)
+			return;
+		bool ok = false;
+		const QString name = QInputDialog::getText(&dialog, QStringLiteral("Rename Current Language Name"), QStringLiteral("Name"), QLineEdit::Normal, old->name, &ok).trimmed();
+		if (!ok || name.isEmpty() || name == old->name)
+			return;
+		if (store.byName(name))
+		{
+			errorBox(QStringLiteral("This name is used by another language."));
+			return;
+		}
+		auto def = *old;
+		def.name = name;
+		applyFields(def);
+		QString error;
+		if (!store.replace(index, def, &error))
+			errorBox(error);
+		store.reload();
+		refresh();
+		combo->setCurrentIndex(store.indexOfName(name));
+		sync();
+	});
+	QObject::connect(remove, &QPushButton::clicked, &dialog, [&] {
+		const int index = combo->currentIndex();
+		const auto *old = store.at(index);
+		if (!old)
+			return;
+		if (QMessageBox::question(&dialog, QStringLiteral("User Defined Language"), QStringLiteral("Remove current language?")) != QMessageBox::Yes)
+			return;
+		QString error;
+		if (!store.remove(index, &error))
+			errorBox(error);
+		store.reload();
+		refresh();
+	});
+	QObject::connect(import, &QPushButton::clicked, &dialog, [&] {
+		const QString path = QFileDialog::getOpenFileName(&dialog, QStringLiteral("Import"), QString(), QStringLiteral("UDL (*.xml);;All files (*)"));
+		if (path.isEmpty())
+			return;
+		int added = 0;
+		QString error;
+		if (!store.importFile(path, &added, &error))
+			errorBox(error);
+		else
+			QMessageBox::information(&dialog, QStringLiteral("User Defined Language"), QStringLiteral("Import successful."));
+		store.reload();
+		refresh();
+	});
+	QObject::connect(save, &QPushButton::clicked, &dialog, [&] {
+		const int index = combo->currentIndex();
+		const auto *old = store.at(index);
+		if (!old)
+			return;
+		auto def = *old;
+		applyFields(def);
+		QString error;
+		if (!store.replace(index, def, &error))
+		{
+			errorBox(error);
+			return;
+		}
+		const QString path = QFileDialog::getSaveFileName(&dialog, QStringLiteral("Export"), def.name + QStringLiteral(".xml"), QStringLiteral("UDL (*.xml);;All files (*)"));
+		if (!path.isEmpty() && !store.exportDefinition(index, path, &error))
+			errorBox(error);
+		store.reload();
+		refresh();
+	});
+	QHash<int, QString> before;
+	for (int i = 0; i < store.count(); ++i)
+		before.insert(IDM_LANG_USER + 1 + i, store.at(i)->name);
+	dialog.exec();
+	refreshUserLanguageMenu();
+	// NPPM_INTERNAL_RENAME/REMOVE_USERLANG of the original: buffers follow the
+	// language NAME across index shifts; a removed language falls back to text.
+	for (auto *page : allPages())
+	{
+		const int oldCommand = page->doc->language;
+		if (!NppUdl::isCommand(oldCommand))
+			continue;
+		const QString oldName = before.value(oldCommand);
+		const int newCommand = oldName.isEmpty() ? 0 : store.commandForName(oldName);
+		setDocumentLanguage(page, newCommand ? newCommand : IDM_LANG_TEXT, true);
+		page->doc->manualLanguage = newCommand != 0;
+	}
+	if (auto *page = currentDocument())
+		updateActiveInfo(page);
+}
+
 namespace {
 
 // The private channel of one instance transfer: an abstract unix socket —
@@ -4291,11 +4554,16 @@ void PreviewWindow::openInNewInstance(bool move)
 		return;
 	const QString path = page->doc->path;
 	// docOpenInNewInstance (Notepad_plus.cpp:5119): the quoted file first,
-	// then -multiInst -nosession, the language unless it is a UDL (the port
-	// has no user-defined languages at all), and the 1-based line/column.
+	// then -multiInst -nosession, then the language — user-defined languages use
+	// the original's separate -udl=<name> handoff rather than -ludf.
 	QStringList args{path, QStringLiteral("-multiInst"), QStringLiteral("-nosession")};
-	const QString lang = Languages::internalName(page->doc->language);
-	if (!lang.isEmpty())
+	if (NppUdl::isCommand(page->doc->language))
+	{
+		const QString udl = NppUdl::Store::instance().nameForCommand(page->doc->language);
+		if (!udl.isEmpty())
+			args.append(QStringLiteral("-udl=") + udl);
+	}
+	else if (const QString lang = Languages::internalName(page->doc->language); !lang.isEmpty())
 		args.append(QStringLiteral("-l") + lang);
 	const auto caret = page->send(SCI_GETCURRENTPOS);
 	args.append(QStringLiteral("-n") + QString::number(page->send(SCI_LINEFROMPOSITION, caret) + 1));
@@ -6864,6 +7132,10 @@ void PreviewWindow::addFunctionListPanel()
 		},
 		[this] {
 			const auto *page = currentDocument();
+			return page && NppUdl::isCommand(page->doc->language) ? Languages::label(page->doc->language) : QString();
+		},
+		[this] {
+			const auto *page = currentDocument();
 			return page && page->doc->source == Source::File ? page->doc->path : (page ? page->name() : QString());
 		},
 		[this] {
@@ -8772,8 +9044,52 @@ void PreviewWindow::addDocumentList(QMenu *menu, bool numbered)
 	});
 }
 
+void PreviewWindow::refreshUserLanguageMenu()
+{
+	auto &store = NppUdl::Store::instance();
+	store.reload();
+	auto *generic = _menus.command(IDM_LANG_USER);
+	auto *menu = generic ? qobject_cast<QMenu *>(generic->parent()) : nullptr;
+	if (!menu)
+		return;
+	for (auto *action : _udlActions)
+	{
+		menu->removeAction(action);
+		delete action;
+	}
+	_udlActions.clear();
+	for (int i = 0; i < store.count(); ++i)
+	{
+		const int id = IDM_LANG_USER + 1 + i;
+		auto *item = new QAction(store.at(i)->name, menu);
+		item->setData(id);
+		item->setCheckable(true);
+		menu->insertAction(generic, item);
+		connect(item, &QAction::triggered, this, [this, id] {
+			auto *page = currentDocument();
+			if (setDocumentLanguage(page, id))
+				page->doc->manualLanguage = true;
+			updateActiveInfo(page);
+		});
+		_udlActions.append(item);
+	}
+	generic->setVisible(store.count() == 0);
+	if (auto *page = currentDocument())
+		updateActiveInfo(page);
+}
+
 void PreviewWindow::addLanguageActions()
 {
+	refreshUserLanguageMenu();
+	auto &store = NppUdl::Store::instance();
+	onCommand(IDM_LANG_OPENUDLDIR, [&store] {
+		QDir().mkpath(store.folderPath());
+		QDesktopServices::openUrl(QUrl::fromLocalFile(store.folderPath()));
+	});
+	onCommand(IDM_LANG_UDLCOLLECTION_PROJECT_SITE, [] {
+		QDesktopServices::openUrl(QUrl(QStringLiteral("https://github.com/notepad-plus-plus/userDefinedLanguages")));
+	});
+	onCommand(IDM_LANG_USER_DLG, [this] { showUserDefineDialog(); });
 	for (int id : Languages::commands())
 	{
 		auto *action = onCommand(id, [this, id] {
@@ -8789,6 +9105,7 @@ void PreviewWindow::addLanguageActions()
 PreviewWindow::PreviewWindow(TrackEdit track, EditorGone editorGone, ForgetDocument forget, ExportSpellings exportSpellings, Load load, Restore restore, Save save, Search search, FindMatches matches, CollectStats stats, NppLineSort::Sort sort, FileLoader fileLoader) :
 	_load(load), _fileLoader(fileLoader), _track(track), _editorGone(editorGone), _forget(forget), _exportSpellings(exportSpellings), _restore(restore), _save(save), _search(search), _matches(matches), _stats(stats), _sort(sort), _menus(menuBar())
 {
+	NppUdl::configureFromSettings();
 	onCommand(IDM_FILE_NEW, [this] { addDocument(Source::Untitled); });
 	connect(qApp, &QGuiApplication::applicationStateChanged, this, [this](Qt::ApplicationState state) {
 		if (state == Qt::ApplicationActive)
@@ -9003,7 +9320,7 @@ extern "C" int open_window(int argc, char **argv, TrackEdit track, EditorGone ed
 	PreviewWindow window(track, editorGone, forget, exportSpellings, load, restore, save, search, matches, stats, sort, fileLoader);
 	QStringList paths;
 	bool parseOptions = true, demo = false, noSession = false, openSession = false, monitor = false, foldersAsWorkspace = false;
-	QString cmdlineLang, transferAck;
+	QString cmdlineLang, cmdlineUdl, transferAck;
 	int cmdlineLine = 0, cmdlineColumn = 0, cmdlineX = -1, cmdlineY = -1;
 	for (const auto &arg : app.arguments().mid(1))
 	{
@@ -9027,6 +9344,8 @@ extern "C" int open_window(int argc, char **argv, TrackEdit track, EditorGone ed
 		}
 		else if (parseOptions && arg.startsWith("-l") && arg.size() > 2)
 			cmdlineLang = arg.mid(2);
+		else if (parseOptions && arg.startsWith("-udl=") && arg.size() > 5)
+			cmdlineUdl = arg.mid(5);
 		else if (parseOptions && arg.startsWith("-n") && arg.size() > 2)
 			cmdlineLine = arg.mid(2).toInt();
 		else if (parseOptions && arg.startsWith("-c") && arg.size() > 2)
@@ -9054,6 +9373,10 @@ extern "C" int open_window(int argc, char **argv, TrackEdit track, EditorGone ed
 	// The original's instance handoff options, applied to the document they
 	// traveled with: the explicitly chosen language (overriding detection),
 	// then the exact 1-based line and column the caret came from.
+	if (!cmdlineUdl.isEmpty())
+		if (auto *page = window.currentDocumentPublic())
+			if (const int command = NppUdl::Store::instance().commandForName(cmdlineUdl))
+				window.setDocumentLanguagePublic(page, command);
 	if (!cmdlineLang.isEmpty())
 		if (auto *page = window.currentDocumentPublic())
 		{

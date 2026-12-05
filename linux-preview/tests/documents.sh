@@ -53,7 +53,7 @@ export TMPDIR="$case_dir"
 export QT_QPA_PLATFORM=offscreen QT_QPA_PLATFORMTHEME=generic
 unset NPP_PREVIEW_SNAPSHOT
 probe_flags=()
-if [[ $probe == run || $probe == document-list || $probe == windows-dialog || $probe == window-order-session || $probe == file-status || $probe == monitoring || $probe == new-document || $probe == hash-tools || $probe == about-tools || $probe == search-extras || $probe == macros || $probe == document-map || $probe == function-list || $probe == character-panel ]]; then
+if [[ $probe == run || $probe == document-list || $probe == windows-dialog || $probe == window-order-session || $probe == file-status || $probe == monitoring || $probe == new-document || $probe == hash-tools || $probe == about-tools || $probe == search-extras || $probe == macros || $probe == document-map || $probe == function-list || $probe == character-panel || $probe == user-defined-languages ]]; then
     pkg-config --cflags --libs Qt6Test > "$case_dir/qt-test.flags"
     probe_flags+=("@$case_dir/qt-test.flags")
 fi
@@ -62,7 +62,7 @@ if [[ $probe == print ]]; then
     probe_flags+=("@$case_dir/qt-print.flags")
 fi
 c++ -std=c++17 -fPIC -shared -Wall -Wextra -DSCINTILLA_QT=1 \
-    -I"$repo/scintilla/qt/ScintillaEditBase" -I"$repo/scintilla/include" -I"$repo/scintilla/src" -I"$repo/lexilla/include" \
+    -I"$repo/scintilla/qt/ScintillaEditBase" -I"$repo/scintilla/include" -I"$repo/scintilla/src" -I"$repo/lexilla/include" -I"$repo/lexilla/lexlib" \
     -I"$repo/PowerEditor/src" -I"$preview" -I"$preview/work" "$preview/tests/$probe.cpp" "@$preview/work/qt-widgets.flags" "${probe_flags[@]}" -o "$case_dir/test.so"
 cd -- "$case_dir"
 printf '\xFF\xFE\x2F\x04\x3C\xD8\x0D\xDF\x0D\x00\x0A\x00' > unicode.txt
@@ -719,6 +719,83 @@ if [[ $probe == blank-operations ]]; then
         printf '\x09\xa2\xa4\x09\xf9\xf9\x09\x0d\x0a' > cp950.txt
         timeout 30s "${probe_env[@]}" NPP_UI_LANGUAGE="$run" "$preview/work/npp-linux-preview" -nosession second.txt unicode.txt cp932.txt cp950.txt
     done
+    exit 0
+fi
+if [[ $probe == user-defined-languages ]]; then
+    cfg="$case_dir/udlcfg/notepad-plus-plus"
+    mkdir -m 700 -p "$cfg/functionList" "$cfg/userDefineLangs"
+    cat > "$cfg/userDefineLangs/regexGlobalTest.xml" <<'UDLX'
+<?xml version="1.0" encoding="UTF-8" ?>
+<NotepadPlus><UserLang name="regexGlobalTest" ext="rgt" udlVersion="2.1"><Settings><Global caseIgnored="no" allowFoldOfComments="no" foldCompact="no" forcePureLC="0" decimalSeparator="0" /><Prefix Keywords1="no" Keywords2="no" Keywords3="no" Keywords4="no" Keywords5="no" Keywords6="no" Keywords7="no" Keywords8="no" /></Settings><KeywordLists><Keywords name="Comments">00// 01 02 03/* 04*/</Keywords><Keywords name="Numbers, prefix1"></Keywords><Keywords name="Numbers, prefix2"></Keywords><Keywords name="Numbers, extras1"></Keywords><Keywords name="Numbers, extras2"></Keywords><Keywords name="Numbers, suffix1"></Keywords><Keywords name="Numbers, suffix2"></Keywords><Keywords name="Numbers, range"></Keywords><Keywords name="Operators1"></Keywords><Keywords name="Operators2"></Keywords><Keywords name="Folders in code1, open"></Keywords><Keywords name="Folders in code1, middle"></Keywords><Keywords name="Folders in code1, close"></Keywords><Keywords name="Folders in code2, open"></Keywords><Keywords name="Folders in code2, middle"></Keywords><Keywords name="Folders in code2, close"></Keywords><Keywords name="Folders in comment, open"></Keywords><Keywords name="Folders in comment, middle"></Keywords><Keywords name="Folders in comment, close"></Keywords><Keywords name="Keywords1">alpha beta</Keywords><Keywords name="Keywords2"></Keywords><Keywords name="Keywords3"></Keywords><Keywords name="Keywords4"></Keywords><Keywords name="Keywords5"></Keywords><Keywords name="Keywords6"></Keywords><Keywords name="Keywords7"></Keywords><Keywords name="Keywords8"></Keywords><Keywords name="Delimiters">00( 01 02) 03 04 05 06 07 08 09 10 11 12 13 14 15 16 17 18 19 20 21 22 23</Keywords></KeywordLists><Styles><WordsStyle name="DEFAULT" fgColor="000000" bgColor="FFFFFF" fontStyle="0" nesting="0" /><WordsStyle name="COMMENTS" fgColor="008000" bgColor="FFFFFF" fontStyle="0" nesting="0" /><WordsStyle name="LINE COMMENTS" fgColor="008000" bgColor="FFFFFF" fontStyle="0" nesting="0" /><WordsStyle name="NUMBERS" fgColor="000000" bgColor="FFFFFF" fontStyle="0" nesting="0" /><WordsStyle name="KEYWORDS1" fgColor="FF0000" bgColor="FFFFFF" fontStyle="1" nesting="0" /><WordsStyle name="KEYWORDS2" fgColor="000000" bgColor="FFFFFF" fontStyle="0" nesting="0" /><WordsStyle name="KEYWORDS3" fgColor="000000" bgColor="FFFFFF" fontStyle="0" nesting="0" /><WordsStyle name="KEYWORDS4" fgColor="000000" bgColor="FFFFFF" fontStyle="0" nesting="0" /><WordsStyle name="KEYWORDS5" fgColor="000000" bgColor="FFFFFF" fontStyle="0" nesting="0" /><WordsStyle name="KEYWORDS6" fgColor="000000" bgColor="FFFFFF" fontStyle="0" nesting="0" /><WordsStyle name="KEYWORDS7" fgColor="000000" bgColor="FFFFFF" fontStyle="0" nesting="0" /><WordsStyle name="KEYWORDS8" fgColor="000000" bgColor="FFFFFF" fontStyle="0" nesting="0" /><WordsStyle name="OPERATORS" fgColor="000000" bgColor="FFFFFF" fontStyle="0" nesting="0" /><WordsStyle name="FOLDER IN CODE1" fgColor="000000" bgColor="FFFFFF" fontStyle="0" nesting="0" /><WordsStyle name="FOLDER IN CODE2" fgColor="000000" bgColor="FFFFFF" fontStyle="0" nesting="0" /><WordsStyle name="FOLDER IN COMMENT" fgColor="000000" bgColor="FFFFFF" fontStyle="0" nesting="0" /><WordsStyle name="DELIMITERS1" fgColor="0000FF" bgColor="FFFFFF" fontStyle="0" nesting="0" /><WordsStyle name="DELIMITERS2" fgColor="000000" bgColor="FFFFFF" fontStyle="0" nesting="0" /><WordsStyle name="DELIMITERS3" fgColor="000000" bgColor="FFFFFF" fontStyle="0" nesting="0" /><WordsStyle name="DELIMITERS4" fgColor="000000" bgColor="FFFFFF" fontStyle="0" nesting="0" /><WordsStyle name="DELIMITERS5" fgColor="000000" bgColor="FFFFFF" fontStyle="0" nesting="0" /><WordsStyle name="DELIMITERS6" fgColor="000000" bgColor="FFFFFF" fontStyle="0" nesting="0" /><WordsStyle name="DELIMITERS7" fgColor="000000" bgColor="FFFFFF" fontStyle="0" nesting="0" /><WordsStyle name="DELIMITERS8" fgColor="000000" bgColor="FFFFFF" fontStyle="0" nesting="0" /></Styles></UserLang></NotepadPlus>
+UDLX
+    cp "$repo/PowerEditor/installer/filesForTesting/overrideMap.xml" "$cfg/functionList/overrideMap.xml"
+    cp "$repo/PowerEditor/installer/filesForTesting/regexGlobalTest.xml" "$cfg/functionList/regexGlobalTest.xml"
+    printf 'alpha // note\n(outer (inner x))\n(second)\n' > sample.rgt
+    python3 - "$cfg/userDefineLangs/regexGlobalTest.xml" "$cfg/userDefineLangs/NppExec.xml" <<'PYNPPUDL'
+import sys
+from pathlib import Path
+text = Path(sys.argv[1]).read_text(encoding="utf-8")
+text = text.replace('name="regexGlobalTest"', 'name="NppExec"').replace('ext="rgt"', 'ext=""')
+Path(sys.argv[2]).write_text(text, encoding="utf-8")
+PYNPPUDL
+    mkdir regexcase nppexeccase
+    cp "$repo/PowerEditor/Test/FunctionList/udl-regexGlobalTest/unitTest" regexcase/unitTest
+    cp "$repo/PowerEditor/Test/FunctionList/udl-regexGlobalTest/unitTest.expected.result" regex-expected.json
+    cp "$repo/PowerEditor/Test/FunctionList/udl-NppExec/unitTest" nppexeccase/unitTest
+    cp "$repo/PowerEditor/Test/FunctionList/udl-NppExec/unitTest.expected.result" nppexec-expected.json
+    cp "$repo/PowerEditor/bin/userDefineLangs/markdown._preinstalled.udl.xml" markdown-import.xml
+    sha256sum "$cfg/userDefineLangs/regexGlobalTest.xml" "$cfg/userDefineLangs/NppExec.xml" "$cfg/functionList/overrideMap.xml" > xml-before.sha
+    for run in english russian; do
+        timeout 30s "${probe_env[@]}" XDG_CONFIG_HOME="$case_dir/udlcfg" NPP_UI_LANGUAGE="$run" PREVIEW_UDL_MODE=lex \
+            "$preview/work/npp-linux-preview" -nosession sample.rgt
+        timeout 30s "${probe_env[@]}" XDG_CONFIG_HOME="$case_dir/udlcfg" NPP_UI_LANGUAGE="$run" PREVIEW_UDL_MODE=function PREVIEW_UDL_NAME=regexGlobalTest PREVIEW_UDL_EXPECTED="$case_dir/regex-expected.json" \
+            "$preview/work/npp-linux-preview" -nosession -udl=regexGlobalTest regexcase/unitTest
+        timeout 30s "${probe_env[@]}" XDG_CONFIG_HOME="$case_dir/udlcfg" NPP_UI_LANGUAGE="$run" PREVIEW_UDL_MODE=function PREVIEW_UDL_NAME=NppExec PREVIEW_UDL_EXPECTED="$case_dir/nppexec-expected.json" \
+            "$preview/work/npp-linux-preview" -nosession -udl=NppExec nppexeccase/unitTest
+    done
+    # Ordinary session round trip (not -nosession): the UDL is serialized by
+    # its NAME, restored after restart, and the cloned second view is restored too.
+    mkdir -p "$case_dir/sessionudlcfg"
+    cp -a "$case_dir/udlcfg/notepad-plus-plus" "$case_dir/sessionudlcfg/"
+    timeout 30s "${probe_env[@]}" XDG_CONFIG_HOME="$case_dir/sessionudlcfg" NPP_UI_LANGUAGE=english PREVIEW_UDL_MODE=lex \
+        "$preview/work/npp-linux-preview" sample.rgt
+    timeout 30s "${probe_env[@]}" XDG_CONFIG_HOME="$case_dir/sessionudlcfg" NPP_UI_LANGUAGE=english PREVIEW_UDL_MODE=lex \
+        "$preview/work/npp-linux-preview"
+    mkdir -p "$case_dir/editudlcfg"
+    cp -a "$case_dir/udlcfg/notepad-plus-plus" "$case_dir/editudlcfg/"
+    timeout 30s "${probe_env[@]}" XDG_CONFIG_HOME="$case_dir/editudlcfg" NPP_UI_LANGUAGE=english PREVIEW_UDL_MODE=editor \
+        "$preview/work/npp-linux-preview" -nosession sample.rgt
+    # Destructive-file boundaries in separate profiles: malformed XML is never
+    # rewritten, and a refused write rolls back instead of leaving a memory-only UDL.
+    printf '<NotepadPlus><UserLang name="broken"' > invalid-import.xml
+    badroot="$case_dir/badudlcfg/notepad-plus-plus"
+    mkdir -m 700 -p "$badroot"
+    printf '<NotepadPlus><UserLang name="broken"' > "$badroot/userDefineLang.xml"
+    badbefore=$(sha256sum "$badroot/userDefineLang.xml" | cut -d' ' -f1)
+    timeout 30s "${probe_env[@]}" XDG_CONFIG_HOME="$case_dir/badudlcfg" NPP_UI_LANGUAGE=english PREVIEW_UDL_MODE=safety PREVIEW_UDL_SAFETY=malformed \
+        "$preview/work/npp-linux-preview" -nosession second.txt
+    badafter=$(sha256sum "$badroot/userDefineLang.xml" | cut -d' ' -f1)
+    [[ $badbefore == $badafter ]] || { echo "FAIL malformed UDL XML was rewritten" >&2; exit 1; }
+    nowriteroot="$case_dir/nowriteudlcfg/notepad-plus-plus"
+    mkdir -m 700 -p "$nowriteroot"
+    printf '<NotepadPlus/>\n' > "$nowriteroot/userDefineLang.xml"
+    writebefore=$(sha256sum "$nowriteroot/userDefineLang.xml" | cut -d' ' -f1)
+    chmod 555 "$nowriteroot"
+    timeout 30s "${probe_env[@]}" XDG_CONFIG_HOME="$case_dir/nowriteudlcfg" NPP_UI_LANGUAGE=english PREVIEW_UDL_MODE=safety PREVIEW_UDL_SAFETY=nowrite \
+        "$preview/work/npp-linux-preview" -nosession second.txt
+    write_rc=$?
+    chmod 700 "$nowriteroot"
+    [[ $write_rc == 0 ]] || exit "$write_rc"
+    writeafter=$(sha256sum "$nowriteroot/userDefineLang.xml" | cut -d' ' -f1)
+    [[ $writebefore == $writeafter ]] || { echo "FAIL unwritable UDL XML was changed" >&2; exit 1; }
+    sha256sum "$cfg/userDefineLangs/regexGlobalTest.xml" "$cfg/userDefineLangs/NppExec.xml" "$cfg/functionList/overrideMap.xml" > xml-after-readonly.sha
+    python3 - <<'PYUDLCMP'
+from pathlib import Path
+before = {line.split()[1]: line.split()[0] for line in Path("xml-before.sha").read_text().splitlines()}
+after = {line.split()[1]: line.split()[0] for line in Path("xml-after-readonly.sha").read_text().splitlines()}
+for key, digest in after.items():
+    assert before[key] == digest, f"opening/editing rewrote {key}"
+PYUDLCMP
     exit 0
 fi
 if [[ $probe == character-panel ]]; then
