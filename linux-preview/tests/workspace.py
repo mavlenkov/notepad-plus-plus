@@ -71,8 +71,9 @@ def exercise(root, env):
             profile.run("workspace-hide")
             profile.run("workspace-hidden")
             profile.run("workspace-keep", "-nosession")
+            profile.run("workspace-pruned")
             profile.run("workspace-cli", "-nosession", "-openFoldersAsWorkspace", str(cli), str(archive), str(notes))
-            profile.run("workspace-restored")
+            profile.run("workspace-final")
             print("PASS restart and -nosession: roots, open branches, selection, dock visibility, saved dirty tab, and CLI folders", flush=True)
         assert notes.read_text() == "Заметки к проекту.\n" and deep.read_text() == RUST
 

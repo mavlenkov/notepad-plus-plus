@@ -101,9 +101,31 @@ FIXTURE
         for language in english russian; do
             timeout 30s "${probe_env[@]}" PREVIEW_MAP_STAGE=operate PREVIEW_MAP_CLONE="$clone" NPP_UI_LANGUAGE="$language" \
                 "$preview/work/npp-linux-preview" -multiInst -nosession "Первый.txt" "Второй.txt" "код.cpp" "перенос.txt" "одна-строка.txt"
-            timeout 30s "${probe_env[@]}" PREVIEW_MAP_STAGE=reopen PREVIEW_MAP_CLONE="$clone" NPP_UI_LANGUAGE="$language" \
-                "$preview/work/npp-linux-preview" -multiInst -nosession "Первый.txt" "Второй.txt" "код.cpp" "перенос.txt" "одна-строка.txt"
         done
+    done
+    # The docking boundary of the original on ordinary and temporary windows,
+    # each chain in its own profile: ordinary open/verify, temporary with
+    # keep off, ordinary again (layout preserved), keep on, temporary again;
+    # plus the fresh-profile chain whose first-ever run is the temporary one.
+    for language in english russian; do
+        cfg="$case_dir/mapcfg-$language"
+        mkdir -m 700 -p "$cfg"
+        timeout 30s "${probe_env[@]}" XDG_CONFIG_HOME="$cfg" PREVIEW_MAP_STAGE=layoutopen NPP_UI_LANGUAGE="$language" \
+            "$preview/work/npp-linux-preview" "Первый.txt"
+        timeout 30s "${probe_env[@]}" XDG_CONFIG_HOME="$cfg" PREVIEW_MAP_STAGE=layoutverify NPP_UI_LANGUAGE="$language" \
+            "$preview/work/npp-linux-preview"
+        timeout 30s "${probe_env[@]}" XDG_CONFIG_HOME="$cfg" PREVIEW_MAP_STAGE=tempoff NPP_UI_LANGUAGE="$language" \
+            "$preview/work/npp-linux-preview" -nosession
+        timeout 30s "${probe_env[@]}" XDG_CONFIG_HOME="$cfg" PREVIEW_MAP_STAGE=layoutverify PREVIEW_MAP_SET_KEEP=1 NPP_UI_LANGUAGE="$language" \
+            "$preview/work/npp-linux-preview"
+        timeout 30s "${probe_env[@]}" XDG_CONFIG_HOME="$cfg" PREVIEW_MAP_STAGE=tempon NPP_UI_LANGUAGE="$language" \
+            "$preview/work/npp-linux-preview" -nosession
+        fresh="$case_dir/mapfresh-$language"
+        mkdir -m 700 -p "$fresh"
+        timeout 30s "${probe_env[@]}" XDG_CONFIG_HOME="$fresh" PREVIEW_MAP_STAGE=freshtemp NPP_UI_LANGUAGE="$language" \
+            "$preview/work/npp-linux-preview" -nosession
+        timeout 30s "${probe_env[@]}" XDG_CONFIG_HOME="$fresh" PREVIEW_MAP_STAGE=layoutverify NPP_UI_LANGUAGE="$language" \
+            "$preview/work/npp-linux-preview"
     done
     exit 0
 fi
@@ -119,7 +141,7 @@ fi
 if [[ $probe == dock-layout ]]; then
     for stage in save isolated keep-document keep-clipboard restore closed; do
         args=()
-        case $stage in isolated|keep-document|keep-clipboard) args=(-nosession) ;; esac
+        case $stage in isolated|keep-document) args=(-nosession) ;; esac
         timeout 30s "${probe_env[@]}" PREVIEW_DOCK_STAGE="$stage" NPP_UI_LANGUAGE=english \
             "$preview/work/npp-linux-preview" "${args[@]}"
     done

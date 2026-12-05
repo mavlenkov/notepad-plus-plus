@@ -403,10 +403,42 @@ void verifyRestart(QMainWindow &w, QDockWidget &dock, QTreeWidget &tree, QTabWid
 	}
 	const bool hidden = stage == "workspace-hidden" || stage == "workspace-nosession";
 	check(dock.isHidden() == hidden && toggle.isChecked() != hidden, "saved dock visibility and toolbar check state at startup");
+	if (stage == "workspace-nosession")
+	{
+		// The temporary window of the original never rewrites the stored
+		// layout: its hidden-by-default panels are not the user's layout.
+		// This stage leaves the tree untouched entirely — the browser object
+		// never exists — so the previous roots must survive verbatim into the
+		// next ordinary run, together with the stored visibility.
+		check(tabs.count() == 1 && w.windowFilePath().isEmpty() && !action(w, IDM_FILE_CONTAININGFOLDERASWORKSPACE).isEnabled(),
+			"-nosession starts with a draft with no containing folder");
+		return;
+	}
 	if (hidden)
 		run(action(w, IDM_VIEW_SWITCHTO_FILEBROWSER));
+	if (stage == "workspace-pruned")
+	{
+		// The temporary keep-state window deleted the second root and hid the
+		// panel. Content is the browser's own — the ordinary window shows the
+		// single remaining root — while the visibility is the preserved
+		// ordinary layout, so the panel is open again.
+		roots(tree, {project});
+		check(tabs.count() == 4 && contents(page(tabs, notes)).endsWith(edit),
+			"ordinary document session and pending changes survived the pruning temporary window");
+		return;
+	}
+	if (stage == "workspace-final")
+	{
+		// The -nosession -openFoldersAsWorkspace window did open the browser,
+		// so its CLI roots replaced the previous content; the layout — the
+		// visible panel — still comes from the preserved ordinary layout.
+		roots(tree, {QStringLiteral("Отчёты"), archive});
+		check(tabs.count() == 4 && contents(page(tabs, notes)).endsWith(edit),
+			"ordinary document session and pending changes survived every temporary window");
+		return;
+	}
 	checkState(tree);
-	if (stage == "workspace-nosession" || stage == "workspace-keep")
+	if (stage == "workspace-keep")
 	{
 		check(tabs.count() == 1 && w.windowFilePath().isEmpty() && !action(w, IDM_FILE_CONTAININGFOLDERASWORKSPACE).isEnabled(),
 			"-nosession starts with a draft with no containing folder");
@@ -435,6 +467,13 @@ void verifyRestart(QMainWindow &w, QDockWidget &dock, QTreeWidget &tree, QTabWid
 		QSettings prefs(QSettings::IniFormat, QSettings::UserScope, "notepad-plus-plus", "linux-preview");
 		prefs.setValue("Panels/KeepFolderWorkspace", true);
 		prefs.sync();
+		// Leave with the panel visible: the original opens a keep-state panel
+		// in a temporary window only when the stored layout has it visible
+		// (pdi._isVisible && showPanel), so the next stage proves the positive
+		// half of the feature.
+		if (!dock.isVisible())
+			run(toggle);
+		check(dock.isVisible(), "panel visible when the ordinary window closes");
 	}
 	else if (const auto image = qEnvironmentVariable("NPP_WORKSPACE_SCREENSHOT"); !image.isEmpty())
 	{

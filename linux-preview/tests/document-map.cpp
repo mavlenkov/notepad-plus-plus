@@ -2,9 +2,13 @@
 #include "menuCmdID.h"
 
 #include <QApplication>
+#include <QCheckBox>
+#include <QDialog>
+#include <QListWidget>
 #include <QDockWidget>
 #include <QMainWindow>
 #include <QScrollBar>
+#include <QSettings>
 #include <QTabWidget>
 #include <QTest>
 #include <QTimer>
@@ -54,12 +58,25 @@ QAction *command(QMainWindow &window, int id)
 	return nullptr;
 }
 
+QAction &action(QMainWindow &window, int id)
+{
+	auto *found = command(window, id);
+	check(found != nullptr, "menu command exists");
+	return *found;
+}
+
+void run(QAction &item)
+{
+	check(item.isEnabled(), ("expected available command " + item.text()).toUtf8().constData());
+	item.trigger();
+	QApplication::processEvents();
+}
+
 void exercise(QMainWindow &window)
 {
 	QElapsedTimer exerciseClock;
 	exerciseClock.start();
 	auto *tabs = window.findChild<QTabWidget *>("mainDocumentTabs");
-	check(tabs && tabs->count() == 5, "two plain documents, one C++ source and two wrap fixtures");
 	auto *toggle = command(window, IDM_VIEW_DOC_MAP);
 	check(toggle && toggle->isEnabled() && toggle->isCheckable(), "localized View menu command");
 	const bool russian = qgetenv("NPP_UI_LANGUAGE") == "russian";
@@ -72,18 +89,59 @@ void exercise(QMainWindow &window)
 		return nullptr;
 	};
 
-	if (qgetenv("PREVIEW_MAP_STAGE") == "reopen")
+	// Layout stages of the original docking boundary: an ordinary session
+	// saves and restores the visible panel, a -nosession window hides it by
+	// default unless its keep-state is on — and never rewrites the stored
+	// layout either way, except that the first-ever run of a fresh profile
+	// records what the temporary window itself had.
+	const QByteArray stage = qgetenv("PREVIEW_MAP_STAGE");
+	if (stage != "operate")
 	{
-		auto *dock = findDock();
-		check(dock && toggle->isChecked(), "visible map dock restored after restart");
-		check(dock->widget() && dock->widget()->isVisible() && dock->widget()->height() > 40, "map body visible after restart");
-		toggle->trigger();
-		settle(80);
-		check(!findDock() && !toggle->isChecked(), "toggle hides the restored dock");
-		check(window.close(), "normal close after restart");
-		std::printf("PASS document map restart restore %s\n", russian ? "russian" : "english");
+		const bool expectVisible = stage == "layoutverify" || stage == "tempon";
+		check((findDock() != nullptr) == expectVisible && toggle->isChecked() == expectVisible,
+			stage == "tempoff" ? "temporary window hides the stored-visible map with keep off"
+				: stage == "tempon" ? "temporary window shows the stored-visible map with keep on"
+				: stage == "layoutopen" || stage == "freshtemp" ? "map hidden before the user opens it"
+				: "visible map dock restored in the ordinary session");
+		if (stage == "layoutopen" || stage == "freshtemp")
+		{
+			toggle->trigger();
+			settle(90);
+			check(findDock() && toggle->isChecked(), "map opened by the user");
+		}
+		if (stage == "layoutverify" && qEnvironmentVariableIsSet("PREVIEW_MAP_SET_KEEP"))
+		{
+			// Turn the keep-state on through the real Preferences page — this
+			// also proves the localized Document Map checkbox of the original
+			// Multi-Instance & Date section exists in both languages.
+			const auto category = russian ? QStringLiteral("Режим Откр. и Дата") : QStringLiteral("Multi-Instance & Date");
+			QTimer::singleShot(0, [category, title] {
+				auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+				auto *list = dialog ? dialog->findChild<QListWidget *>() : nullptr;
+				check(list, "Preferences opened for the keep-state checkbox");
+				const auto entries = list->findItems(category, Qt::MatchExactly);
+				check(entries.size() == 1, "localized Multi-Instance category");
+				list->setCurrentItem(entries.first());
+				for (auto *option : dialog->findChildren<QCheckBox *>())
+					if (option->isVisible() && option->text() == title)
+					{
+						check(!option->isChecked(), "Document Map keep-state starts off");
+						option->click();
+						dialog->accept();
+						return;
+					}
+				qFatal("Document Map: missing localized keep-state checkbox 6188");
+			});
+			run(action(window, IDM_SETTING_PREFERENCE));
+			settle(90);
+			QSettings prefs(QSettings::IniFormat, QSettings::UserScope, "notepad-plus-plus", "linux-preview");
+			check(prefs.value("Panels/KeepDocumentMap", false).toBool(), "keep-state persisted through the Preferences dialog");
+		}
+		check(window.close(), "normal close of the layout stage");
+		std::printf("PASS document map %s %s\n", stage.constData(), russian ? "russian" : "english");
 		return;
 	}
+	check(tabs && tabs->count() == 5, "two plain documents, one C++ source and two wrap fixtures");
 
 	tabs->setCurrentIndex(0);
 	auto *source = qobject_cast<ScintillaEditBase *>(tabs->currentWidget());

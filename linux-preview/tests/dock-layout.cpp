@@ -48,10 +48,10 @@ void keepPanels(QMainWindow &window, bool document, bool clipboard)
 
 void verify(QMainWindow &window)
 {
-	// The layout is window chrome and is saved at every normal close, even for
-	// -nosession instances (upstream keeps it in config.xml, outside sessions).
-	// Every stage therefore both reads what the previous one published and
-	// leaves an explicit, self-consistent state for the next one.
+	// The layout is window chrome saved at the normal close of an ORDINARY
+	// window: a -nosession instance never overwrites it (the original copies
+	// the existing DockingManager node verbatim), so only ordinary stages of
+	// this chain publish positions — temporary stages verify what survives.
 	const auto mode = qgetenv("PREVIEW_DOCK_STAGE");
 	auto *docs = window.findChild<QDockWidget *>("documentList");
 	auto *clips = window.findChild<QDockWidget *>("clipboardHistory");
@@ -65,47 +65,46 @@ void verify(QMainWindow &window)
 	if (mode == "save")
 	{
 		expect(false, false, "fresh profile hides both panels");
+		keepPanels(window, true, false);
 		showDocs->trigger();
 		showClips->trigger();
 		window.addDockWidget(Qt::BottomDockWidgetArea, docs);
 	}
 	else if (mode == "isolated")
 	{
-		// -nosession still restores the saved layout, but the preferences hide
-		// panels that are not kept yet (fresh profile keeps nothing).
-		expect(false, false, "-nosession startup hides unkept panels");
-		keepPanels(window, true, false);
-		window.addDockWidget(Qt::LeftDockWidgetArea, docs);
-		showDocs->trigger();
-		require(docs->isVisible(), "kept panel shown again in isolated stage");
+		// The ordinary save published both panels visible with the document
+		// list docked at the bottom. This temporary window keeps only the
+		// document list: it stays visible at its docked position while the
+		// unkept clipboard history is hidden despite the stored layout.
+		expect(true, false, "-nosession keeps only the kept panel");
+		require(window.dockWidgetArea(docs) == Qt::BottomDockWidgetArea, "docking position restored in a temporary window");
+		keepPanels(window, false, true);
 	}
 	else if (mode == "keep-document")
 	{
-		// The isolated stage published docs visible on the left, clips hidden.
-		expect(true, false, "-nosession restores the kept document list");
-		require(window.dockWidgetArea(docs) == Qt::LeftDockWidgetArea, "docking position survives -nosession restart");
-		keepPanels(window, false, true);
-		showClips->trigger();
-		require(clips->isVisible(), "clipboard history shown before close");
+		// The swapped preferences now keep only the clipboard history.
+		expect(false, true, "swapped keep hides the document list, keeps the clipboard history");
 	}
 	else if (mode == "keep-clipboard")
 	{
-		// Both panels were visible at close, but the swapped preferences keep
-		// only the clipboard history: the document list is hidden at startup.
-		expect(false, true, "unkept panel hidden, kept panel restored");
-		showDocs->trigger();
-		require(docs->isVisible(), "document list reshown for the session stages");
+		// The first ordinary window after the temporary ones: nothing they
+		// showed or hid ever reached the stored layout, so everything the
+		// ordinary save wrote — both panels, the bottom position — is intact.
+		expect(true, true, "ordinary layout intact through every temporary window");
+		require(window.dockWidgetArea(docs) == Qt::BottomDockWidgetArea, "position intact through temporary windows");
+		clips->close();
+		require(!showClips->isChecked(), "dock close button synchronizes the menu");
+		window.addDockWidget(Qt::LeftDockWidgetArea, docs);
 	}
 	else if (mode == "restore")
 	{
-		expect(true, true, "session restart restores both panels");
-		require(window.dockWidgetArea(docs) == Qt::LeftDockWidgetArea, "docking position survives into the session mode");
-		clips->close();
-		require(!showClips->isChecked(), "dock close button synchronizes the menu");
+		expect(true, false, "close-button state persists across restart");
+		require(window.dockWidgetArea(docs) == Qt::LeftDockWidgetArea, "repositioned dock persists across restart");
 	}
 	else if (mode == "closed")
 	{
-		expect(true, false, "close-button state persists across restart");
+		expect(true, false, "final restart keeps the same layout");
+		require(window.dockWidgetArea(docs) == Qt::LeftDockWidgetArea, "final position unchanged");
 	}
 	else
 		qFatal("Dock layout: unknown stage");

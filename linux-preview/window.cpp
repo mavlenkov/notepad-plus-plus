@@ -364,6 +364,7 @@ constexpr auto keepDocumentList = "Panels/KeepDocumentList";
 constexpr auto keepClipboardHistory = "Panels/KeepClipboardHistory";
 constexpr auto keepFolderWorkspace = "Panels/KeepFolderWorkspace";
 constexpr auto keepProjectPanels = "Panels/KeepProjectPanels";
+constexpr auto keepDocumentMap = "Panels/KeepDocumentMap";
 constexpr auto workspaceState = "Panels/FolderWorkspace";
 constexpr auto keepFindDialog = "Search/findDlgAlwaysVisible";
 constexpr auto preferSearchDisk = "Search/FiF_ignoreunsavedChangesInOpenedFiles";
@@ -863,6 +864,13 @@ private:
 	WorkspacePanel *_workspace = nullptr;
 	std::array<ProjectPanel *, 3> _projects{};
 	bool _workspaceLoaded = false;
+	// A -nosession or session-busy instance is a temporary window: its panels
+	// are hidden by default at startup, so the visibility it shows is not the
+	// user's layout and must never overwrite it. The original keeps the whole
+	// DockingManager node verbatim for such instances (Parameters.cpp
+	// createXmlTreeFromGUIParams); only a first-ever run with no stored layout
+	// at all records what the temporary window itself had.
+	bool _temporaryWindow = false;
 	QTimer _documentListRefresh;
 	ViewOptions *_viewOptions;
 	UpstreamMenu _menus;
@@ -3056,7 +3064,8 @@ void PreviewWindow::addPreferencesMenu()
 		description->setWordWrap(true);
 		panelLayout->addWidget(description);
 		for (const auto &[id, key] : {std::pair{IDC_CHECK_CLIPBOARDHISTORY, keepClipboardHistory}, std::pair{IDC_CHECK_DOCLIST, keepDocumentList},
-			std::pair{IDC_CHECK_FILEBROWSER, keepFolderWorkspace}, std::pair{IDC_CHECK_PROJECTPANEL, keepProjectPanels}})
+			std::pair{IDC_CHECK_FILEBROWSER, keepFolderWorkspace}, std::pair{IDC_CHECK_PROJECTPANEL, keepProjectPanels},
+			std::pair{IDC_CHECK_DOCMAP, keepDocumentMap}})
 		{
 			auto *box = new QCheckBox(panelLabel(id), panels);
 			box->setChecked(_preferences.value(key, false).toBool());
@@ -6861,7 +6870,15 @@ bool PreviewWindow::checkProjectPanels()
 
 void PreviewWindow::saveDockLayout()
 {
-	_preferences.setValue(dockLayout, saveState());
+	// The original's -nosession branch of createXmlTreeFromGUIParams copies
+	// the existing DockingManager node verbatim: a temporary window must not
+	// replace the stored layout with the hidden-by-default panels it showed.
+	// Only when nothing was ever stored — the first-ever run of a fresh
+	// profile — does the temporary window's own layout get written, which is
+	// why a fresh portable that first runs -nosession with the map open shows
+	// it at the first ordinary start as well.
+	if (!(_temporaryWindow && _preferences.contains(QString::fromLatin1(dockLayout))))
+		_preferences.setValue(dockLayout, saveState());
 	if (_workspaceLoaded)
 	{
 		QByteArray data;
@@ -6874,6 +6891,7 @@ void PreviewWindow::saveDockLayout()
 
 void PreviewWindow::showWithDockLayout(bool noSession)
 {
+	_temporaryWindow = noSession;
 	const auto state = _preferences.value(dockLayout).toByteArray();
 	if (!state.isEmpty() && restoreState(state))
 	{
@@ -6891,6 +6909,12 @@ void PreviewWindow::showWithDockLayout(bool noSession)
 				for (auto *panel : _projects)
 					if (panel)
 						panel->hide();
+			// IDM_VIEW_DOC_MAP joins the original list of Notepad_plus.cpp:
+			// hidden in a temporary window unless its keep-state is on and the
+			// stored layout has it visible (pdi._isVisible && showPanel — the
+			// restored state above already supplies the visibility half).
+			if (!_preferences.value(keepDocumentMap, false).toBool() && _documentMap)
+				_documentMap->hide();
 		}
 	}
 	show();
