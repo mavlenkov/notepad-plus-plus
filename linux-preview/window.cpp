@@ -4336,7 +4336,7 @@ void PreviewWindow::showUserDefineDialog()
 	QObject::connect(combo, &QComboBox::currentIndexChanged, &dialog, sync);
 	sync();
 	auto applyFields = [&](NppUdl::Definition &def) {
-		def.extensions = ext->text().trimmed();
+		def.extensions = ext->text();
 		for (auto it = fields.begin(); it != fields.end(); ++it)
 			def.keywords[it.key()] = it.value()->text();
 		for (int row = 0; row < 24; ++row)
@@ -4386,11 +4386,17 @@ void PreviewWindow::showUserDefineDialog()
 		{
 			auto def = *old;
 			applyFields(def);
-			QString error;
-			if (!store.replace(index, def, &error))
+			// Byte-preservation boundary: merely opening/closing the dialog is
+			// not a write. Only an actual semantic field change enters the
+			// freshness-checked Store merge path.
+			if (!NppUdl::sameDefinition(def, *old))
 			{
-				errorBox(error);
-				return;
+				QString error;
+				if (!store.replace(index, def, &error))
+				{
+					errorBox(error);
+					return;
+				}
 			}
 		}
 		dialog.accept();
@@ -4410,7 +4416,10 @@ void PreviewWindow::showUserDefineDialog()
 		applyFields(def);
 		QString error;
 		if (!store.add(def, &error))
+		{
 			errorBox(error);
+			return;
+		}
 		store.reload();
 		refresh();
 		combo->setCurrentIndex(store.indexOfName(name));
@@ -4435,7 +4444,10 @@ void PreviewWindow::showUserDefineDialog()
 		applyFields(def);
 		QString error;
 		if (!store.replace(index, def, &error))
+		{
 			errorBox(error);
+			return;
+		}
 		store.reload();
 		refresh();
 		combo->setCurrentIndex(store.indexOfName(name));
@@ -4450,7 +4462,10 @@ void PreviewWindow::showUserDefineDialog()
 			return;
 		QString error;
 		if (!store.remove(index, &error))
+		{
 			errorBox(error);
+			return;
+		}
 		store.reload();
 		refresh();
 	});
@@ -4461,9 +4476,11 @@ void PreviewWindow::showUserDefineDialog()
 		int added = 0;
 		QString error;
 		if (!store.importFile(path, &added, &error))
+		{
 			errorBox(error);
-		else
-			QMessageBox::information(&dialog, QStringLiteral("User Defined Language"), QStringLiteral("Import successful."));
+			return;
+		}
+		QMessageBox::information(&dialog, QStringLiteral("User Defined Language"), QStringLiteral("Import successful."));
 		store.reload();
 		refresh();
 	});
@@ -4474,17 +4491,15 @@ void PreviewWindow::showUserDefineDialog()
 			return;
 		auto def = *old;
 		applyFields(def);
-		QString error;
-		if (!store.replace(index, def, &error))
-		{
-			errorBox(error);
-			return;
-		}
+		// Export must never rewrite the profile, especially when the user
+		// cancels the file dialog. It writes only the explicitly accepted target.
 		const QString path = QFileDialog::getSaveFileName(&dialog, QStringLiteral("Export"), def.name + QStringLiteral(".xml"), QStringLiteral("UDL (*.xml);;All files (*)"));
-		if (!path.isEmpty() && !store.exportDefinition(index, path, &error))
-			errorBox(error);
-		store.reload();
-		refresh();
+		if (!path.isEmpty())
+		{
+			QString error;
+			if (!store.exportDefinition(def, path, &error))
+				errorBox(error);
+		}
 	});
 	QHash<int, QString> before;
 	for (int i = 0; i < store.count(); ++i)

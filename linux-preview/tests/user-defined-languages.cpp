@@ -12,6 +12,8 @@
 #include <QDialog>
 #include <QDockWidget>
 #include <QFile>
+#include <QFileDialog>
+#include <QMessageBox>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -205,6 +207,23 @@ void functionStage()
 	finish(editor);
 }
 
+void restartStage()
+{
+	auto *window = mainWindow(); need(window, "window");
+	auto *tabs = window->findChild<QTabWidget *>(QStringLiteral("mainDocumentTabs")); need(tabs && tabs->count(), "tabs");
+	auto *editor = qobject_cast<ScintillaEditBase *>(tabs->currentWidget()); need(editor, "editor");
+	auto *action = udlAction(*window, QStringLiteral("regexGlobalTest"));
+	need(action && action->isChecked(), "edited UDL extension was not selected after restart");
+	const auto text = bytes(*editor);
+	const int keyword = text.indexOf("alpha");
+	need(keyword >= 0 && editor->send(SCI_GETSTYLEINDEXAT, keyword) == SCE_USER_STYLE_KEYWORD1, "edited UDL keyword not styled after restart");
+	need(editor->send(SCI_STYLEGETFORE, SCE_USER_STYLE_KEYWORD1) == 0x00ff00, "edited XML keyword colour not active after restart");
+	const auto *def = NppUdl::Store::instance().byName(QStringLiteral("regexGlobalTest"));
+	need(def && def->extensions.contains(QStringLiteral("rgx")) && def->keywords[SCE_USER_KWLIST_KEYWORDS1].contains(QStringLiteral("gamma")), "edited fields missing after restart");
+	std::puts("PASS UDL real edit persists through process restart");
+	finish(editor);
+}
+
 void editorStage()
 {
 	auto *window = mainWindow(); need(window, "window");
@@ -246,6 +265,12 @@ void editorStage()
 	const auto *edited = store.byName(QStringLiteral("regexGlobalTest"));
 	need(edited && edited->extensions.contains(QStringLiteral("rgx")), "dialog close did not save fields");
 	need(edited && edited->styles[SCE_USER_STYLE_KEYWORD1].foreground == NppUdl::colour(QStringLiteral("00FF00")), "dialog close did not save style colour");
+	QFile separateFile(edited->sourcePath);
+	need(separateFile.open(QIODevice::ReadOnly), "edited separate XML unreadable");
+	const QByteArray mergedXml = separateFile.readAll();
+	need(mergedXml.contains("rootKeep=") && mergedXml.contains("root-comment") && mergedXml.contains("ForeignRoot") &&
+		mergedXml.contains("inside-language-comment") && mergedXml.contains("ForeignInLang") && mergedXml.contains("nested value="),
+		"real edit dropped foreign XML nodes or comments");
 	auto *action = udlAction(*window, QStringLiteral("regexGlobalTest"));
 	need(action && action->isChecked(), "menu did not retain active UDL after dialog edit");
 	// Import/export is a real XML round trip: the exported file is read back
@@ -310,12 +335,215 @@ void safetyStage()
 	finish(editor);
 }
 
+QByteArray fileBytes(const QString &path)
+{
+	QFile file(path);
+	return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray();
+}
+
+void triggerUdlDialog(QMainWindow &window)
+{
+	for (auto *action : window.findChildren<QAction *>())
+		if (action->data().toInt() == IDM_LANG_USER_DLG) { action->trigger(); return; }
+	need(false, "UDL dialog command missing");
+}
+
+void selectUdl(QDialog *dialog, const QString &name)
+{
+	need(dialog && dialog->objectName() == QStringLiteral("userDefineDialog"), "define dialog did not open");
+	auto *combo = dialog->findChild<QComboBox *>(QStringLiteral("udlLanguageCombo"));
+	need(combo, "language combo missing");
+	const int row = combo->findText(name);
+	need(row >= 0, "language row missing");
+	combo->setCurrentIndex(row);
+}
+
+void preservationStage()
+{
+	auto *window = mainWindow(); need(window, "window");
+	auto *tabs = window->findChild<QTabWidget *>(QStringLiteral("mainDocumentTabs")); need(tabs && tabs->count(), "tabs");
+	auto *editor = qobject_cast<ScintillaEditBase *>(tabs->currentWidget()); need(editor, "editor");
+	auto &store = NppUdl::Store::instance();
+	const QString defaultPath = store.defaultPath();
+	const QString separatePath = store.byName(QStringLiteral("regexGlobalTest"))->sourcePath;
+	const QString sparsePath = store.byName(QStringLiteral("Sparse"))->sourcePath;
+	const QByteArray defaultBefore = fileBytes(defaultPath), separateBefore = fileBytes(separatePath), sparseBefore = fileBytes(sparsePath);
+	need(defaultBefore.contains("ForeignRoot") && separateBefore.contains("ForeignInLang"), "foreign fixture missing");
+
+	// Open + Close with no edits: byte-for-byte no write at all. Sparse first
+	// proves that absent optional style nodes do not count as a synthetic edit.
+	for (const QString &name : {QStringLiteral("Sparse"), QStringLiteral("regexGlobalTest")})
+	{
+		QTimer::singleShot(250, [name] {
+			auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+			selectUdl(dialog, name);
+			dialog->findChild<QPushButton *>(QStringLiteral("udlClose"))->click();
+		});
+		triggerUdlDialog(*window);
+		settle(150);
+	}
+	need(fileBytes(defaultPath) == defaultBefore && fileBytes(separatePath) == separateBefore && fileBytes(sparsePath) == sparseBefore, "unchanged close rewrote profile");
+
+	// Export + cancel before any filename is accepted: still no profile write.
+	QTimer::singleShot(250, [] {
+		auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+		selectUdl(dialog, QStringLiteral("regexGlobalTest"));
+		auto *save = dialog->findChild<QPushButton *>(QStringLiteral("udlSaveAs"));
+		need(save, "export button missing");
+		QTimer::singleShot(250, [] {
+			if (auto *fileDialog = qobject_cast<QFileDialog *>(QApplication::activeModalWidget()))
+				fileDialog->reject();
+			else if (auto *modal = qobject_cast<QDialog *>(QApplication::activeModalWidget()); modal && modal->objectName() != QStringLiteral("userDefineDialog"))
+				modal->reject();
+		});
+		save->click();
+		dialog->findChild<QPushButton *>(QStringLiteral("udlClose"))->click();
+	});
+	triggerUdlDialog(*window);
+	settle(250);
+	need(fileBytes(defaultPath) == defaultBefore && fileBytes(separatePath) == separateBefore, "cancelled export rewrote profile");
+
+	// A valid external insertion while this dialog is dirty is a freshness
+	// conflict: explicit refusal, foreign bytes intact, user input still present.
+	QTimer::singleShot(250, [defaultPath] {
+		auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+		selectUdl(dialog, QStringLiteral("DefaultLang"));
+		auto *keywords = dialog->findChild<QLineEdit *>(QStringLiteral("udlKeywords1"));
+		need(keywords, "keywords field missing");
+		keywords->setText(QStringLiteral("stale-input-token"));
+		QString xml = QString::fromUtf8(fileBytes(defaultPath));
+		xml.replace(QStringLiteral("</NotepadPlus>"), QStringLiteral("<UserLang name=\"ExternalNew\" ext=\"exn\" udlVersion=\"2.1\"><Settings><Global /></Settings><KeywordLists /><Styles /></UserLang></NotepadPlus>"));
+		QFile out(defaultPath); need(out.open(QIODevice::WriteOnly), "external write fixture failed");
+		out.write(xml.toUtf8()); out.close();
+		QTimer::singleShot(350, [dialog, keywords] {
+			if (auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget()))
+				box->accept();
+			QApplication::processEvents();
+			need(QApplication::activeModalWidget() == dialog, "freshness failure did not keep editor dialog open");
+			need(keywords->text() == QStringLiteral("stale-input-token"), "freshness failure discarded user input");
+			dialog->reject();
+		});
+		dialog->findChild<QPushButton *>(QStringLiteral("udlClose"))->click();
+	});
+	triggerUdlDialog(*window);
+	settle(250);
+	const QByteArray externallyKept = fileBytes(defaultPath);
+	need(externallyKept.contains("ExternalNew") && !externallyKept.contains("stale-input-token"), "external edit was overwritten or stale input committed");
+	need(externallyKept.contains("ForeignRoot") && externallyKept.contains("root-comment"), "foreign default XML lost in freshness refusal");
+	std::puts("PASS UDL XML preservation: unchanged close, cancelled export and external freshness refusal");
+	finish(editor);
+}
+
+void writeMarker(const QString &path)
+{
+	QFile file(path); need(file.open(QIODevice::WriteOnly), "sync marker write failed"); file.write("1");
+}
+bool waitMarker(const QString &path, int timeoutMs)
+{
+	for (int elapsed = 0; elapsed < timeoutMs; elapsed += 100)
+	{
+		if (QFile::exists(path)) return true;
+		QTest::qWait(100); QApplication::processEvents();
+	}
+	return false;
+}
+
+void operationSafetyStage()
+{
+	auto *window = mainWindow(); need(window, "window");
+	auto *tabs = window->findChild<QTabWidget *>(QStringLiteral("mainDocumentTabs")); need(tabs && tabs->count(), "tabs");
+	auto *editor = qobject_cast<ScintillaEditBase *>(tabs->currentWidget()); need(editor, "editor");
+	auto &store = NppUdl::Store::instance();
+	const QString defaultPath = store.defaultPath();
+	const QByteArray original = fileBytes(defaultPath);
+	// Make a valid external edit after this process loaded the profile. Every
+	// mutating Store route using that file must fail closed and byte-preserve it.
+	QString external = QString::fromUtf8(original);
+	external.replace(QStringLiteral("</NotepadPlus>"), QStringLiteral("<UserLang name=\"ExternalOperation\" ext=\"exo\" udlVersion=\"2.1\"><Settings><Global /></Settings><KeywordLists /><Styles /></UserLang></NotepadPlus>"));
+	{
+		QFile out(defaultPath); need(out.open(QIODevice::WriteOnly), "external fixture write failed");
+		out.write(external.toUtf8());
+	}
+	const QByteArray externalBytes = fileBytes(defaultPath);
+	QString error;
+	NppUdl::Definition added;
+	added.name = QStringLiteral("AddConflict");
+	added.extensions = QStringLiteral("adc");
+	need(!store.add(added, &error), "add overwrote externally changed XML");
+	need(fileBytes(defaultPath) == externalBytes, "add changed bytes despite refusal");
+	const int index = store.indexOfName(QStringLiteral("DefaultLang"));
+	need(index >= 0, "DefaultLang missing");
+	auto replacement = *store.at(index);
+	replacement.name = QStringLiteral("RenamedConflict");
+	need(!store.replace(index, replacement, &error), "rename overwrote externally changed XML");
+	need(fileBytes(defaultPath) == externalBytes, "rename changed bytes despite refusal");
+	need(!store.remove(index, &error), "remove overwrote externally changed XML");
+	need(fileBytes(defaultPath) == externalBytes, "remove changed bytes despite refusal");
+	int addedCount = 0;
+	need(!store.importFile(QStringLiteral("markdown-import.xml"), &addedCount, &error), "import overwrote externally changed XML");
+	need(fileBytes(defaultPath) == externalBytes, "import changed bytes despite refusal");
+	need(externalBytes.contains("ForeignRoot") && externalBytes.contains("root-comment") && externalBytes.contains("ExternalOperation"), "operation refusals lost foreign or external data");
+	std::puts("PASS UDL create/rename/remove/import freshness refusals");
+	finish(editor);
+}
+
+void concurrentStage()
+{
+	auto *window = mainWindow(); need(window, "window");
+	auto *tabs = window->findChild<QTabWidget *>(QStringLiteral("mainDocumentTabs")); need(tabs && tabs->count(), "tabs");
+	auto *editor = qobject_cast<ScintillaEditBase *>(tabs->currentWidget()); need(editor, "editor");
+	const QString sync = QString::fromUtf8(qgetenv("PREVIEW_UDL_SYNC"));
+	const QByteArray role = qgetenv("PREVIEW_UDL_ROLE");
+	const QString token = role == "a" ? QStringLiteral("process-alpha-token") : QStringLiteral("process-beta-token");
+	QTimer::singleShot(300, [role, sync, token] {
+		auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+		selectUdl(dialog, QStringLiteral("DefaultLang"));
+		auto *keywords = dialog->findChild<QLineEdit *>(QStringLiteral("udlKeywords1"));
+		keywords->setText(token);
+		if (role == "a")
+		{
+			writeMarker(sync + QStringLiteral("/a-ready"));
+			need(waitMarker(sync + QStringLiteral("/b-done"), 15000), "second UDL process did not commit");
+			QTimer::singleShot(350, [dialog] {
+				if (auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget())) box->accept();
+				QApplication::processEvents();
+				QTimer::singleShot(150, [dialog] { dialog->reject(); });
+			});
+		}
+		else
+		{
+			need(waitMarker(sync + QStringLiteral("/a-ready"), 15000), "first UDL process did not become ready");
+		}
+		dialog->findChild<QPushButton *>(QStringLiteral("udlClose"))->click();
+		if (role == "b")
+			writeMarker(sync + QStringLiteral("/b-done"));
+	});
+	triggerUdlDialog(*window);
+	settle(300);
+	if (role == "a")
+	{
+		const QByteArray xml = fileBytes(NppUdl::Store::instance().defaultPath());
+		need(xml.contains("process-beta-token") && !xml.contains("process-alpha-token"), "stale concurrent process overwrote accepted edit");
+		std::puts("PASS concurrent UDL stale writer refusal");
+	}
+	else
+	{
+		need(fileBytes(NppUdl::Store::instance().defaultPath()).contains("process-beta-token"), "first concurrent process did not save normal edit");
+		std::puts("PASS concurrent UDL first writer save");
+	}
+	finish(editor);
+}
+
 void stage()
 {
 	const QByteArray mode = qgetenv("PREVIEW_UDL_MODE");
 	if (mode == "function") functionStage();
 	else if (mode == "editor") editorStage();
+	else if (mode == "restart") restartStage();
 	else if (mode == "safety") safetyStage();
+	else if (mode == "preservation") preservationStage();
+	else if (mode == "concurrent") concurrentStage();
+	else if (mode == "operation-safety") operationSafetyStage();
 	else lexerStage();
 }
 void schedule() { QTimer::singleShot(500, [] { stage(); }); }

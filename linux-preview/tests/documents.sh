@@ -728,6 +728,22 @@ if [[ $probe == user-defined-languages ]]; then
 <?xml version="1.0" encoding="UTF-8" ?>
 <NotepadPlus><UserLang name="regexGlobalTest" ext="rgt" udlVersion="2.1"><Settings><Global caseIgnored="no" allowFoldOfComments="no" foldCompact="no" forcePureLC="0" decimalSeparator="0" /><Prefix Keywords1="no" Keywords2="no" Keywords3="no" Keywords4="no" Keywords5="no" Keywords6="no" Keywords7="no" Keywords8="no" /></Settings><KeywordLists><Keywords name="Comments">00// 01 02 03/* 04*/</Keywords><Keywords name="Numbers, prefix1"></Keywords><Keywords name="Numbers, prefix2"></Keywords><Keywords name="Numbers, extras1"></Keywords><Keywords name="Numbers, extras2"></Keywords><Keywords name="Numbers, suffix1"></Keywords><Keywords name="Numbers, suffix2"></Keywords><Keywords name="Numbers, range"></Keywords><Keywords name="Operators1"></Keywords><Keywords name="Operators2"></Keywords><Keywords name="Folders in code1, open"></Keywords><Keywords name="Folders in code1, middle"></Keywords><Keywords name="Folders in code1, close"></Keywords><Keywords name="Folders in code2, open"></Keywords><Keywords name="Folders in code2, middle"></Keywords><Keywords name="Folders in code2, close"></Keywords><Keywords name="Folders in comment, open"></Keywords><Keywords name="Folders in comment, middle"></Keywords><Keywords name="Folders in comment, close"></Keywords><Keywords name="Keywords1">alpha beta</Keywords><Keywords name="Keywords2"></Keywords><Keywords name="Keywords3"></Keywords><Keywords name="Keywords4"></Keywords><Keywords name="Keywords5"></Keywords><Keywords name="Keywords6"></Keywords><Keywords name="Keywords7"></Keywords><Keywords name="Keywords8"></Keywords><Keywords name="Delimiters">00( 01 02) 03 04 05 06 07 08 09 10 11 12 13 14 15 16 17 18 19 20 21 22 23</Keywords></KeywordLists><Styles><WordsStyle name="DEFAULT" fgColor="000000" bgColor="FFFFFF" fontStyle="0" nesting="0" /><WordsStyle name="COMMENTS" fgColor="008000" bgColor="FFFFFF" fontStyle="0" nesting="0" /><WordsStyle name="LINE COMMENTS" fgColor="008000" bgColor="FFFFFF" fontStyle="0" nesting="0" /><WordsStyle name="NUMBERS" fgColor="000000" bgColor="FFFFFF" fontStyle="0" nesting="0" /><WordsStyle name="KEYWORDS1" fgColor="FF0000" bgColor="FFFFFF" fontStyle="1" nesting="0" /><WordsStyle name="KEYWORDS2" fgColor="000000" bgColor="FFFFFF" fontStyle="0" nesting="0" /><WordsStyle name="KEYWORDS3" fgColor="000000" bgColor="FFFFFF" fontStyle="0" nesting="0" /><WordsStyle name="KEYWORDS4" fgColor="000000" bgColor="FFFFFF" fontStyle="0" nesting="0" /><WordsStyle name="KEYWORDS5" fgColor="000000" bgColor="FFFFFF" fontStyle="0" nesting="0" /><WordsStyle name="KEYWORDS6" fgColor="000000" bgColor="FFFFFF" fontStyle="0" nesting="0" /><WordsStyle name="KEYWORDS7" fgColor="000000" bgColor="FFFFFF" fontStyle="0" nesting="0" /><WordsStyle name="KEYWORDS8" fgColor="000000" bgColor="FFFFFF" fontStyle="0" nesting="0" /><WordsStyle name="OPERATORS" fgColor="000000" bgColor="FFFFFF" fontStyle="0" nesting="0" /><WordsStyle name="FOLDER IN CODE1" fgColor="000000" bgColor="FFFFFF" fontStyle="0" nesting="0" /><WordsStyle name="FOLDER IN CODE2" fgColor="000000" bgColor="FFFFFF" fontStyle="0" nesting="0" /><WordsStyle name="FOLDER IN COMMENT" fgColor="000000" bgColor="FFFFFF" fontStyle="0" nesting="0" /><WordsStyle name="DELIMITERS1" fgColor="0000FF" bgColor="FFFFFF" fontStyle="0" nesting="0" /><WordsStyle name="DELIMITERS2" fgColor="000000" bgColor="FFFFFF" fontStyle="0" nesting="0" /><WordsStyle name="DELIMITERS3" fgColor="000000" bgColor="FFFFFF" fontStyle="0" nesting="0" /><WordsStyle name="DELIMITERS4" fgColor="000000" bgColor="FFFFFF" fontStyle="0" nesting="0" /><WordsStyle name="DELIMITERS5" fgColor="000000" bgColor="FFFFFF" fontStyle="0" nesting="0" /><WordsStyle name="DELIMITERS6" fgColor="000000" bgColor="FFFFFF" fontStyle="0" nesting="0" /><WordsStyle name="DELIMITERS7" fgColor="000000" bgColor="FFFFFF" fontStyle="0" nesting="0" /><WordsStyle name="DELIMITERS8" fgColor="000000" bgColor="FFFFFF" fontStyle="0" nesting="0" /></Styles></UserLang></NotepadPlus>
 UDLX
+    python3 - "$cfg/userDefineLangs/regexGlobalTest.xml" <<'PYFOREIGN'
+import sys
+from pathlib import Path
+path = Path(sys.argv[1])
+text = path.read_text(encoding="utf-8")
+text = text.replace('<NotepadPlus>', '<NotepadPlus rootKeep="yes"><!--root-comment--><ForeignRoot keep="yes" />', 1)
+text = text.replace('</KeywordLists>', '</KeywordLists><!--inside-language-comment--><ForeignInLang keep="yes"><nested value="1" /></ForeignInLang>', 1)
+path.write_text(text, encoding="utf-8")
+# The common default file intentionally carries the same foreign data shape.
+default = text.replace('name="regexGlobalTest"', 'name="DefaultLang"').replace('ext="rgt"', 'ext="dfu"')
+(path.parent.parent / "userDefineLang.xml").write_text(default, encoding="utf-8")
+PYFOREIGN
+    cat > "$cfg/userDefineLangs/Sparse.xml" <<'SPARSEX'
+<?xml version="1.0" encoding="UTF-8" ?>
+<NotepadPlus sparseRoot="kept"><UserLang name="Sparse" ext="sps" udlVersion="2.1"><Settings><Global caseIgnored="no" /></Settings><KeywordLists><Keywords name="Keywords1">sparseword</Keywords></KeywordLists><Styles /></UserLang></NotepadPlus>
+SPARSEX
     cp "$repo/PowerEditor/installer/filesForTesting/overrideMap.xml" "$cfg/functionList/overrideMap.xml"
     cp "$repo/PowerEditor/installer/filesForTesting/regexGlobalTest.xml" "$cfg/functionList/regexGlobalTest.xml"
     printf 'alpha // note\n(outer (inner x))\n(second)\n' > sample.rgt
@@ -765,6 +781,28 @@ PYNPPUDL
     cp -a "$case_dir/udlcfg/notepad-plus-plus" "$case_dir/editudlcfg/"
     timeout 30s "${probe_env[@]}" XDG_CONFIG_HOME="$case_dir/editudlcfg" NPP_UI_LANGUAGE=english PREVIEW_UDL_MODE=editor \
         "$preview/work/npp-linux-preview" -nosession sample.rgt
+    timeout 30s "${probe_env[@]}" XDG_CONFIG_HOME="$case_dir/editudlcfg" NPP_UI_LANGUAGE=english PREVIEW_UDL_MODE=preservation \
+        "$preview/work/npp-linux-preview" -nosession second.txt
+    timeout 30s "${probe_env[@]}" XDG_CONFIG_HOME="$case_dir/editudlcfg" NPP_UI_LANGUAGE=english PREVIEW_UDL_MODE=restart \
+        "$preview/work/npp-linux-preview" -nosession sample.rgt
+    # Two simultaneous editor processes sharing one profile. A holds an open
+    # dirty dialog, B commits first; A must get a freshness refusal without
+    # erasing B's accepted edit or exposing neither input nor foreign bytes.
+    mkdir -p "$case_dir/concurrentudlcfg" "$case_dir/udl-sync"
+    cp -a "$case_dir/udlcfg/notepad-plus-plus" "$case_dir/concurrentudlcfg/"
+    timeout 40s "${probe_env[@]}" XDG_CONFIG_HOME="$case_dir/concurrentudlcfg" NPP_UI_LANGUAGE=english PREVIEW_UDL_MODE=concurrent PREVIEW_UDL_ROLE=a PREVIEW_UDL_SYNC="$case_dir/udl-sync" \
+        "$preview/work/npp-linux-preview" -multiInst -nosession second.txt >proc-a.log 2>&1 & pid_a=$!
+    timeout 40s "${probe_env[@]}" XDG_CONFIG_HOME="$case_dir/concurrentudlcfg" NPP_UI_LANGUAGE=english PREVIEW_UDL_MODE=concurrent PREVIEW_UDL_ROLE=b PREVIEW_UDL_SYNC="$case_dir/udl-sync" \
+        "$preview/work/npp-linux-preview" -multiInst -nosession second.txt >proc-b.log 2>&1 & pid_b=$!
+    rc_a=0; rc_b=0
+    wait "$pid_a" || rc_a=$?
+    wait "$pid_b" || rc_b=$?
+    cat proc-a.log proc-b.log
+    [[ $rc_a == 0 && $rc_b == 0 ]] || { echo "FAIL concurrent UDL processes rc_a=$rc_a rc_b=$rc_b" >&2; cat proc-a.log proc-b.log >&2; exit 1; }
+    mkdir -p "$case_dir/operationudlcfg"
+    cp -a "$case_dir/udlcfg/notepad-plus-plus" "$case_dir/operationudlcfg/"
+    timeout 30s "${probe_env[@]}" XDG_CONFIG_HOME="$case_dir/operationudlcfg" NPP_UI_LANGUAGE=english PREVIEW_UDL_MODE=operation-safety \
+        "$preview/work/npp-linux-preview" -nosession second.txt
     # Destructive-file boundaries in separate profiles: malformed XML is never
     # rewritten, and a refused write rolls back instead of leaving a memory-only UDL.
     printf '<NotepadPlus><UserLang name="broken"' > invalid-import.xml

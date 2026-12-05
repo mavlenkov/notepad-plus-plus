@@ -4,6 +4,8 @@
 #include <algorithm>
 
 #include <QCoreApplication>
+#include <QCryptographicHash>
+#include <QLockFile>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -119,6 +121,26 @@ struct Definition
 	std::array<QString, SCE_USER_KWLIST_TOTAL> keywords{};
 	std::array<Style, 24> styles{};
 };
+
+inline bool sameStyle(const Style &a, const Style &b)
+{
+	return a.foreground == b.foreground && a.background == b.background &&
+		a.fontStyle == b.fontStyle && a.fontSize == b.fontSize && a.colorStyle == b.colorStyle &&
+		a.nesting == b.nesting && a.fontName == b.fontName;
+}
+
+inline bool sameDefinition(const Definition &a, const Definition &b)
+{
+	if (a.name != b.name || a.extensions != b.extensions || a.caseIgnored != b.caseIgnored ||
+		a.allowFoldOfComments != b.allowFoldOfComments || a.foldCompact != b.foldCompact ||
+		a.forcePureLC != b.forcePureLC || a.decimalSeparator != b.decimalSeparator ||
+		a.prefix != b.prefix || a.keywords != b.keywords)
+		return false;
+	for (int i = 0; i < 24; ++i)
+		if (!sameStyle(a.styles[i], b.styles[i]))
+			return false;
+	return true;
+}
 
 inline bool yes(const QString &value) { return value.compare(QLatin1String("yes"), Qt::CaseInsensitive) == 0 || value == QLatin1String("true") || value == QLatin1String("1"); }
 
@@ -282,6 +304,7 @@ public:
 		_definitions.clear();
 		_defaultMalformed = false;
 		_malformedFiles.clear();
+		_revisions.clear();
 		if (_profileDir.isEmpty())
 			return;
 		loadFile(_profileDir + QStringLiteral("/userDefineLang.xml"), false);
@@ -389,8 +412,8 @@ public:
 		const auto before = _definitions;
 		_definitions[index] = def;
 		// Definitions loaded from userDefineLangs/name.xml stay in their own file;
-		// the other UserLang nodes of that file are preserved byte-for-byte in the DOM.
-		const bool ok = !separate.isEmpty() && separate != defaultPath() ? saveSeparate(index, oldName, error) : saveDefault(error);
+		// the other UserLang nodes of that file are preserved in the existing DOM.
+		const bool ok = !separate.isEmpty() && separate != defaultPath() ? saveSeparate(index, oldName, error) : saveDefault(error, oldName, def.name);
 		if (!ok)
 		{
 			_definitions = before;
@@ -419,10 +442,7 @@ public:
 		const auto before = _definitions;
 		_definitions.removeAt(index);
 		bool ok = false;
-		if (!separate.isEmpty() && separate != defaultPath())
-			ok = removeFromSeparate(separate, name, error);
-		else
-			ok = saveDefault(error);
+		ok = removeFromSeparate(separate.isEmpty() ? defaultPath() : separate, name, error);
 		if (!ok)
 		{
 			_definitions = before;
@@ -434,15 +454,18 @@ public:
 	bool exportDefinition(int index, const QString &path, QString *error) const
 	{
 		const auto *def = at(index);
-		if (!def)
-			return false;
+		return def && exportDefinition(*def, path, error);
+	}
+
+	bool exportDefinition(const Definition &def, const QString &path, QString *error) const
+	{
 		QSaveFile file(path);
 		if (!file.open(QIODevice::WriteOnly))
 		{
 			if (error) *error = file.errorString();
 			return false;
 		}
-		file.write(documentFor(*def).toByteArray(2));
+		file.write(documentFor(def).toByteArray(2));
 		if (!file.commit())
 		{
 			if (error) *error = file.errorString();
@@ -501,38 +524,27 @@ public:
 
 	QString defaultPath() const { return _profileDir + QStringLiteral("/userDefineLang.xml"); }
 
-	bool saveDefault(QString *error)
+	bool saveDefault(QString *error, const QString &oldName = {}, const QString &renamedName = {})
 	{
 		if (_defaultMalformed)
 		{
 			if (error) *error = QStringLiteral("userDefineLang.xml is not valid XML; it was left unchanged");
 			return false;
 		}
-		QDomDocument combined;
-		combined.appendChild(combined.createProcessingInstruction(QStringLiteral("xml"), QStringLiteral("version=\"1.0\" encoding=\"UTF-8\"")));
-		auto root = combined.createElement(QStringLiteral("NotepadPlus"));
-		combined.appendChild(root);
-		for (const auto &def : _definitions)
-		{
-			if (!def.sourcePath.isEmpty() && def.sourcePath != defaultPath())
-				continue;
-			auto single = documentFor(def);
-			auto node = single.documentElement().firstChildElement(QStringLiteral("UserLang"));
-			root.appendChild(combined.importNode(node, true));
-		}
-		QSaveFile file(defaultPath());
-		if (!file.open(QIODevice::WriteOnly))
-		{
-			if (error) *error = file.errorString();
-			return false;
-		}
-		file.write(combined.toByteArray(2));
-		if (!file.commit())
-		{
-			if (error) *error = file.errorString();
-			return false;
-		}
-		return true;
+		return writeMerged(defaultPath(), [&](QDomDocument &doc) {
+			for (const auto &def : _definitions)
+			{
+				if (!def.sourcePath.isEmpty() && def.sourcePath != defaultPath())
+					continue;
+				const QString lookup = !oldName.isEmpty() && def.name == renamedName ? oldName : def.name;
+				auto node = findUserLang(doc, lookup);
+				if (node.isNull())
+					appendUserLang(doc, def);
+				else
+					updateUserLangNode(doc, node, def);
+			}
+			return true;
+		}, error);
 	}
 
 private:
@@ -540,18 +552,26 @@ private:
 	bool _configured = false;
 	bool _defaultMalformed = false;
 	QSet<QString> _malformedFiles;
+	struct Revision { bool exists = false; QByteArray hash; };
+	QHash<QString, Revision> _revisions;
 	QVector<Definition> _definitions;
 
 	void loadFile(const QString &path, bool separate)
 	{
 		QFile file(path);
 		if (!file.open(QIODevice::ReadOnly))
-			return;
-		QDomDocument doc;
-		if (!doc.setContent(&file, false))
 		{
-			// Bad user XML is ignored for highlighting and is explicitly protected:
-			// no later editor/import action may replace it with a partial rewrite.
+			_revisions.insert(path, {});
+			return;
+		}
+		const QByteArray original = file.readAll();
+		_revisions.insert(path, {true, digest(original)});
+		QDomDocument doc;
+		if (!doc.setContent(original, false) || doc.documentElement().tagName() != QStringLiteral("NotepadPlus"))
+		{
+			// Bad or foreign-schema user XML is ignored for highlighting and is
+			// explicitly protected: no later editor/import action may replace it
+			// with a partial rewrite.
 			_malformedFiles.insert(path);
 			if (path == defaultPath())
 				_defaultMalformed = true;
@@ -567,97 +587,207 @@ private:
 		}
 	}
 
-	bool saveSeparate(int index, const QString &oldName, QString *error)
+	static QByteArray digest(const QByteArray &bytes)
 	{
-		const auto *def = at(index);
-		if (!def || def->sourcePath.isEmpty())
-			return false;
-		QFile input(def->sourcePath);
-		if (!input.open(QIODevice::ReadOnly))
-		{
-			if (error) *error = input.errorString();
-			return false;
-		}
-		QDomDocument doc;
-		if (!doc.setContent(&input, false))
-		{
-			if (error) *error = QStringLiteral("source UDL XML is invalid; it was left unchanged");
-			return false;
-		}
-		auto replacementDoc = documentFor(*def);
-		auto replacement = replacementDoc.documentElement().firstChildElement(QStringLiteral("UserLang"));
-		bool replaced = false;
-		for (auto node = doc.documentElement().firstChildElement(QStringLiteral("UserLang")); !node.isNull(); node = node.nextSiblingElement(QStringLiteral("UserLang")))
-			if (node.attribute(QStringLiteral("name")).compare(oldName, Qt::CaseInsensitive) == 0)
-			{
-				doc.documentElement().replaceChild(doc.importNode(replacement, true), node);
-				replaced = true;
-				break;
-			}
-		if (!replaced)
-			doc.documentElement().appendChild(doc.importNode(replacement, true));
-		QSaveFile file(def->sourcePath);
-		if (!file.open(QIODevice::WriteOnly))
-		{
-			if (error) *error = file.errorString();
-			return false;
-		}
-		file.write(doc.toByteArray(2));
-		if (!file.commit())
-		{
-			if (error) *error = file.errorString();
-			return false;
-		}
-		return true;
+		return QCryptographicHash::hash(bytes, QCryptographicHash::Sha256);
 	}
 
-	bool removeFromSeparate(const QString &path, const QString &name, QString *error)
+	static QDomElement findUserLang(QDomDocument &doc, const QString &name)
 	{
-		QFile input(path);
-		if (!input.open(QIODevice::ReadOnly))
+		for (auto node = doc.documentElement().firstChildElement(QStringLiteral("UserLang")); !node.isNull(); node = node.nextSiblingElement(QStringLiteral("UserLang")))
+			if (node.attribute(QStringLiteral("name")).compare(name, Qt::CaseInsensitive) == 0)
+				return node;
+		return {};
+	}
+
+	static QDomElement ensureChild(QDomDocument &doc, QDomElement &parent, const QString &name)
+	{
+		auto child = parent.firstChildElement(name);
+		if (child.isNull())
 		{
-			if (error) *error = input.errorString();
+			child = doc.createElement(name);
+			parent.appendChild(child);
+		}
+		return child;
+	}
+
+	static void replaceTextPreserveForeignNodes(QDomDocument &doc, QDomElement &node, const QString &text)
+	{
+		for (auto child = node.firstChild(); !child.isNull();)
+		{
+			auto next = child.nextSibling();
+			if (child.isText() || child.isCDATASection())
+				node.removeChild(child);
+			child = next;
+		}
+		node.appendChild(doc.createTextNode(text));
+	}
+
+	static void appendUserLang(QDomDocument &doc, const Definition &def)
+	{
+		auto single = documentFor(def);
+		auto node = single.documentElement().firstChildElement(QStringLiteral("UserLang"));
+		if (doc.documentElement().isNull())
+			doc.appendChild(doc.createElement(QStringLiteral("NotepadPlus")));
+		doc.documentElement().appendChild(doc.importNode(node, true));
+	}
+
+	// Update only the understood schema values of an existing node. Unknown
+	// attributes, foreign child elements and comments stay in the DOM; keywords
+	// and styles are patched in place rather than replacing the whole language.
+	static void updateUserLangNode(QDomDocument &doc, QDomElement &node, const Definition &def)
+	{
+		node.setAttribute(QStringLiteral("name"), def.name);
+		node.setAttribute(QStringLiteral("ext"), def.extensions);
+		node.setAttribute(QStringLiteral("udlVersion"), QStringLiteral("2.1"));
+		auto settings = ensureChild(doc, node, QStringLiteral("Settings"));
+		auto global = ensureChild(doc, settings, QStringLiteral("Global"));
+		global.setAttribute(QStringLiteral("caseIgnored"), def.caseIgnored ? "yes" : "no");
+		global.setAttribute(QStringLiteral("allowFoldOfComments"), def.allowFoldOfComments ? "yes" : "no");
+		global.setAttribute(QStringLiteral("foldCompact"), def.foldCompact ? "yes" : "no");
+		global.setAttribute(QStringLiteral("forcePureLC"), def.forcePureLC);
+		global.setAttribute(QStringLiteral("decimalSeparator"), def.decimalSeparator);
+		auto prefix = ensureChild(doc, settings, QStringLiteral("Prefix"));
+		for (int i = 0; i < 8; ++i)
+			prefix.setAttribute(QStringLiteral("Keywords%1").arg(i + 1), def.prefix[i] ? "yes" : "no");
+		auto lists = ensureChild(doc, node, QStringLiteral("KeywordLists"));
+		QHash<int, QDomElement> keywordNodes;
+		for (auto child = lists.firstChildElement(QStringLiteral("Keywords")); !child.isNull(); child = child.nextSiblingElement(QStringLiteral("Keywords")))
+		{
+			const int id = keywordIds().value(child.attribute(QStringLiteral("name")), -1);
+			if (id >= 0 && !keywordNodes.contains(id))
+				keywordNodes.insert(id, child);
+		}
+		for (int i = 0; i < SCE_USER_KWLIST_TOTAL; ++i)
+		{
+			auto item = keywordNodes.value(i);
+			if (item.isNull())
+			{
+				item = doc.createElement(QStringLiteral("Keywords"));
+				item.setAttribute(QStringLiteral("name"), keywordNames().value(i));
+				lists.appendChild(item);
+			}
+			replaceTextPreserveForeignNodes(doc, item, def.keywords[i]);
+		}
+		auto styles = ensureChild(doc, node, QStringLiteral("Styles"));
+		QHash<int, QDomElement> styleNodes;
+		for (auto child = styles.firstChildElement(QStringLiteral("WordsStyle")); !child.isNull(); child = child.nextSiblingElement(QStringLiteral("WordsStyle")))
+		{
+			const int id = styleIds().value(child.attribute(QStringLiteral("name")), -1);
+			if (id >= 0 && id < 24 && !styleNodes.contains(id))
+				styleNodes.insert(id, child);
+		}
+		for (int i = 0; i < 24; ++i)
+		{
+			const auto &input = def.styles[i];
+			auto item = styleNodes.value(i);
+			if (item.isNull())
+			{
+				item = doc.createElement(QStringLiteral("WordsStyle"));
+				item.setAttribute(QStringLiteral("name"), QString::fromLatin1(styleName(i)));
+				styles.appendChild(item);
+			}
+			item.setAttribute(QStringLiteral("fgColor"), hexColour(input.foreground >= 0 ? input.foreground : 0));
+			item.setAttribute(QStringLiteral("bgColor"), hexColour(input.background >= 0 ? input.background : 0xffffff));
+			item.setAttribute(QStringLiteral("colorStyle"), input.colorStyle);
+			item.setAttribute(QStringLiteral("fontName"), input.fontName);
+			item.setAttribute(QStringLiteral("fontStyle"), input.fontStyle);
+			item.setAttribute(QStringLiteral("fontSize"), input.fontSize ? QString::number(input.fontSize) : QString());
+			item.setAttribute(QStringLiteral("nesting"), input.nesting);
+		}
+	}
+
+	// Serialize interacting instances through a small profile-local lock, then
+	// prove that the exact bytes loaded by this Store are still current before
+	// merging. Any external edit, deletion or corruption is a hard refusal.
+	bool writeMerged(const QString &path, const std::function<bool(QDomDocument &)> &mutate, QString *error)
+	{
+		QLockFile lock(path + QStringLiteral(".lock"));
+		if (!lock.tryLock(500))
+		{
+			if (error) *error = lock.error() == QLockFile::PermissionError ? QStringLiteral("UDL profile is not writable") : QStringLiteral("another UDL writer is active");
 			return false;
 		}
+		const auto expected = _revisions.value(path);
+		const bool exists = QFileInfo::exists(path);
+		if (exists != expected.exists)
+		{
+			if (error) *error = exists ? QStringLiteral("UDL XML appeared externally; it was left unchanged") : QStringLiteral("UDL XML disappeared externally; nothing was written");
+			return false;
+		}
+		QByteArray original;
+		if (exists)
+		{
+			QFile input(path);
+			if (!input.open(QIODevice::ReadOnly))
+			{
+				if (error) *error = input.errorString();
+				return false;
+			}
+			original = input.readAll();
+			if (digest(original) != expected.hash)
+			{
+				if (error) *error = QStringLiteral("UDL XML changed externally; it was left unchanged");
+				return false;
+			}
+		}
 		QDomDocument doc;
-		if (!doc.setContent(&input, false))
+		if (exists && (!doc.setContent(original, false) || doc.documentElement().tagName() != QStringLiteral("NotepadPlus")))
 		{
 			if (error) *error = QStringLiteral("source UDL XML is invalid; it was left unchanged");
 			return false;
 		}
-		int count = 0;
-		QDomElement victim;
-		for (auto node = doc.documentElement().firstChildElement(QStringLiteral("UserLang")); !node.isNull(); node = node.nextSiblingElement(QStringLiteral("UserLang")))
+		if (!exists)
 		{
-			++count;
-			if (node.attribute(QStringLiteral("name")).compare(name, Qt::CaseInsensitive) == 0)
-				victim = node;
+			doc.appendChild(doc.createProcessingInstruction(QStringLiteral("xml"), QStringLiteral("version=\"1.0\" encoding=\"UTF-8\"")));
+			doc.appendChild(doc.createElement(QStringLiteral("NotepadPlus")));
 		}
-		if (victim.isNull())
-			return true;
-		if (count == 1)
-		{
-			if (!QFile::remove(path))
-			{
-				if (error) *error = QStringLiteral("could not remove file");
-				return false;
-			}
-			return true;
-		}
-		doc.documentElement().removeChild(victim);
+		if (!mutate(doc))
+			return false;
+		const QByteArray output = doc.toByteArray(2);
 		QSaveFile file(path);
 		if (!file.open(QIODevice::WriteOnly))
 		{
 			if (error) *error = file.errorString();
 			return false;
 		}
-		file.write(doc.toByteArray(2));
+		if (file.write(output) != output.size())
+		{
+			if (error) *error = file.errorString();
+			return false;
+		}
 		if (!file.commit())
 		{
 			if (error) *error = file.errorString();
 			return false;
 		}
+		_revisions.insert(path, {true, digest(output)});
 		return true;
+	}
+
+	bool saveSeparate(int index, const QString &oldName, QString *error)
+	{
+		const auto *def = at(index);
+		if (!def || def->sourcePath.isEmpty())
+			return false;
+		return writeMerged(def->sourcePath, [&](QDomDocument &doc) {
+			auto node = findUserLang(doc, oldName);
+			if (node.isNull())
+				appendUserLang(doc, *def);
+			else
+				updateUserLangNode(doc, node, *def);
+			return true;
+		}, error);
+	}
+
+	bool removeFromSeparate(const QString &path, const QString &name, QString *error)
+	{
+		return writeMerged(path, [&](QDomDocument &doc) {
+			auto victim = findUserLang(doc, name);
+			if (!victim.isNull())
+				doc.documentElement().removeChild(victim);
+			return true;
+		}, error);
 	}
 
 };
