@@ -137,6 +137,7 @@
 #include "mark-styles.h"
 #include "navigation.h"
 #include "recent-files.h"
+#include "regex-unicode.h"
 #include "search-messages.h"
 #include "search-results.h"
 #include "session-store.h"
@@ -236,7 +237,7 @@ void styleEditor(ScintillaEditBase &editor)
 
 extern "C" intptr_t send_message(void *view, unsigned int id, uintptr_t value, intptr_t data)
 {
-	return static_cast<ScintillaEditBase *>(view)->send(id, value, data);
+	return NppRegexUnicode::send(static_cast<ScintillaEditBase *>(view), id, value, data);
 }
 
 extern "C" bool search_read_cancelled(const void *token)
@@ -3302,9 +3303,9 @@ void PreviewWindow::macroPlayback(const NppMacro::Macro &macro, QVector<sptr_t> 
 			// messages; anything else in the file (unknown numbers, type
 			// mismatches) is skipped rather than executed blindly.
 			if (step.type == 1)
-				editor->send(step.message, step.wParam, reinterpret_cast<sptr_t>(step.sParam.constData()));
+				NppRegexUnicode::send(editor, step.message, step.wParam, reinterpret_cast<sptr_t>(step.sParam.constData()));
 			else
-				editor->send(step.message, step.wParam, step.lParam);
+				NppRegexUnicode::send(editor, step.message, step.wParam, step.lParam);
 		}
 	}
 	if (!sharedUndoDocs)

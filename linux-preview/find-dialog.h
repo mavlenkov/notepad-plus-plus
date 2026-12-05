@@ -258,8 +258,11 @@ inline FindDialog::FindDialog(QWidget *owner, Handler handler, std::function<voi
 	_twoDirections->setToolTip(_twoDirections->accessibleName());
 	_body->addWidget(_twoDirections, 0, 5);
 	_count = makeButton(label(IDCCOUNTALL, "Coun&t"));
+	_count->setObjectName("countAll");
 	_replace = makeButton(label(IDREPLACE, "&Replace"));
+	_replace->setObjectName("replaceOne");
 	_replaceAll = makeButton(label(IDREPLACEALL, "Replace &All"));
+	_replaceAll->setObjectName("replaceAll");
 	_findAllCurrent = makeButton(label(IDC_FINDALL_CURRENTFILE, "Find All in Current Document"), true);
 	_findAllCurrent->setObjectName("findAllCurrent");
 	_findAllOpen = makeButton(label(IDC_FINDALL_OPENEDFILES, "Find All in All &Opened Documents"), true);
@@ -317,9 +320,13 @@ inline FindDialog::FindDialog(QWidget *owner, Handler handler, std::function<voi
 	_purgeMarks = new QCheckBox(label(IDC_PURGE_CHECK, "Purge for each search"), this);
 	_purgeMarks->setObjectName("purgeMarks");
 	_backwards = new QCheckBox(label(IDC_BACKWARDDIRECTION, "Backward direction"), this);
+	_backwards->setObjectName("backwardDirection");
 	_wholeWord = new QCheckBox(label(IDWHOLEWORD, "Match &whole word only"), this);
+	_wholeWord->setObjectName("matchWholeWord");
 	_matchCase = new QCheckBox(label(IDMATCHCASE, "Match &case"), this);
+	_matchCase->setObjectName("matchCase");
 	_wrap = new QCheckBox(label(IDWRAP, "Wra&p around"), this);
+	_wrap->setObjectName("wrapAround");
 	_wrap->setChecked(true);
 	options->addStretch();
 	for (auto *check : { _bookmarkLine, _purgeMarks, _backwards, _wholeWord, _matchCase, _wrap })
@@ -331,8 +338,11 @@ inline FindDialog::FindDialog(QWidget *owner, Handler handler, std::function<voi
 	auto *modeGrid = new QGridLayout(modes);
 	modeGrid->setVerticalSpacing(2);
 	auto *normal = new QRadioButton(label(IDNORMAL, "&Normal"), modes);
+	normal->setObjectName("searchModeNormal");
 	_extended = new QRadioButton(label(IDEXTENDED, "E&xtended (\\n, \\r, \\t, \\0, \\x...)"), modes);
+	_extended->setObjectName("searchModeExtended");
 	_regex = new QRadioButton(label(IDREGEXP, "Re&gular expression"), modes);
+	_regex->setObjectName("searchModeRegex");
 	_dotNewline = new QCheckBox(label(IDREDOTMATCHNL, "&. matches newline"), modes);
 	normal->setChecked(true);
 	modeGrid->addWidget(normal, 0, 0, 1, 2);

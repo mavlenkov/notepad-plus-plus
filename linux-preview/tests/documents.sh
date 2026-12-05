@@ -721,6 +721,79 @@ if [[ $probe == blank-operations ]]; then
     done
     exit 0
 fi
+if [[ $probe == regex-unicode ]]; then
+    make_user_fixtures() {
+        python3 - <<'EOFUSERFIX'
+from pathlib import Path
+text = "Latin_42 Привет мир Δείγμα 和文 —!?"
+Path("regexwords.txt").write_bytes(b"\xef\xbb\xbf" + (text + "\r\n").encode("utf-8"))
+Path("second-regex.txt").write_bytes("second\r\n".encode("utf-8"))
+EOFUSERFIX
+    }
+    make_macro_fixtures() {
+        rm -rf unicode-macro-targets
+        python3 - <<'EOFMACROFIX'
+from pathlib import Path
+text = "Latin_42 Привет мир Δείγμα 和文 —!?"
+Path("regexmacro-doc.txt").write_bytes((text + "\r\n").encode("utf-8"))
+root = Path("unicode-macro-targets")
+root.mkdir(exist_ok=True)
+(root / "Первый.txt").write_bytes(b"\xef\xbb\xbf" + (text + "\r\n").encode("utf-8"))
+(root / "Второй.txt").write_bytes("βeta 和文 123.\n".encode("utf-8"))
+EOFMACROFIX
+    }
+    for run in russian english; do
+        make_user_fixtures
+        timeout 60s "${probe_env[@]}" NPP_UI_LANGUAGE="$run" PREVIEW_REGEX_STAGE=user \
+            "$preview/work/npp-linux-preview" -nosession regexwords.txt second-regex.txt
+        make_macro_fixtures
+        prof="$case_dir/macroprof-$run"
+        mkdir -p -m 700 "$prof/notepad-plus-plus"
+        python3 - "$PWD" "$prof" <<'EOFMACROXML'
+import hashlib
+import sys
+from pathlib import Path
+cwd, prof = map(Path, sys.argv[1:])
+folder = cwd / "unicode-macro-targets"
+xml = f'''<?xml version="1.0" encoding="UTF-8" ?>
+<NotepadPlus>
+    <InternalCommands />
+    <Macros>
+        <Macro name="unicode-current-regex" Ctrl="no" Alt="no" Shift="no" Key="0">
+            <Action type="3" message="1700" wParam="0" lParam="0" sParam="" />
+            <Action type="3" message="1601" wParam="0" lParam="0" sParam="\\w+" />
+            <Action type="3" message="1625" wParam="0" lParam="2" sParam="" />
+            <Action type="3" message="1602" wParam="0" lParam="0" sParam="X" />
+            <Action type="3" message="1702" wParam="0" lParam="768" sParam="" />
+            <Action type="3" message="1701" wParam="0" lParam="1609" sParam="" />
+        </Macro>
+        <Macro name="unicode-files-regex" Ctrl="no" Alt="no" Shift="no" Key="0">
+            <Action type="3" message="1700" wParam="0" lParam="0" sParam="" />
+            <Action type="3" message="1601" wParam="0" lParam="0" sParam="\\w+" />
+            <Action type="3" message="1625" wParam="0" lParam="2" sParam="" />
+            <Action type="3" message="1602" wParam="0" lParam="0" sParam="X" />
+            <Action type="3" message="1653" wParam="0" lParam="0" sParam="{folder}" />
+            <Action type="3" message="1652" wParam="0" lParam="0" sParam="*.txt" />
+            <Action type="3" message="1702" wParam="0" lParam="32" sParam="" />
+            <Action type="3" message="1701" wParam="0" lParam="1660" sParam="" />
+        </Macro>
+    </Macros>
+    <UserDefinedCommands />
+    <PluginCommands />
+    <ScintillaKeys />
+</NotepadPlus>
+'''
+data = xml.encode("utf-8")
+target = prof / "notepad-plus-plus"
+(target / "shortcuts.xml").write_bytes(data)
+digest = hashlib.sha256(data).hexdigest()
+(target / "linux-preview.ini").write_text("[run]\nshortcutsTrustedHash=%s\n" % digest, encoding="utf-8")
+EOFMACROXML
+        timeout 60s "${probe_env[@]}" XDG_CONFIG_HOME="$prof" NPP_UI_LANGUAGE="$run" PREVIEW_REGEX_STAGE=macro \
+            "$preview/work/npp-linux-preview" -nosession regexmacro-doc.txt
+    done
+    exit 0
+fi
 probe_timeout=30s
 if [[ $probe == macros ]]; then
     probe_timeout=160s

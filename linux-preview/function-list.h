@@ -25,6 +25,7 @@
 #include "BoostRegexSearch.h"
 #include "encodings.h"
 #include "languages.h"
+#include "regex-unicode.h"
 #include "ui-language.h"
 
 #include <QDockWidget>
@@ -58,137 +59,6 @@ struct Found
 };
 
 using Zone = std::pair<size_t, size_t>;
-
-// The Windows build of the vendored boost engine selects w32_regex_traits:
-// GetStringTypeExW classifies letters and decimal digits of every script, so
-// the \w atoms of the shipped parser XML match Cyrillic, Greek, CJK and other
-// alphabets there. On Linux boost selects cpp_regex_traits instead, whose
-// classification comes from std::ctype<wchar_t> of the active C++ locale —
-// the default "C" locale knows ASCII only. This facet supplies the Unicode
-// classification of the original engine through Qt's Unicode tables without
-// touching scintilla/, lexilla/ or boostregex. It is installed only for the
-// synchronous duration of a Function List parse, so every parser regex is
-// compiled and matched with the same character classes the Windows editor
-// uses while the rest of the process keeps its ordinary locale.
-class UnicodeCtype final : public std::ctype<wchar_t>
-{
-protected:
-	bool do_is(mask m, char_type c) const override
-	{
-		const char32_t u = static_cast<char32_t>(c);
-		// libstdc++ composes alnum and graph from the alpha/digit/punct
-		// bits instead of giving them independent bits. Build the same
-		// classification mask first, then intersect it with the requested
-		// mask; testing composite constants one by one would make every
-		// printable punctuation character pass an alpha-only query.
-		mask value = 0;
-		if (QChar::isLetter(u))
-			value |= alpha;
-		if (QChar::isDigit(u))
-			value |= digit;
-		if (QChar::isLower(u))
-			value |= lower;
-		if (QChar::isUpper(u) || QChar::isTitleCase(u))
-			value |= upper;
-		if (QChar::isPunct(u) || QChar::isSymbol(u))
-			value |= punct;
-		if (QChar::isPrint(u))
-			value |= print;
-		if (QChar::isSpace(u))
-			value |= space;
-		if (QChar::category(u) == QChar::Other_Control)
-			value |= cntrl;
-		if ((u >= '0' && u <= '9') || (u >= 'a' && u <= 'f') || (u >= 'A' && u <= 'F'))
-			value |= xdigit;
-		if (u == ' ' || u == '\t')
-			value |= blank;
-		return (value & m) != 0;
-	}
-
-	const char_type *do_scan_is(mask m, const char_type *lo, const char_type *hi) const override
-	{
-		while (lo != hi && !do_is(m, *lo))
-			++lo;
-		return lo;
-	}
-
-	const char_type *do_scan_not(mask m, const char_type *lo, const char_type *hi) const override
-	{
-		while (lo != hi && do_is(m, *lo))
-			++lo;
-		return lo;
-	}
-
-	char_type do_toupper(char_type c) const override
-	{
-		const char32_t converted = QChar::toUpper(static_cast<char32_t>(c));
-		return converted <= 0x10ffff ? static_cast<char_type>(converted) : c;
-	}
-
-	const char_type *do_toupper(char_type *lo, const char_type *hi) const override
-	{
-		for (; lo != hi; ++lo)
-			*lo = do_toupper(*lo);
-		return hi;
-	}
-
-	char_type do_tolower(char_type c) const override
-	{
-		const char32_t converted = QChar::toLower(static_cast<char32_t>(c));
-		return converted <= 0x10ffff ? static_cast<char_type>(converted) : c;
-	}
-
-	const char_type *do_tolower(char_type *lo, const char_type *hi) const override
-	{
-		for (; lo != hi; ++lo)
-			*lo = do_tolower(*lo);
-		return hi;
-	}
-
-	char_type do_widen(char c) const override
-	{
-		return static_cast<unsigned char>(c);
-	}
-
-	const char *do_widen(const char *lo, const char *hi, char_type *dest) const override
-	{
-		while (lo != hi)
-			*dest++ = do_widen(*lo++);
-		return hi;
-	}
-
-	char do_narrow(char_type c, char dfault) const override
-	{
-		return c <= 0xff ? static_cast<char>(c) : dfault;
-	}
-
-	const char_type *do_narrow(const char_type *lo, const char_type *hi, char dfault, char *dest) const override
-	{
-		while (lo != hi)
-			*dest++ = do_narrow(*lo++, dfault);
-		return hi;
-	}
-};
-
-class RegexUnicodeLocaleScope final
-{
-public:
-	RegexUnicodeLocaleScope()
-		: _previous(std::locale::global(regexLocale()))
-	{}
-	~RegexUnicodeLocaleScope()
-	{
-		std::locale::global(_previous);
-	}
-
-private:
-	static std::locale regexLocale()
-	{
-		static const std::locale locale(std::locale::classic(), new UnicodeCtype);
-		return locale;
-	}
-	std::locale _previous;
-};
 
 inline void searchFlags(ScintillaEditBase *editor)
 {
@@ -599,7 +469,7 @@ public:
 		FunctionParser *parser = parserFor(langId);
 		if (!parser)
 			return false;
-		const RegexUnicodeLocaleScope unicodeClasses;
+		const NppRegexUnicode::RegexUnicodeLocaleScope unicodeClasses;
 		const size_t length = editor->send(SCI_GETLENGTH);
 		parser->parse(out, 0, length, editor);
 		return true;

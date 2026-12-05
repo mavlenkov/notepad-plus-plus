@@ -1,5 +1,6 @@
 #pragma once
 
+#include "regex-unicode.h"
 #include <algorithm>
 #include <cstring>
 #include <vector>
@@ -369,7 +370,7 @@ inline void removeEmptyLines(ScintillaEditBase &editor, bool blanks)
 		do
 		{
 			editor.send(SCI_SETTARGETRANGE, from, to);
-			const auto pos = editor.sends(SCI_SEARCHINTARGET, std::strlen(pattern), pattern);
+			const auto pos = NppRegexUnicode::send(&editor, SCI_SEARCHINTARGET, std::strlen(pattern), reinterpret_cast<sptr_t>(pattern));
 			if (pos < 0)
 				break;
 			const auto length = editor.send(SCI_GETTARGETEND) - pos;
