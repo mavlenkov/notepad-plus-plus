@@ -105,35 +105,26 @@ struct Editor
 
 QString configDir() { return qEnvironmentVariable("XDG_CONFIG_HOME") + QStringLiteral("/notepad-plus-plus"); }
 
-// Drives the modal sequence of the save attempt: the name dialog gets its
-// value and OK, any following warning (the refusal) is dismissed. A repeating
-// timer is required because the dialogs are modal exec() loops — events only
-// pump inside them — and the warning can only appear after the name dialog
-// closes. The driver self-terminates after a bounded number of rounds.
-void driveSaveSequence(const QString &name)
+// Drives the modal sequence of ONE save attempt and nothing else. The whole
+// sequence of the original — the name dialog, then the refusal warning when
+// the write is rejected — is synchronous inside the command handler (both are
+// nested exec() loops within saveCurrentMacro), so the responder is scoped to
+// the trigger: the timer object lives on this stack frame, is stopped the
+// moment the command returns and is destroyed with the frame. No callback can
+// survive into a later dialog regardless of how the attempt ended — success,
+// refusal or an early empty-name return.
+void saveMacroWithName(Editor &e, const QString &name)
 {
-	auto *state = new int(0); // 0 waiting, 1 name dialog accepted
-	auto *total = new int(0);
-	auto *timer = new QTimer;
-	timer->setInterval(15);
+	int state = 0; // 0 waiting for the name dialog, 1 name accepted
+	int total = 0;
+	QTimer timer;
+	timer.setInterval(15);
 	// Only the active MODAL dialog is driven — the modeless find/replace
-	// dialog has line edits and buttons of its own. The driver retires the
-	// moment the modal sequence is over after the accept: the nested exec()
-	// loops never yield to this timer while any dialog of the sequence is
-	// still up, so "no modal after accept" means the sequence is fully done.
-	// A stale driver must never survive into a LATER save dialog — it would
-	// type its old name and click accept before the new driver even fires.
-	QObject::connect(timer, &QTimer::timeout, [timer, state, total, name] {
-		++*total;
+	// dialog has line edits and buttons of its own.
+	QObject::connect(&timer, &QTimer::timeout, [&timer, &state, &total, &name] {
+		if (++total > 600)
+			qFatal("save dialog sequence did not complete in time");
 		auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
-		if (*total > 600 || (*state == 1 && !dialog))
-		{
-			timer->stop();
-			timer->deleteLater();
-			delete state;
-			delete total;
-			return;
-		}
 		if (!dialog)
 			return;
 		if (auto *edit = dialog->findChild<QLineEdit *>())
@@ -146,20 +137,21 @@ void driveSaveSequence(const QString &name)
 				if (buttons->buttonRole(button) == QDialogButtonBox::AcceptRole)
 				{
 					button->click();
-					*state = 1;
+					state = 1;
 					return;
 				}
 			if (auto *ok = buttons->button(QDialogButtonBox::Ok))
 			{
 				ok->click();
-				*state = 1;
+				state = 1;
 				return;
 			}
 		}
-		// A plain warning box without a line edit: dismiss it — but only as
-		// part of the save sequence (after the name accept). Stray dialogs of
-		// later stages must never be swallowed by this driver.
-		if (*state != 1)
+		// The refusal warning of THIS sequence: a message box without a line
+		// edit that can only appear after the name was accepted. Any other
+		// dialog is left untouched — and since the responder dies with the
+		// command, no later dialog can ever be swallowed by it either.
+		if (state != 1)
 			return;
 		for (auto *button : dialog->findChildren<QAbstractButton *>())
 			if (button->isVisible())
@@ -169,7 +161,12 @@ void driveSaveSequence(const QString &name)
 				return;
 			}
 	});
-	timer->start();
+	timer.start();
+	e.run(IDM_MACRO_SAVECURRENTMACRO);
+	// Strict end of ownership: whatever the command did — saved, refused or
+	// returned early — the responder stops here and the frame destroys it.
+	timer.stop();
+	check(state == 1, "the name dialog of this save was actually accepted");
 }
 
 void pumpEvents()
@@ -678,8 +675,7 @@ void repetition(Editor &e)
 	// recorded search-replace macro must write the sParam strings of the
 	// 1601/1602 steps — the original insertMacro writes them for type 3
 	// exactly like for type 1.
-	driveSaveSequence(QStringLiteral("snr-store"));
-	e.run(IDM_MACRO_SAVECURRENTMACRO);
+	saveMacroWithName(e, QStringLiteral("snr-store"));
 	pumpEvents();
 	const QByteArray stored = readShortcuts();
 	if (!stored.contains("snr-store"))
@@ -730,8 +726,7 @@ void repetition(Editor &e)
 		qFatal("save-current disabled after count recording");
 	// Persist and inspect: the count step 1614 must be there, with the
 	// direction bit SET because the default direction of the dialog is down.
-	driveSaveSequence(QStringLiteral("dir-probe"));
-	e.run(IDM_MACRO_SAVECURRENTMACRO);
+	saveMacroWithName(e, QStringLiteral("dir-probe"));
 	pumpEvents();
 	const QByteArray dirXml = readShortcuts();
 	const int dirAt = dirXml.indexOf("dir-probe");
@@ -797,8 +792,7 @@ void fileOperations(Editor &e)
 
 	// Persist and inspect the recorded serialization: 1653 directory, 1652
 	// filters, recursion/hidden bits and the 1656 exec of the original.
-	driveSaveSequence(QStringLiteral("fif-scan"));
-	e.run(IDM_MACRO_SAVECURRENTMACRO);
+	saveMacroWithName(e, QStringLiteral("fif-scan"));
 	pumpEvents();
 	{
 		const QByteArray xml = readShortcuts();
@@ -929,8 +923,7 @@ void fileOperations(Editor &e)
 		check(readFile(QStringLiteral("закрытый.txt")) == expectedClosed, "live run rewrote the closed fixture byte-exact");
 		check(!readFile(QStringLiteral("исключён.log")).contains("итог"), "live run honors the filter exclusion");
 	}
-	driveSaveSequence(QStringLiteral("rif-scan"));
-	e.run(IDM_MACRO_SAVECURRENTMACRO);
+	saveMacroWithName(e, QStringLiteral("rif-scan"));
 	pumpEvents();
 	{
 		const QByteArray xml = readShortcuts();
@@ -1078,8 +1071,7 @@ void fileOperations(Editor &e)
 	e.run(IDM_MACRO_STOPRECORDINGMACRO);
 	const QByteArray mixedResult = "Q_" + expectedBuffer;
 	check(bufferOf() == mixedResult && !openTab->send(SCI_GETMODIFY), "live composite run exact and saved");
-	driveSaveSequence(QStringLiteral("mix-scan"));
-	e.run(IDM_MACRO_SAVECURRENTMACRO);
+	saveMacroWithName(e, QStringLiteral("mix-scan"));
 	pumpEvents();
 	{
 		const QByteArray xml = readShortcuts();
@@ -1213,8 +1205,7 @@ void fileOperations(Editor &e)
 	expectedA.replace("метка", insert.toUtf8());
 	expectedB.replace("метка", insert.toUtf8());
 	check(documentText(docA) == expectedA && documentText(docB) == expectedB, "live replace-in-opened rewrites every open buffer");
-	driveSaveSequence(QStringLiteral("rao-scan"));
-	e.run(IDM_MACRO_SAVECURRENTMACRO);
+	saveMacroWithName(e, QStringLiteral("rao-scan"));
 	pumpEvents();
 	{
 		const QByteArray xml = readShortcuts();
@@ -1275,8 +1266,7 @@ void fileOperations(Editor &e)
 	for (int i = 0; i < 20; ++i)
 		QCoreApplication::processEvents();
 	e.run(IDM_MACRO_STOPRECORDINGMACRO);
-	driveSaveSequence(QStringLiteral("fao-scan"));
-	e.run(IDM_MACRO_SAVECURRENTMACRO);
+	saveMacroWithName(e, QStringLiteral("fao-scan"));
 	pumpEvents();
 	{
 		const QByteArray xml = readShortcuts();
@@ -1371,8 +1361,7 @@ void fileOperations(Editor &e)
 	// Interactive reference: only the checked panel is touched.
 	check(readFile(QStringLiteral("../macroproj/панель-а.txt")).contains("итог"), "live replace-in-projects rewrites the checked panel");
 	check(readFile(QStringLiteral("../macroproj/панель-б.txt")).contains("метка"), "live replace-in-projects skips the unchecked panel");
-	driveSaveSequence(QStringLiteral("rip-scan"));
-	e.run(IDM_MACRO_SAVECURRENTMACRO);
+	saveMacroWithName(e, QStringLiteral("rip-scan"));
 	pumpEvents();
 	{
 		const QByteArray xml = readShortcuts();
@@ -1900,8 +1889,7 @@ void shortwriteChecks(Editor &e)
 	struct rlimit lim = {8192, RLIM_INFINITY}, unlimited = {RLIM_INFINITY, RLIM_INFINITY};
 	std::signal(SIGXFSZ, SIG_IGN);
 	check(setrlimit(RLIMIT_FSIZE, &lim) == 0, "limit installed");
-	driveSaveSequence(QStringLiteral("shortwrite-probe"));
-	e.run(IDM_MACRO_SAVECURRENTMACRO);
+	saveMacroWithName(e, QStringLiteral("shortwrite-probe"));
 	pumpEvents();
 	check(setrlimit(RLIMIT_FSIZE, &unlimited) == 0, "limit lifted");
 
@@ -1913,8 +1901,7 @@ void shortwriteChecks(Editor &e)
 
 	// Retry without the limit: exactly one new macro is published, foreign
 	// content and the trust are in place.
-	driveSaveSequence(QStringLiteral("shortwrite-probe"));
-	e.run(IDM_MACRO_SAVECURRENTMACRO);
+	saveMacroWithName(e, QStringLiteral("shortwrite-probe"));
 	pumpEvents();
 	const QByteArray after = readShortcuts();
 	check(after.contains("shortwrite-probe"), "retry publishes the macro");
@@ -1937,12 +1924,67 @@ void shortwriteChecks(Editor &e)
 	settings.setValue(QStringLiteral("run/shortcutsTrustedHash"), QStringLiteral("0"));
 	settings.sync();
 	const QByteArray foreign = readShortcuts();
-	driveSaveSequence(QStringLiteral("never-written"));
-	e.run(IDM_MACRO_SAVECURRENTMACRO);
+	// The successful retry above marked the recording saved, so a real user
+	// must record again before the save command even opens its dialog.
+	e.run(IDM_MACRO_STARTRECORDINGMACRO);
+	e.page.setFocus();
+	QTest::keyClicks(&e.page, "v");
+	e.run(IDM_MACRO_STOPRECORDINGMACRO);
+	check(e.action(IDM_MACRO_SAVECURRENTMACRO).isEnabled(), "save enabled for the fresh recording");
+	saveMacroWithName(e, QStringLiteral("never-written"));
 	pumpEvents();
 	check(readShortcuts() == foreign, "unconfirmed profile is not overwritten");
 	check(!readShortcuts().contains("never-written"), "refused macro does not leak into the file");
 	std::puts("PASS unconfirmed-profile refusal keeps foreign content");
+	fflush(stdout);
+
+	// Responder isolation after a refusal: the NEXT save belongs to its own
+	// scoped responder alone. Restore the trust over the very same bytes,
+	// retry the still-unsaved recording under a DIFFERENT name and prove the
+	// file carries the new name — never the refused one a stale responder
+	// would have retyped into this dialog.
+	settings.setValue(QStringLiteral("run/shortcutsTrustedHash"),
+		QString::fromLatin1(QCryptographicHash::hash(foreign, QCryptographicHash::Sha256).toHex()));
+	settings.sync();
+	saveMacroWithName(e, QStringLiteral("after-refusal"));
+	pumpEvents();
+	const QByteArray healed = readShortcuts();
+	check(healed.contains("after-refusal"), "post-refusal retry publishes under its own fresh name");
+	check(!healed.contains("never-written"), "the refused name never appears anywhere");
+	const int healedAt = healed.indexOf("after-refusal");
+	check(healedAt >= 0 && healed.mid(healedAt, 400).contains("sParam=\"v\""), "post-refusal macro carries its own recorded step");
+	std::puts("PASS post-refusal save is driven by its own scoped responder");
+	fflush(stdout);
+}
+
+// Regression of the independent review: the save responder used to be a
+// self-sustaining timer that could survive into the NEXT name dialog and
+// retype its stale name there. Two different names in immediate succession —
+// the second dialog opens in the same event-processing pass, before any
+// leftover tick of the first attempt could fire.
+void backToBackNames(Editor &e)
+{
+	e.run(IDM_MACRO_STARTRECORDINGMACRO);
+	e.page.setFocus();
+	QTest::keyClicks(&e.page, "m");
+	e.run(IDM_MACRO_STOPRECORDINGMACRO);
+	saveMacroWithName(e, QStringLiteral("pair-first"));
+	e.run(IDM_MACRO_STARTRECORDINGMACRO);
+	e.page.setFocus();
+	QTest::keyClicks(&e.page, "n");
+	e.run(IDM_MACRO_STOPRECORDINGMACRO);
+	saveMacroWithName(e, QStringLiteral("pair-second"));
+	pumpEvents();
+	const QByteArray xml = readShortcuts();
+	const int firstAt = xml.indexOf("pair-first");
+	const int secondAt = xml.indexOf("pair-second");
+	if (firstAt < 0 || secondAt < 0)
+		qFatal("back-to-back names missing: first at %d second at %d", firstAt, secondAt);
+	check(xml.count("pair-first") == 1, "first name written exactly once");
+	check(xml.count("pair-second") == 1, "second name written exactly once");
+	check(xml.mid(firstAt, 400).contains("sParam=\"m\""), "first macro carries its own recorded step");
+	check(xml.mid(secondAt, 400).contains("sParam=\"n\""), "second macro carries its own recorded step");
+	std::puts("PASS back-to-back distinct macro names");
 	fflush(stdout);
 }
 
@@ -1975,6 +2017,7 @@ void verify()
 			check(playback == (english ? QStringLiteral("Playback") : QString::fromUtf8("Воспроизвести")), "localized Playback label");
 			recordPlayback(editor);
 			repetition(editor);
+			backToBackNames(editor);
 			writeLegacyFixture();
 			fileOperations(editor);
 			// Marker for the harness: the first stage completed and the restart
