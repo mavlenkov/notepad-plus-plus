@@ -22,6 +22,7 @@
 #include <QTabWidget>
 #include <QTimer>
 #include <cstdio>
+#include <tuple>
 #include <unistd.h>
 
 namespace {
@@ -244,6 +245,54 @@ void interactiveDocumentChecks(Editor &e)
 		expectText(e, test.expected, QString::fromLatin1(test.name));
 	}
 
+	// Win32 CT_CTYPE1 keeps the historical ASCII punctuation boundary: + and $
+	// are punctuation even though Unicode calls them math/currency symbols. The
+	// graph class is the resulting alpha|digit|punct composite, so Unicode
+	// symbols and combining marks outside that boundary are not graph either.
+	QString asciiPunctuation;
+	for (char32_t u = 0x21; u <= 0x7e; ++u)
+		if (!QChar::isLetterOrNumber(u))
+			asciiPunctuation.append(QChar(u));
+	check(asciiPunctuation.size() == 32, "ASCII punctuation sweep covers 32 printable non-alphanumeric bytes");
+	for (const auto &pattern : {QStringLiteral("[[:punct:]]"), QStringLiteral("[[:graph:]]")})
+	{
+		e.reset(utf8Line(asciiPunctuation));
+		find.replaceNow(pattern, QStringLiteral("X"));
+		expectText(e, QString(asciiPunctuation.size(), u'X'), "ASCII printable punctuation sweep for " + pattern);
+	}
+
+	const QStringList matrixChars{
+		QStringLiteral("A"), QStringLiteral("Ж"), QStringLiteral("汉"), QStringLiteral("é"), QStringLiteral("_"),
+		QStringLiteral("١"), QStringLiteral("９"), QStringLiteral("!"), QStringLiteral("—"), QStringLiteral("+"),
+		QStringLiteral("$"), QStringLiteral("€"), QStringLiteral("∑"), QStringLiteral(" "), QStringLiteral("\t"),
+		QStringLiteral("\u00a0"), QStringLiteral("\u0301"), QStringLiteral("\u200d"), QStringLiteral("😀"), QStringLiteral("𐐀")};
+	const auto matrixInput = matrixChars.join(u'\n');
+	const bool punctMatch[] = {false, false, false, false, true, false, false, true, true, true,
+		true, false, false, false, false, false, false, false, false, false};
+	const bool graphMatch[] = {true, true, true, true, true, true, true, true, true, true,
+		true, false, false, false, false, false, false, false, false, false};
+	for (const auto &[pattern, matches, count] : {
+			std::tuple{QStringLiteral("[[:punct:]]"), static_cast<const bool *>(punctMatch), 5},
+			std::tuple{QStringLiteral("[[:graph:]]"), static_cast<const bool *>(graphMatch), 11}})
+	{
+		QStringList expectedChars;
+		for (int i = 0; i < matrixChars.size(); ++i)
+			expectedChars.append(matches[i] ? QStringLiteral("X") : matrixChars[i]);
+		e.reset(utf8Line(matrixInput));
+		find.replaceNow(pattern, QStringLiteral("X"));
+		expectText(e, expectedChars.join(u'\n'), "20-character Windows matrix for " + pattern);
+		check(find.status.text().contains(QString::number(count)), "matrix replacement count for " + pattern + ": " + find.status.text());
+	}
+
+	// The compact reproduction from acceptance: every ASCII punctuation byte in
+	// A+$!A is replaced, then one Undo restores the editable buffer exactly.
+	const QString compactInput = QStringLiteral("A+$!A");
+	e.reset(utf8Line(compactInput));
+	find.replaceNow(QStringLiteral("[[:punct:]]"), QStringLiteral("X"));
+	expectText(e, QStringLiteral("AXXXA"), "compact [[:punct:]] reproduction includes + and $");
+	e.run(IDM_EDIT_UNDO);
+	expectText(e, compactInput, "one Undo restores the compact POSIX-class replacement");
+
 	// In-selection replacement uses byte positions of the original UTF-8 text:
 	// only the selected first two Cyrillic words change, the third remains intact.
 	const QString selectionInput = QStringLiteral("Привет мир Привет");
@@ -373,6 +422,30 @@ void fileChecks(Editor &e)
 	check(readFile(secondPath) == secondExpected, "replace-in-files preserves LF and surrounding punctuation exactly");
 	check(find.status.text().contains('8'), "replace-in-files counts eight Unicode replacements: " + find.status.text());
 	find.dialog.close();
+	pump();
+
+	// The same POSIX class semantics apply to real disk writes: both files keep
+	// their BOM while one uses CRLF and the other LF, and +/$ are replaced.
+	const QString classFolder = QDir::current().absoluteFilePath(QStringLiteral("unicode-class-targets"));
+	const QString crlfPath = classFolder + QStringLiteral("/классы-crlf.txt");
+	const QString lfPath = classFolder + QStringLiteral("/классы-lf.txt");
+	writeFile(crlfPath, QByteArray("\xef\xbb\xbf") + utf8Line(QStringLiteral("A+$!A")));
+	writeFile(lfPath, QByteArray("\xef\xbb\xbf") + utf8Line(QStringLiteral("A+$!A"), "\n"));
+	auto classFind = openFiles(e);
+	classFind.fill(QStringLiteral("[[:punct:]]"), QStringLiteral("X"), classFind.regex);
+	classFind.filters.setEditText(QStringLiteral("*.txt"));
+	classFind.directory.setEditText(classFolder);
+	answered = false;
+	acceptModal("replaceInFilesConfirm", answered);
+	classFind.replaceInFiles.click();
+	waitUntil([&] { return answered && !QApplication::activeModalWidget() && !classFind.status.text().isEmpty(); },
+		"POSIX-class replace-in-files confirmation and worker complete");
+	check(readFile(crlfPath) == QByteArray("\xef\xbb\xbf") + utf8Line(QStringLiteral("AXXXA")),
+		"POSIX-class file replacement preserves BOM/CRLF exactly");
+	check(readFile(lfPath) == QByteArray("\xef\xbb\xbf") + utf8Line(QStringLiteral("AXXXA"), "\n"),
+		"POSIX-class file replacement preserves BOM/LF exactly");
+	check(classFind.status.text().contains('6'), "POSIX-class replace-in-files counts six replacements: " + classFind.status.text());
+	classFind.dialog.close();
 	pump();
 	std::puts("PASS regex Unicode replace-in-files route");
 	fflush(stdout);

@@ -17,10 +17,13 @@
 // active regex. The mutex is recursive because a Function List parse may hold
 // the scope while its individual target searches pass through the same helper.
 //
-// libstdc++ defines graph as alpha|digit|punct rather than as an independent
-// bit. The exact graph query is therefore recognized before the individual
-// classes are tested: Unicode symbols are graph but not punctuation, matching
-// the GetStringTypeExW classification where C1_PUNCT is punctuation proper.
+// CT_CTYPE1 punctuation is not the Unicode P* category alone: the ASCII
+// punctuation range still includes the mathematical/currency signs (+, $ and
+// the other printable non-alphanumeric ASCII bytes), while non-ASCII symbols
+// such as U+20AC and U+2211 are neither C1_PUNCT nor part of the Win32 graph
+// class. libstdc++ already encodes graph as alpha|digit|punct, so once punct
+// carries that Win32 boundary the composite graph query must be left to the
+// ordinary bit intersection rather than broadened to every printable symbol.
 
 #include "ScintillaEditBase.h"
 #include "BoostRegexSearch.h"
@@ -41,16 +44,16 @@ protected:
 		const char32_t u = static_cast<char32_t>(c);
 		const bool isAlpha = QChar::isLetter(u);
 		const bool isDigit = QChar::isDigit(u);
-		const bool isPunct = QChar::isPunct(u);
+		// Win32 keeps the historical ASCII ctype boundary: every printable
+		// ASCII byte that is neither alphanumeric nor blank is punctuation,
+		// including plus (Sm) and dollar (Sc). Outside ASCII only real Unicode
+		// punctuation receives C1_PUNCT; mathematical/currency symbols do not.
+		const bool asciiPunct = (u >= 0x21 && u <= 0x2f) || (u >= 0x3a && u <= 0x40)
+			|| (u >= 0x5b && u <= 0x60) || (u >= 0x7b && u <= 0x7e);
+		const bool isPunct = QChar::isPunct(u) || asciiPunct;
 		const bool isPrint = QChar::isPrint(u);
 		const bool isSpace = QChar::isSpace(u);
 		const bool isCntrl = QChar::category(u) == QChar::Other_Control;
-		// GetStringTypeExW's printable-nonblank graph class is independent of
-		// punctuation. libstdc++ encodes graph as alpha|digit|punct, so answer
-		// the exact composite query semantically before the bit intersection.
-		if ((m & graph) == graph && isPrint && !isSpace && !isCntrl)
-			return true;
-
 		mask value = 0;
 		if (isAlpha)
 			value |= alpha;
