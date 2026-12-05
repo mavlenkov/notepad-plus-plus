@@ -79,6 +79,7 @@ python3 -B "$preview/tests/run-native-lifecycle.py"
 "$preview/tests/documents.sh" windows-dialog
 "$preview/tests/documents.sh" window-order-session
 "$preview/tests/documents.sh" clipboard-history
+"$preview/tests/documents.sh" character-panel
 "$preview/tests/documents.sh" dock-layout
 "$preview/tests/documents.sh" document-map
 "$preview/tests/documents.sh" function-list

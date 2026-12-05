@@ -152,12 +152,22 @@ def command_values():
     return values
 
 
-def scan_tokens(paths):
+def scan_tokens(paths, tests=False):
     found = {}
     for path in paths:
         text = path.read_text(encoding="utf-8", errors="replace")
+        lines = text.splitlines()
         for token in set(re.findall(r'IDM_\w+', text)):
-            found.setdefault(token, []).append(path.name)
+            occurrences = [line for line in lines if token in line]
+            if tests:
+                # A positional landmark is not behavior: `indexOf(command(...IDM_X...))`
+                # only proves that the neighbouring action exists in the menu. Keep
+                # every other occurrence, but never let that line alone classify the
+                # command as test-referenced (the former Character Panel gap).
+                occurrences = [line for line in occurrences
+                               if not re.search(r'indexOf\s*\(.*\b' + re.escape(token) + r'\b', line)]
+            if occurrences:
+                found.setdefault(token, []).append(path.name)
     return found
 
 
@@ -231,6 +241,7 @@ GROUP_EVIDENCE = [
     ("Файл: открытие/сохранение/сессии", "documents.cpp, sessions.py, absent-files.py — открытие, правка, сохранение по байтам, авария и восстановление черновиков"),
     ("Правка строк/пробелы/сортировка", "line-sort.cpp (16 команд на эталонах), blank-operations.cpp (8 команд, ожидания выведены из обработчиков оригинала), comments.cpp (5 команд по langs.model.xml), column-editor.cpp, edit-commands.cpp"),
     ("Буфер обмена", "clipboard-history.cpp — история и вставка из панели"),
+    ("Панель «Таблица символов ASCII»", "character-panel.cpp — шесть столбцов nativeLang, строки 0..255, Enter/двойной щелчок, два шага Undo с выделением, NUL, &amp;, read-only, Windows-1251 и отказ непредставимой записи"),
     ("Поиск и замена", "find-in-files.py, replace-in-files.py, mark-dialog.cpp, mark-styles.cpp — включая пакетную замену с отменой; search-extras.cpp — инкрементальный поиск, поиск символов в диапазоне 0–255 с NUL, Change History (навигация, undo/redo, обе области, очистка без потери dirty)"),
     ("Кодировки и концы строк", "encodings.cpp, file-language.cpp, sessions.py (CP932/CP950 по байтам), documents.cpp (EOL)"),
     ("Языки Lexilla", "languages.cpp — выбор языка меняет подсветку и сохраняется"),
@@ -281,7 +292,7 @@ def build_report():
     test_files = [p for p in list((PREVIEW / "tests").glob("*.cpp")) + list((PREVIEW / "tests").glob("*.py"))
                   + list((PREVIEW / "tests").glob("*.sh"))
                   if p.name not in STRUCTURAL_TESTS and p.name != SELF_NAME]
-    tests = scan_tokens(test_files)
+    tests = scan_tokens(test_files, tests=True)
 
     values = command_values()
     logic_sources = [p.read_text(encoding="utf-8", errors="replace") for p in source_files]
@@ -385,8 +396,8 @@ def build_report():
     out.append(f"| **всего** | **{total}** |")
     out.append("")
     out.append("«Есть ссылка в тесте» — текстовое совпадение id в сценарном тесте: связь, а не "
-               "доказательство поведения. Структурные проверки присутствия/порядка (toolbar.cpp) и сама "
-               "эта сверка из доказательств исключены. Настоящие пользовательские проверки по группам — "
+               "доказательство поведения. Структурные проверки присутствия/порядка (toolbar.cpp), сама "
+               "эта сверка и упоминания, служащие только позиционным ориентиром indexOf(...), из доказательств исключены. Настоящие пользовательские проверки по группам — "
                "в разделе «Поведенческие доказательства по группам» ниже.\n")
 
     out.append("## Семейства\n")

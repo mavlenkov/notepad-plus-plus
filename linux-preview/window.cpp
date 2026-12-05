@@ -115,6 +115,7 @@
 #include "find-chars-in-range.h"
 #include "incremental-find.h"
 #include "change-history.h"
+#include "character-panel.h"
 #include "macro.h"
 #include "find-file-paths.h"
 #include "file-rename.h"
@@ -364,6 +365,7 @@ constexpr auto backupInterval = "Backup/IntervalSeconds";
 constexpr auto dockLayout = "Panels/Layout";
 constexpr auto keepDocumentList = "Panels/KeepDocumentList";
 constexpr auto keepClipboardHistory = "Panels/KeepClipboardHistory";
+constexpr auto keepCharacterPanel = "Panels/KeepCharacterPanel";
 constexpr auto keepFolderWorkspace = "Panels/KeepFolderWorkspace";
 constexpr auto keepProjectPanels = "Panels/KeepProjectPanels";
 constexpr auto keepDocumentMap = "Panels/KeepDocumentMap";
@@ -897,6 +899,7 @@ private:
 	NppAbout::DebugInfoDialog *_debugInfoDialog = nullptr;
 	NppAbout::CmdLineArgsDialog *_cmdLineArgsDialog = nullptr;
 	ClipboardHistory *_clipboardHistory;
+	CharacterPanel *_characterPanel = nullptr;
 	EditorStatus *_editorStatus;
 	// View display modes — port of the original _beforeSpecialView bookkeeping.
 	struct SpecialView {
@@ -1568,6 +1571,8 @@ void PreviewWindow::updateActiveInfo(DocumentPage *page)
 		_menus.command(id)->setChecked(id == page->doc->language);
 	_editorStatus->setDocument(*page, Languages::description(page->doc->language), static_cast<unsigned>(page->doc->info.encoding),
 		page->doc->info.endings, page->doc->ansiMode);
+	if (_characterPanel)
+		_characterPanel->setDocument(static_cast<unsigned>(page->doc->info.encoding), page->doc->ansiMode);
 	_menus.command(IDM_VIEW_WRAP)->setChecked(page->send(SCI_GETWRAPMODE) != SC_WRAP_NONE);
 	_menus.command(IDM_EDIT_RTL)->setChecked(NppTextDirection::isRTL(*page));
 	_menus.command(IDM_EDIT_LTR)->setChecked(!NppTextDirection::isRTL(*page));
@@ -3078,6 +3083,7 @@ void PreviewWindow::addPreferencesMenu()
 		panelLayout->addWidget(description);
 		for (const auto &[id, key] : {std::pair{IDC_CHECK_CLIPBOARDHISTORY, keepClipboardHistory}, std::pair{IDC_CHECK_DOCLIST, keepDocumentList},
 			std::pair{IDC_CHECK_FILEBROWSER, keepFolderWorkspace}, std::pair{IDC_CHECK_PROJECTPANEL, keepProjectPanels},
+			std::pair{IDC_CHECK_CHARPANEL, keepCharacterPanel},
 			std::pair{IDC_CHECK_DOCMAP, keepDocumentMap},
 			std::pair{IDC_CHECK_FUNCLIST, keepFunctionList}})
 		{
@@ -5883,6 +5889,23 @@ void PreviewWindow::addEditMenu()
 	action(IDM_EDIT_PASTE, SCI_PASTE);
 	action(IDM_EDIT_DELETE, SCI_CLEAR);
 	action(IDM_EDIT_SELECTALL, SCI_SELECTALL);
+	_characterPanel = new CharacterPanel(this, [this] { return currentDocument(); });
+	addDockWidget(Qt::RightDockWidgetArea, _characterPanel);
+	_characterPanel->hide();
+	if (auto *page = currentDocument())
+		_characterPanel->setDocument(static_cast<unsigned>(page->doc->info.encoding), page->doc->ansiMode);
+	auto *characters = onCommand(IDM_EDIT_CHAR_PANEL, [this](bool show) {
+		_characterPanel->setVisible(show);
+		if (show)
+		{
+			_characterPanel->raise();
+			_characterPanel->setFocus();
+		}
+		else if (auto *editor = currentDocument())
+			editor->setFocus();
+	});
+	characters->setCheckable(true);
+	connect(_characterPanel->toggleViewAction(), &QAction::toggled, characters, &QAction::setChecked);
 	_clipboardHistory = new ClipboardHistory(this, [this] { return currentDocument(); });
 	addDockWidget(Qt::RightDockWidgetArea, _clipboardHistory);
 	_clipboardHistory->hide();
@@ -6975,6 +6998,8 @@ void PreviewWindow::showWithDockLayout(bool noSession)
 				_documentList->hide();
 			if (!_preferences.value(keepClipboardHistory, false).toBool())
 				_clipboardHistory->hide();
+			if (!_preferences.value(keepCharacterPanel, false).toBool() && _characterPanel)
+				_characterPanel->hide();
 			if (!_preferences.value(keepFolderWorkspace, false).toBool())
 				_workspace->hide();
 			if (!_preferences.value(keepProjectPanels, false).toBool())

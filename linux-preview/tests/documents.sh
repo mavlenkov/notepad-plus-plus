@@ -53,7 +53,7 @@ export TMPDIR="$case_dir"
 export QT_QPA_PLATFORM=offscreen QT_QPA_PLATFORMTHEME=generic
 unset NPP_PREVIEW_SNAPSHOT
 probe_flags=()
-if [[ $probe == run || $probe == document-list || $probe == windows-dialog || $probe == window-order-session || $probe == file-status || $probe == monitoring || $probe == new-document || $probe == hash-tools || $probe == about-tools || $probe == search-extras || $probe == macros || $probe == document-map || $probe == function-list ]]; then
+if [[ $probe == run || $probe == document-list || $probe == windows-dialog || $probe == window-order-session || $probe == file-status || $probe == monitoring || $probe == new-document || $probe == hash-tools || $probe == about-tools || $probe == search-extras || $probe == macros || $probe == document-map || $probe == function-list || $probe == character-panel ]]; then
     pkg-config --cflags --libs Qt6Test > "$case_dir/qt-test.flags"
     probe_flags+=("@$case_dir/qt-test.flags")
 fi
@@ -718,6 +718,18 @@ if [[ $probe == blank-operations ]]; then
         printf '\x09\xee\xef\x09\xfa\x40\x09\x0d\x0a' > cp932.txt
         printf '\x09\xa2\xa4\x09\xf9\xf9\x09\x0d\x0a' > cp950.txt
         timeout 30s "${probe_env[@]}" NPP_UI_LANGUAGE="$run" "$preview/work/npp-linux-preview" -nosession second.txt unicode.txt cp932.txt cp950.txt
+    done
+    exit 0
+fi
+if [[ $probe == character-panel ]]; then
+    python3 - <<'EOFCHARFIX'
+from pathlib import Path
+Path("target.txt").write_bytes(b"\xef\xbb\xbfTARGET\r\n")
+EOFCHARFIX
+    for run in russian english; do
+        rm -f legacy.txt
+        timeout 60s "${probe_env[@]}" LC_ALL=C.UTF-8 NPP_UI_LANGUAGE="$run" \
+            "$preview/work/npp-linux-preview" -nosession second.txt target.txt
     done
     exit 0
 fi

@@ -24,7 +24,7 @@ QAction *command(QMainWindow &window, int id)
 	qFatal("Missing dock test command %d", id);
 }
 
-void keepPanels(QMainWindow &window, bool document, bool clipboard)
+void keepPanels(QMainWindow &window, bool document, bool clipboard, bool characters)
 {
 	QTimer::singleShot(0, [=] {
 		auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
@@ -35,12 +35,12 @@ void keepPanels(QMainWindow &window, bool document, bool clipboard)
 		categories->setCurrentItem(rows.first());
 		int found = 0;
 		for (auto *box : dialog->findChildren<QCheckBox *>())
-			if (box->isVisible() && (box->text() == "Document List" || box->text() == "Clipboard History"))
+			if (box->isVisible() && (box->text() == "Document List" || box->text() == "Clipboard History" || box->text() == "Character Panel"))
 			{
 				++found;
-				box->setChecked(box->text() == "Document List" ? document : clipboard);
+				box->setChecked(box->text() == "Document List" ? document : box->text() == "Clipboard History" ? clipboard : characters);
 			}
-		require(found == 2, "both preference controls are accessible");
+		require(found == 3, "all three preference controls are accessible");
 		dialog->accept();
 	});
 	command(window, IDM_SETTING_PREFERENCE)->trigger();
@@ -55,19 +55,23 @@ void verify(QMainWindow &window)
 	const auto mode = qgetenv("PREVIEW_DOCK_STAGE");
 	auto *docs = window.findChild<QDockWidget *>("documentList");
 	auto *clips = window.findChild<QDockWidget *>("clipboardHistory");
+	auto *chars = window.findChild<QDockWidget *>("characterPanel");
 	auto *showDocs = command(window, IDM_VIEW_DOCLIST);
 	auto *showClips = command(window, IDM_EDIT_CLIPBOARDHISTORY_PANEL);
-	require(docs && clips, "both panels are installed");
-	auto expect = [&](bool docVisible, bool clipVisible, const char *stage) {
+	auto *showChars = command(window, IDM_EDIT_CHAR_PANEL);
+	require(docs && clips && chars, "all three panels are installed");
+	auto expect = [&](bool docVisible, bool clipVisible, bool charVisible, const char *stage) {
 		require(docs->isVisible() == docVisible && showDocs->isChecked() == docVisible, stage);
 		require(clips->isVisible() == clipVisible && showClips->isChecked() == clipVisible, stage);
+		require(chars->isVisible() == charVisible && showChars->isChecked() == charVisible, stage);
 	};
 	if (mode == "save")
 	{
-		expect(false, false, "fresh profile hides both panels");
-		keepPanels(window, true, false);
+		expect(false, false, false, "fresh profile hides all panels");
+		keepPanels(window, true, false, true);
 		showDocs->trigger();
 		showClips->trigger();
+		showChars->trigger();
 		window.addDockWidget(Qt::BottomDockWidgetArea, docs);
 	}
 	else if (mode == "isolated")
@@ -76,21 +80,21 @@ void verify(QMainWindow &window)
 		// list docked at the bottom. This temporary window keeps only the
 		// document list: it stays visible at its docked position while the
 		// unkept clipboard history is hidden despite the stored layout.
-		expect(true, false, "-nosession keeps only the kept panel");
+		expect(true, false, true, "-nosession keeps only the kept panels");
 		require(window.dockWidgetArea(docs) == Qt::BottomDockWidgetArea, "docking position restored in a temporary window");
-		keepPanels(window, false, true);
+		keepPanels(window, false, true, false);
 	}
 	else if (mode == "keep-document")
 	{
 		// The swapped preferences now keep only the clipboard history.
-		expect(false, true, "swapped keep hides the document list, keeps the clipboard history");
+		expect(false, true, false, "swapped keep hides the document list and character panel, keeps the clipboard history");
 	}
 	else if (mode == "keep-clipboard")
 	{
 		// The first ordinary window after the temporary ones: nothing they
 		// showed or hid ever reached the stored layout, so everything the
 		// ordinary save wrote — both panels, the bottom position — is intact.
-		expect(true, true, "ordinary layout intact through every temporary window");
+		expect(true, true, true, "ordinary layout intact through every temporary window");
 		require(window.dockWidgetArea(docs) == Qt::BottomDockWidgetArea, "position intact through temporary windows");
 		clips->close();
 		require(!showClips->isChecked(), "dock close button synchronizes the menu");
@@ -98,12 +102,12 @@ void verify(QMainWindow &window)
 	}
 	else if (mode == "restore")
 	{
-		expect(true, false, "close-button state persists across restart");
+		expect(true, false, true, "close-button state persists across restart");
 		require(window.dockWidgetArea(docs) == Qt::LeftDockWidgetArea, "repositioned dock persists across restart");
 	}
 	else if (mode == "closed")
 	{
-		expect(true, false, "final restart keeps the same layout");
+		expect(true, false, true, "final restart keeps the same layout");
 		require(window.dockWidgetArea(docs) == Qt::LeftDockWidgetArea, "final position unchanged");
 	}
 	else
