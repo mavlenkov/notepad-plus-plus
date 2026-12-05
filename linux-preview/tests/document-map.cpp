@@ -315,6 +315,91 @@ void exercise(QMainWindow &window)
 	window.resize(before_resize);
 	stableLayout(wrapped);
 
+	// Deferred intent of the independent review: a click landing inside the
+	// reflow window right after a resize is computed against a layout that is
+	// still shifting, and the correction must catch up once Scintilla finishes
+	// — with ONE click and no waiting before it. The verification polls the
+	// outcome instead of sleeping blindly.
+	wrapped->send(SCI_LINESCROLL, 0, -wrapped->send(SCI_GETFIRSTVISIBLELINE));
+	stableLayout(wrapped);
+	window.resize(qMax(window.width() - 260, 480), window.height());
+	sptr_t intentClicked = -1;
+	{
+		auto *viewport = mapView->viewport();
+		const int xv = viewport->width() / 2;
+		const int yv = viewport->height() * 80 / 100;
+		intentClicked = mapView->send(SCI_POSITIONFROMPOINT, xv, yv);
+		QWidget *target = viewport->childAt(xv, yv);
+		if (!target)
+			target = viewport;
+		// The click follows the resize immediately — the reflow is in flight.
+		QTest::mouseClick(target, Qt::LeftButton, Qt::NoModifier, target->mapFrom(viewport, QPoint(xv, yv)));
+	}
+	bool delivered = false;
+	for (int round = 0; round < 50 && !delivered; ++round)
+	{
+		QTest::qWait(100);
+		const sptr_t visY = wrapped->send(SCI_POINTYFROMPOSITION, 0, intentClicked);
+		delivered = visY >= 0 && visY < wrapped->height();
+	}
+	if (!delivered)
+		qFatal("Document Map: single post-resize click never delivered its fragment — position %lld at viewport y %lld of %d",
+			static_cast<long long>(intentClicked), static_cast<long long>(wrapped->send(SCI_POINTYFROMPOSITION, 0, intentClicked)), wrapped->height());
+	check(delivered, "single post-resize click delivers its fragment once the layout settles");
+	check(!wrapped->send(SCI_GETMODIFY), "deferred correction never modifies the document");
+	window.resize(before_resize);
+	stableLayout(wrapped);
+
+	// Explicit user navigation wins over the pending intent: scroll to the end
+	// right after the click — the deferred correction must not yank the view
+	// back to the clicked fragment.
+	wrapped->send(SCI_LINESCROLL, 0, -wrapped->send(SCI_GETFIRSTVISIBLELINE));
+	stableLayout(wrapped);
+	sptr_t overrideClicked = -1;
+	{
+		auto *viewport = mapView->viewport();
+		const int xv = viewport->width() / 2;
+		const int yv = viewport->height() * 80 / 100;
+		overrideClicked = mapView->send(SCI_POSITIONFROMPOINT, xv, yv);
+		QWidget *target = viewport->childAt(xv, yv);
+		if (!target)
+			target = viewport;
+		QTest::mouseClick(target, Qt::LeftButton, Qt::NoModifier, target->mapFrom(viewport, QPoint(xv, yv)));
+	}
+	wrapped->setFocus();
+	QTest::keyClick(wrapped, Qt::Key_End, Qt::ControlModifier);
+	for (int round = 0; round < 8; ++round)
+		QTest::qWait(100); // several intent ticks pass
+	{
+		const sptr_t visY = wrapped->send(SCI_POINTYFROMPOSITION, 0, overrideClicked);
+		check(visY < 0 || visY >= wrapped->height(), "manual navigation after the click is not overridden by the intent");
+		check(wrapped->send(SCI_GETCURRENTPOS) == wrapped->send(SCI_GETLENGTH), "the user caret move itself is intact");
+	}
+
+	// A pending intent must not reach into another tab: arm it, switch away
+	// and prove the other editor's scroll position is untouched.
+	wrapped->send(SCI_LINESCROLL, 0, -wrapped->send(SCI_GETFIRSTVISIBLELINE));
+	stableLayout(wrapped);
+	{
+		auto *viewport = mapView->viewport();
+		const int xv = viewport->width() / 2;
+		const int yv = viewport->height() * 80 / 100;
+		QWidget *target = viewport->childAt(xv, yv);
+		if (!target)
+			target = viewport;
+		QTest::mouseClick(target, Qt::LeftButton, Qt::NoModifier, target->mapFrom(viewport, QPoint(xv, yv)));
+	}
+	tabs->setCurrentIndex(0);
+	settle(120);
+	auto *plainTab = qobject_cast<ScintillaEditBase *>(tabs->currentWidget());
+	check(plainTab && plainTab != wrapped, "switched to the other tab with a pending intent");
+	const sptr_t otherFirst = plainTab->send(SCI_GETFIRSTVISIBLELINE);
+	for (int round = 0; round < 6; ++round)
+		QTest::qWait(100);
+	check(plainTab->send(SCI_GETFIRSTVISIBLELINE) == otherFirst, "pending intent never scrolls another tab");
+	tabs->setCurrentIndex(3);
+	settle(150);
+
 	// The single huge logical line: logical-line arithmetic is vacuous here —
 	// the line number is zero everywhere — so only the exact position verifies
 	// anything. Positions deep inside the wrapped mass must become visible.

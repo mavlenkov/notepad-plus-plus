@@ -23,10 +23,12 @@
 #include "languages.h"
 #include "ui-language.h"
 
+#include <QDebug>
 #include <QDockWidget>
 #include <QKeyEvent>
 #include <QMouseEvent>
 #include <QPainter>
+#include <QTimer>
 #include <QVBoxLayout>
 #include <QWheelEvent>
 
@@ -118,6 +120,8 @@ public:
 		_overlay = new Overlay(this, _map->viewport());
 		_overlay->show();
 		_overlay->raise();
+		_intentTimer.setInterval(80);
+		connect(&_intentTimer, &QTimer::timeout, this, [this] { applyIntent(); });
 		_map->viewport()->installEventFilter(this);
 		_map->installEventFilter(this);
 	}
@@ -241,6 +245,43 @@ public:
 		if (!editor)
 			return;
 		const sptr_t pos = _map->send(SCI_POSITIONFROMPOINT, at.x(), at.y());
+		correctScroll(editor, pos);
+		// The click right after a resize is computed against a wrap layout
+		// that Scintilla is still reflowing: display-line heights update line
+		// by line, measurements of the target and the viewport centre mix
+		// reflowed and unreflowed regions, and chasing the moving target only
+		// random-walks the scroll. The intent — this exact document position —
+		// is therefore kept on a timer that waits for the whole-document
+		// reflow probe to stabilise and only then applies the final correction:
+		// on a settled layout one position-exact correction places the fragment
+		// in the viewport deterministically. Any explicit user action wins:
+		// wheel, key or mouse input aimed at the editor cancels through an
+		// event filter installed for the lifetime of the intent, a caret move
+		// or edit cancels through the caret snapshot, a scroll position change
+		// cancels once the reflow probe is stable (during the reflow the same
+		// shift happens on its own), switching the tab or document cancels
+		// through the editor/document identity, and wheel/keyboard scrolling
+		// on the map itself replaces the intent outright. The newest click or
+		// drag movement simply re-arms the intent with its own position.
+		if (_intentEditor && _intentEditor != editor)
+			cancelIntent();
+		_intentEditor = editor;
+		_intentEditor->viewport()->installEventFilter(this);
+		_intentDoc = editor->send(SCI_GETDOCPOINTER);
+		_intentPos = pos;
+		_intentTicks = 0;
+		_intentProbeStable = 0;
+		_intentEndLine = -1;
+		snapshotIntent();
+		_intentTimer.start();
+		syncZone();
+	}
+
+	// One position-exact correction step shared by the click and the deferred
+	// intent: scroll the editor so the document position lands at its viewport
+	// centre. Returns the viewport y of the position after the scroll.
+	sptr_t correctScroll(ScintillaEditBase *editor, sptr_t pos)
+	{
 		const sptr_t centerPos = editor->send(SCI_POSITIONFROMPOINT, editor->width() / 2, editor->height() / 2);
 		const sptr_t yPos = editor->send(SCI_POINTYFROMPOSITION, 0, pos);
 		const sptr_t yCenter = editor->send(SCI_POINTYFROMPOSITION, 0, centerPos);
@@ -248,11 +289,21 @@ public:
 		const sptr_t jump = (yPos - yCenter) / lineHeight;
 		if (jump)
 			editor->send(SCI_LINESCROLL, 0, jump);
-		syncZone();
+		return editor->send(SCI_POINTYFROMPOSITION, 0, pos);
+	}
+
+	void cancelIntent()
+	{
+		if (_intentEditor)
+			_intentEditor->viewport()->removeEventFilter(this);
+		_intentEditor = nullptr;
+		_intentPos = -1;
+		_intentTimer.stop();
 	}
 
 	void scrollLines(sptr_t lines, bool page)
 	{
+		cancelIntent();
 		auto *editor = currentEditor();
 		if (!editor)
 			return;
@@ -268,6 +319,24 @@ public:
 protected:
 	bool eventFilter(QObject *watched, QEvent *event) override
 	{
+		// Input aimed at the editor itself while an intent is pending is the
+		// user taking control: cancel the deferred correction but never
+		// consume the event.
+		if (_intentEditor && watched == _intentEditor->viewport())
+		{
+			switch (event->type())
+			{
+				case QEvent::KeyPress:
+				case QEvent::Wheel:
+				case QEvent::MouseButtonPress:
+				case QEvent::MouseButtonDblClick:
+					cancelIntent();
+					break;
+				default:
+					break;
+			}
+			return false;
+		}
 		// The viewport sits under the overlay only geometrically; any input
 		// event that still reaches it (or the frame) is consumed here so the
 		// map widget can never gain focus, move a caret or edit the document.
@@ -325,6 +394,70 @@ protected:
 
 private:
 	ScintillaEditBase *currentEditor() const { return _active ? _active() : nullptr; }
+
+	void snapshotIntent()
+	{
+		if (!_intentEditor)
+			return;
+		_intentFirstVisible = _intentEditor->send(SCI_GETFIRSTVISIBLELINE);
+		_intentCaret = _intentEditor->send(SCI_GETCURRENTPOS);
+		_intentAnchor = _intentEditor->send(SCI_GETANCHOR);
+	}
+
+	// Waits out the wrap reflow and then delivers the deferred click intent.
+	// Correcting mid-reflow is pointless — the measurements mix reflowed and
+	// unreflowed regions — so the tick only watches the whole-document
+	// display-line probe; once it stops moving, a single exact correction is
+	// applied. Everything here is a handful of constant-cost lookups per tick,
+	// so even huge files stay responsive, and the correction never touches the
+	// caret, selection, undo or the savepoint.
+	void applyIntent()
+	{
+		if (_intentPos < 0)
+			return;
+		auto *editor = currentEditor();
+		if (!editor || editor != _intentEditor || editor->send(SCI_GETDOCPOINTER) != _intentDoc || isHidden())
+			return cancelIntent();
+		if (++_intentTicks > 120) // bounded ownership: about ten seconds
+			return cancelIntent();
+		if (editor->send(SCI_GETCURRENTPOS) != _intentCaret || editor->send(SCI_GETANCHOR) != _intentAnchor)
+			return cancelIntent();
+		const sptr_t endLine = editor->send(SCI_VISIBLEFROMDOCLINE, qMax<sptr_t>(editor->send(SCI_GETLINECOUNT) - 1, 0));
+		const bool probeMoved = endLine != _intentEndLine && _intentEndLine >= 0;
+		_intentEndLine = endLine;
+		if (probeMoved)
+			_intentProbeStable = 0;
+		else
+			++_intentProbeStable;
+		const bool settled = _intentProbeStable >= 3;
+		// A scroll shift with a settled layout is the user's own scrolling —
+		// during the reflow the same shift happens on its own and means
+		// nothing. The check arms only after the first settled tick: the
+		// re-anchoring shifts of the reflow itself must not read as scrolling.
+		if (_intentProbeStable > 3 && editor->send(SCI_GETFIRSTVISIBLELINE) != _intentFirstVisible)
+			return cancelIntent();
+		if (!settled)
+			return;
+		const sptr_t y = correctScroll(editor, _intentPos);
+		snapshotIntent();
+		syncZone();
+		if (y >= 0 && y < editor->height())
+			return cancelIntent(); // delivered: the fragment sits in the viewport
+		// Not visible even on a settled layout — keep watching a little longer
+		// within the tick budget; the probe may have caught a reflow pause.
+		_intentProbeStable = 1;
+	}
+
+	ScintillaEditBase *_intentEditor = nullptr;
+	sptr_t _intentDoc = 0;
+	sptr_t _intentPos = -1;
+	sptr_t _intentFirstVisible = -1;
+	sptr_t _intentCaret = -1;
+	sptr_t _intentAnchor = -1;
+	sptr_t _intentEndLine = -1;
+	int _intentTicks = 0;
+	int _intentProbeStable = 0;
+	QTimer _intentTimer;
 
 	ActiveEditor _active;
 	ActiveLanguage _languageOf;

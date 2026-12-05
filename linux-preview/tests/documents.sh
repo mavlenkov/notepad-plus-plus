@@ -92,8 +92,8 @@ for title, seed in [("Первый.txt", 3), ("Второй.txt", 11)]:
 # wrap divergence between the editor and the miniature is what the document
 # map navigation must survive. One more file is a single huge logical line.
 wrap_lines = []
-for i in range(300):
-    wrap_lines.append("line-%04d " % i + "wrapping-words-fill-the-visual-line-" * 14 + " tail-%04d" % i)
+for i in range(900):
+    wrap_lines.append("line-%04d " % i + "wrapping-words-fill-the-visual-line-with-more-text-" * 8 + " tail-%04d" % i)
 Path("перенос.txt").write_bytes("\n".join(wrap_lines).encode() + b"\n")
 Path("одна-строка.txt").write_bytes(("single-logical-line-segment-" * 1100).encode())
 FIXTURE
