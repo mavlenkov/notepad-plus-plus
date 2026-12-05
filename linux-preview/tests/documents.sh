@@ -88,13 +88,21 @@ for title, seed in [("Первый.txt", 3), ("Второй.txt", 11)]:
         "\t}\n"
         "\tconst char *текст = \"строка\";\n"
         "};\n".encode())
+# Long lines that wrap into several sublines at ordinary editor widths; the
+# wrap divergence between the editor and the miniature is what the document
+# map navigation must survive. One more file is a single huge logical line.
+wrap_lines = []
+for i in range(300):
+    wrap_lines.append("line-%04d " % i + "wrapping-words-fill-the-visual-line-" * 14 + " tail-%04d" % i)
+Path("перенос.txt").write_bytes("\n".join(wrap_lines).encode() + b"\n")
+Path("одна-строка.txt").write_bytes(("single-logical-line-segment-" * 1100).encode())
 FIXTURE
     for clone in no yes; do
         for language in english russian; do
             timeout 30s "${probe_env[@]}" PREVIEW_MAP_STAGE=operate PREVIEW_MAP_CLONE="$clone" NPP_UI_LANGUAGE="$language" \
-                "$preview/work/npp-linux-preview" -multiInst -nosession "Первый.txt" "Второй.txt" "код.cpp"
+                "$preview/work/npp-linux-preview" -multiInst -nosession "Первый.txt" "Второй.txt" "код.cpp" "перенос.txt" "одна-строка.txt"
             timeout 30s "${probe_env[@]}" PREVIEW_MAP_STAGE=reopen PREVIEW_MAP_CLONE="$clone" NPP_UI_LANGUAGE="$language" \
-                "$preview/work/npp-linux-preview" -multiInst -nosession "Первый.txt" "Второй.txt" "код.cpp"
+                "$preview/work/npp-linux-preview" -multiInst -nosession "Первый.txt" "Второй.txt" "код.cpp" "перенос.txt" "одна-строка.txt"
         done
     done
     exit 0

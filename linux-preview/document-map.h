@@ -218,13 +218,34 @@ public:
 			&& editor->send(SCI_GETALLLINESVISIBLE) != _map->send(SCI_GETALLLINESVISIBLE);
 	}
 
-	void navigateTo(int y)
+	// DOCUMENTMAP_MOUSECLICKED of the original, but converted through document
+	// positions instead of miniature line counts: the upstream line arithmetic
+	// is only valid because its wrapMap resizes the map widget to the editor
+	// width divided by the zoom ratio, making the wrapped sublines correspond
+	// one-to-one. Counting display lines in the miniature breaks down as soon
+	// as the two widths differ — the same logical line then wraps into a
+	// different number of sublines in each view, and with one long logical
+	// line even the first-visible-line check passes while the clicked fragment
+	// stays screens away. Document positions are view-independent, so the
+	// click is first translated into the exact position under the cursor in
+	// the map, then the editor is scrolled by the pixel delta of that position
+	// against its own viewport centre in its OWN layout — SCI_POINTYFROMPOSITION
+	// is exact for off-screen positions in this Scintilla (display-line
+	// arithmetic plus on-demand layout of the queried line), so the fragment
+	// lands in the visible area at any width, zoom or wrap combination. The
+	// scroll itself is a pure SCI_LINESCROLL: caret, selection, undo and the
+	// savepoint are untouched.
+	void navigateTo(QPoint at)
 	{
 		auto *editor = currentEditor();
 		if (!editor)
 			return;
-		const sptr_t lineHeight = qMax<sptr_t>(_map->send(SCI_TEXTHEIGHT, 0), 1);
-		const sptr_t jump = (y - _overlay->center()) / lineHeight;
+		const sptr_t pos = _map->send(SCI_POSITIONFROMPOINT, at.x(), at.y());
+		const sptr_t centerPos = editor->send(SCI_POSITIONFROMPOINT, editor->width() / 2, editor->height() / 2);
+		const sptr_t yPos = editor->send(SCI_POINTYFROMPOSITION, 0, pos);
+		const sptr_t yCenter = editor->send(SCI_POINTYFROMPOSITION, 0, centerPos);
+		const sptr_t lineHeight = qMax<sptr_t>(editor->send(SCI_TEXTHEIGHT, 0), 1);
+		const sptr_t jump = (yPos - yCenter) / lineHeight;
 		if (jump)
 			editor->send(SCI_LINESCROLL, 0, jump);
 		syncZone();
@@ -259,13 +280,13 @@ protected:
 				case QEvent::MouseButtonPress:
 				case QEvent::MouseButtonDblClick:
 				{
-					navigateTo(static_cast<QMouseEvent *>(event)->position().toPoint().y());
+					navigateTo(static_cast<QMouseEvent *>(event)->position().toPoint());
 					return true;
 				}
 				case QEvent::MouseMove:
 					if (static_cast<QMouseEvent *>(event)->buttons() & Qt::LeftButton)
 					{
-						navigateTo(static_cast<QMouseEvent *>(event)->position().toPoint().y());
+						navigateTo(static_cast<QMouseEvent *>(event)->position().toPoint());
 						return true;
 					}
 					break;
@@ -316,14 +337,14 @@ private:
 inline void DocumentMapPanel::Overlay::mousePressEvent(QMouseEvent *event)
 {
 	if (event->button() == Qt::LeftButton)
-		_panel->navigateTo(event->position().toPoint().y());
+		_panel->navigateTo(event->position().toPoint());
 	event->accept();
 }
 
 inline void DocumentMapPanel::Overlay::mouseMoveEvent(QMouseEvent *event)
 {
 	if (event->buttons() & Qt::LeftButton)
-		_panel->navigateTo(event->position().toPoint().y());
+		_panel->navigateTo(event->position().toPoint());
 	event->accept();
 }
 

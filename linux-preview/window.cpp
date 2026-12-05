@@ -6878,6 +6878,7 @@ void PreviewWindow::addViewMenu()
 	onCommand(IDM_VIEW_ZOOMRESTORE, [this] { currentDocument()->send(SCI_SETZOOM, 0); });
 	onCommand(IDM_VIEW_WRAP, [this](bool checked) {
 		setDocumentWrap(currentDocument(), checked);
+		queueMapReload();
 	})->setCheckable(true);
 	onCommand(IDM_VIEW_HIDELINES, [this] { NppHiddenLines::hide(*currentDocument()); });
 	auto *fullScreen = onCommand(IDM_VIEW_FULLSCREENTOGGLE, [this] {

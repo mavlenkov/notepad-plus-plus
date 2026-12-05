@@ -21,6 +21,25 @@ void settle(int ms = 120)
 	QTest::qWait(ms);
 }
 
+// Wrapped display-line geometry converges asynchronously in Scintilla after
+// a width or wrap change: line layouts are computed on demand, so pixel
+// positions of deep positions shift while the reflow is in flight. Poll a
+// deep position until two consecutive reads agree — convergence proof, not a
+// fixed delay.
+void stableLayout(ScintillaEditBase *page)
+{
+	const sptr_t end = page->send(SCI_GETLENGTH);
+	sptr_t previous = -1;
+	for (int round = 0; round < 60; ++round)
+	{
+		QTest::qWait(30);
+		const sptr_t now = page->send(SCI_POINTYFROMPOSITION, 0, end);
+		if (now == previous && round > 1)
+			return;
+		previous = now;
+	}
+}
+
 QByteArray content(ScintillaEditBase *page)
 {
 	return {reinterpret_cast<const char *>(page->send(SCI_GETCHARACTERPOINTER)), qsizetype(page->send(SCI_GETLENGTH))};
@@ -37,7 +56,7 @@ QAction *command(QMainWindow &window, int id)
 void exercise(QMainWindow &window)
 {
 	auto *tabs = window.findChild<QTabWidget *>("mainDocumentTabs");
-	check(tabs && tabs->count() == 3, "two plain documents and one C++ source");
+	check(tabs && tabs->count() == 5, "two plain documents, one C++ source and two wrap fixtures");
 	auto *toggle = command(window, IDM_VIEW_DOC_MAP);
 	check(toggle && toggle->isEnabled() && toggle->isCheckable(), "localized View menu command");
 	const bool russian = qgetenv("NPP_UI_LANGUAGE") == "russian";
@@ -234,6 +253,114 @@ void exercise(QMainWindow &window)
 			"map follows the new active language");
 	}
 	check(!code->send(SCI_GETMODIFY) && content(code) == listing, "language restyling keeps bytes and savepoint");
+
+	// Word-wrap navigation: the miniature and the editor share the document
+	// but never the width, so the same logical line wraps into different
+	// subline counts in the two views. The clicked fragment must still land in
+	// the visible area of the editor — verified through the exact document
+	// position under the cursor, never through logical-line arithmetic.
+	tabs->setCurrentIndex(3);
+	settle(150);
+	auto *wrapped = qobject_cast<ScintillaEditBase *>(tabs->currentWidget());
+	check(wrapped && content(wrapped).contains("line-0200"), "wrap fixture active");
+	auto *wrapCmd = command(window, IDM_VIEW_WRAP);
+	check(wrapCmd && wrapCmd->isEnabled(), "word wrap command");
+	check(wrapped->send(SCI_GETWRAPMODE) == SC_WRAP_NONE && mapView->send(SCI_GETWRAPMODE) == SC_WRAP_NONE,
+		"both views start unwrapped");
+	wrapped->setFocus();
+	wrapCmd->trigger();
+	settle(180);
+	check(wrapped->send(SCI_GETWRAPMODE) != SC_WRAP_NONE, "editor wraps after the live menu command");
+	check(mapView->send(SCI_GETWRAPMODE) == wrapped->send(SCI_GETWRAPMODE),
+		"open map mirrors the live wrap toggle");
+	check(content(wrapped).contains("line-0200") && !wrapped->send(SCI_GETMODIFY), "wrap toggle kept bytes and savepoint");
+	// The fixture really wraps in the editor — more display than logical lines.
+	check(wrapped->send(SCI_WRAPCOUNT, 5) > 1, "fixture lines really wrap in the editor");
+
+	// Clicks at two depths of the miniature, each verified in the editor's own
+	// layout: the exact document position that was under the cursor must end
+	// up inside the editor viewport — for every width combination.
+	auto clickWrap = [&](int xpct, int ypct, const char *what) {
+		// Independent case: the editor starts at the document top, so the
+		// pre-check proves the click targets a genuinely distant fragment.
+		wrapped->send(SCI_LINESCROLL, 0, -wrapped->send(SCI_GETFIRSTVISIBLELINE));
+		stableLayout(wrapped);
+		auto *viewport = mapView->viewport();
+		const int xv = viewport->width() * xpct / 100;
+		const int yv = viewport->height() * ypct / 100;
+		const sptr_t clicked = mapView->send(SCI_POSITIONFROMPOINT, xv, yv);
+		const sptr_t beforeY = wrapped->send(SCI_POINTYFROMPOSITION, 0, clicked);
+		check(beforeY < 0 || beforeY >= wrapped->height(), "wrap click targets a fragment outside the initial viewport");
+		QWidget *target = viewport->childAt(xv, yv);
+		if (!target)
+			target = viewport;
+		const QPoint inTarget = target->mapFrom(viewport, QPoint(xv, yv));
+		QTest::mouseClick(target, Qt::LeftButton, Qt::NoModifier, inTarget);
+		settle(140);
+		const sptr_t visY = wrapped->send(SCI_POINTYFROMPOSITION, 0, clicked);
+		if (visY < 0 || visY >= wrapped->height())
+			qFatal("Document Map: %s — clicked position %lld at viewport y %lld of %d",
+				what, static_cast<long long>(clicked), static_cast<long long>(visY), wrapped->height());
+		check(visY >= 0 && visY < wrapped->height(), what);
+		check(!wrapped->send(SCI_GETMODIFY) && content(wrapped).contains("line-0200"), "wrap navigation keeps bytes and savepoint");
+	};
+	clickWrap(50, 78, "wrapped click lands the clicked fragment in the editor viewport");
+	clickWrap(50, 55, "second wrapped click lands its fragment in the viewport");
+	// A wider editor wraps the fixture into fewer sublines: the conversion
+	// must still be exact because it is position-based, not width-based.
+	const QSize before_resize = window.size();
+	window.resize(window.width() + 420, window.height());
+	stableLayout(wrapped);
+	clickWrap(50, 80, "wider-editor wrapped click lands the fragment in the viewport");
+	window.resize(before_resize);
+	stableLayout(wrapped);
+
+	// The single huge logical line: logical-line arithmetic is vacuous here —
+	// the line number is zero everywhere — so only the exact position verifies
+	// anything. Positions deep inside the wrapped mass must become visible.
+	tabs->setCurrentIndex(4);
+	settle(150);
+	auto *single = qobject_cast<ScintillaEditBase *>(tabs->currentWidget());
+	check(single && single->send(SCI_GETLINECOUNT) == 1, "single-line fixture is one logical line");
+	// Wrap is per editor widget in this port: the toggle of the wrap fixture
+	// tab does not reach this one, so drive the live menu command again.
+	single->setFocus();
+	wrapCmd->trigger();
+	stableLayout(single);
+	check(single->send(SCI_GETWRAPMODE) != SC_WRAP_NONE, "single-line editor wraps after the live command");
+	check(mapView->send(SCI_GETWRAPMODE) != SC_WRAP_NONE, "map mirrors the single-line wrap");
+	if (single->send(SCI_WRAPCOUNT, 0) <= 20)
+		qFatal("Document Map: single line spans only %lld sublines", static_cast<long long>(single->send(SCI_WRAPCOUNT, 0)));
+	check(single->send(SCI_WRAPCOUNT, 0) > 20, "the single line spans many sublines in the editor");
+	single->setFocus();
+	single->send(SCI_LINESCROLL, 0, -single->send(SCI_GETFIRSTVISIBLELINE));
+	stableLayout(single);
+	{
+		auto *viewport = mapView->viewport();
+		const int xv = viewport->width() / 2;
+		const int yv = viewport->height() * 70 / 100;
+		const sptr_t clicked = mapView->send(SCI_POSITIONFROMPOINT, xv, yv);
+		check(clicked > 1000, "single-line click lands deep inside the huge line");
+		const sptr_t beforeY = single->send(SCI_POINTYFROMPOSITION, 0, clicked);
+		check(beforeY < 0 || beforeY >= single->height(), "deep fragment outside the initial viewport");
+		QWidget *target = viewport->childAt(xv, yv);
+		if (!target)
+			target = viewport;
+		QTest::mouseClick(target, Qt::LeftButton, Qt::NoModifier, target->mapFrom(viewport, QPoint(xv, yv)));
+		settle(140);
+		const sptr_t visY = single->send(SCI_POINTYFROMPOSITION, 0, clicked);
+		if (visY < 0 || visY >= single->height())
+			qFatal("Document Map: single-line fragment invisible — position %lld viewport y %lld of %d",
+				static_cast<long long>(clicked), static_cast<long long>(visY), single->height());
+		check(visY >= 0 && visY < single->height(), "single-line clicked fragment lands in the editor viewport");
+		check(!single->send(SCI_GETMODIFY), "single-line navigation never modifies");
+	}
+
+	// Toggling wrap back off is mirrored live as well.
+	wrapCmd->trigger();
+	settle(180);
+	check(single->send(SCI_GETWRAPMODE) == SC_WRAP_NONE && mapView->send(SCI_GETWRAPMODE) == SC_WRAP_NONE,
+		"open map mirrors the live unwrap");
 
 	tabs->setCurrentIndex(0);
 	settle(120);
