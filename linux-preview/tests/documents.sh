@@ -53,7 +53,7 @@ export TMPDIR="$case_dir"
 export QT_QPA_PLATFORM=offscreen QT_QPA_PLATFORMTHEME=generic
 unset NPP_PREVIEW_SNAPSHOT
 probe_flags=()
-if [[ $probe == run || $probe == document-list || $probe == windows-dialog || $probe == window-order-session || $probe == file-status || $probe == monitoring || $probe == new-document || $probe == hash-tools || $probe == about-tools || $probe == search-extras || $probe == macros || $probe == document-map ]]; then
+if [[ $probe == run || $probe == document-list || $probe == windows-dialog || $probe == window-order-session || $probe == file-status || $probe == monitoring || $probe == new-document || $probe == hash-tools || $probe == about-tools || $probe == search-extras || $probe == macros || $probe == document-map || $probe == function-list ]]; then
     pkg-config --cflags --libs Qt6Test > "$case_dir/qt-test.flags"
     probe_flags+=("@$case_dir/qt-test.flags")
 fi
@@ -62,13 +62,138 @@ if [[ $probe == print ]]; then
     probe_flags+=("@$case_dir/qt-print.flags")
 fi
 c++ -std=c++17 -fPIC -shared -Wall -Wextra -DSCINTILLA_QT=1 \
-    -I"$repo/scintilla/qt/ScintillaEditBase" -I"$repo/scintilla/include" -I"$repo/scintilla/src" \
+    -I"$repo/scintilla/qt/ScintillaEditBase" -I"$repo/scintilla/include" -I"$repo/scintilla/src" -I"$repo/lexilla/include" \
     -I"$repo/PowerEditor/src" -I"$preview" -I"$preview/work" "$preview/tests/$probe.cpp" "@$preview/work/qt-widgets.flags" "${probe_flags[@]}" -o "$case_dir/test.so"
 cd -- "$case_dir"
 printf '\xFF\xFE\x2F\x04\x3C\xD8\x0D\xDF\x0D\x00\x0A\x00' > unicode.txt
 touch second.txt
 # ld.so treats spaces in LD_PRELOAD as separators even when the shell quotes the path.
 probe_env=(env LD_LIBRARY_PATH="$case_dir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" LD_PRELOAD=test.so)
+if [[ $probe == function-list ]]; then
+    # Behavioural fixtures: two syntax families, Unicode identifiers, false
+    # declarations inside comments and strings.
+    cat > "классы.cpp" <<'CPPX'
+#include <cstdio>
+// class Fake { void notReal(); }
+/* int ghostFunc() { return 0; } */
+class Метео {
+public:
+	void измерить() { }
+	int температура() const { return 1; }
+};
+struct Station {
+	void read() { }
+	void читать() { }
+};
+static void helper() { }
+int main() { return 0; }
+const char *s = "void inString() { }";
+CPPX
+    cat > "датчики.py" <<'PYX'
+# комментарий с ложным def призрак():
+class Датчик:
+	def измерить(self):
+		return 1
+	def имя(self):
+		return "датчик"
+
+def читать(путь):
+	return open(путь)
+
+def alpha():
+	pass
+PYX
+    printf 'plain text without any parser association\n' > plain.txt
+    # A large python document: thousands of functions, proves no crash and a
+    # bounded parse time.
+    python3 - <<'PYFIX'
+with open("большой.py", "w", encoding="utf-8") as out:
+    for i in range(4000):
+        out.write(f"def функция_{i:04}(аргумент):\n    return аргумент + {i}\n\n")
+PYFIX
+    for language in english russian; do
+        timeout 30s "${probe_env[@]}" PREVIEW_FL_STAGE=behave NPP_UI_LANGUAGE="$language" \
+            "$preview/work/npp-linux-preview" -multiInst -nosession "классы.cpp" "датчики.py" plain.txt
+    done
+    timeout 40s "${probe_env[@]}" PREVIEW_FL_STAGE=big NPP_UI_LANGUAGE=english \
+        "$preview/work/npp-linux-preview" -multiInst -nosession "большой.py"
+
+    # The user profile functionList directory wins over the installed rules
+    # for its language; every other language keeps the installed definition.
+    ovrcfg="$case_dir/ovrcfg"
+    user_rules="$ovrcfg/notepad-plus-plus/functionList"
+    mkdir -m 700 -p "$user_rules"
+    cat > "$user_rules/python.xml" <<'OVRX'
+<?xml version="1.0" encoding="UTF-8" ?>
+<NotepadPlus>
+	<functionList>
+		<parser displayName="Python" id="python_syntax" commentExpr="">
+			<function mainExpr="^##\x20\K[^\r\n]+">
+				<functionName>
+					<nameExpr expr=".*" />
+				</functionName>
+			</function>
+		</parser>
+	</functionList>
+</NotepadPlus>
+OVRX
+    printf '## MARKER-CUSTOM-RULE\ndef alpha():\n    pass\n' > "замена.py"
+    printf 'int installedAlpha() { return 0; }\n' > "установленный.cpp"
+    timeout 30s "${probe_env[@]}" XDG_CONFIG_HOME="$ovrcfg" PREVIEW_FL_STAGE=override NPP_UI_LANGUAGE=english \
+        "$preview/work/npp-linux-preview" -nosession "замена.py" "установленный.cpp"
+
+    # Layout boundary of the original in ordinary and temporary windows.
+    cfg="$case_dir/flcfg"
+    mkdir -m 700 -p "$cfg"
+    timeout 30s "${probe_env[@]}" XDG_CONFIG_HOME="$cfg" PREVIEW_FL_STAGE=layout NPP_UI_LANGUAGE=english \
+        "$preview/work/npp-linux-preview" "классы.cpp"
+    timeout 30s "${probe_env[@]}" XDG_CONFIG_HOME="$cfg" PREVIEW_FL_STAGE=layout PREVIEW_FL_EXPECT_VISIBLE=1 NPP_UI_LANGUAGE=english \
+        "$preview/work/npp-linux-preview"
+    timeout 30s "${probe_env[@]}" XDG_CONFIG_HOME="$cfg" PREVIEW_FL_STAGE=nosession-off NPP_UI_LANGUAGE=english \
+        "$preview/work/npp-linux-preview" -nosession
+    for language in english russian; do
+        timeout 30s "${probe_env[@]}" XDG_CONFIG_HOME="$cfg" PREVIEW_FL_STAGE=layout PREVIEW_FL_EXPECT_VISIBLE=1 PREVIEW_FL_SET_KEEP=1 NPP_UI_LANGUAGE="$language" \
+            "$preview/work/npp-linux-preview"
+    done
+    timeout 30s "${probe_env[@]}" XDG_CONFIG_HOME="$cfg" PREVIEW_FL_STAGE=nosession-on NPP_UI_LANGUAGE=english \
+        "$preview/work/npp-linux-preview" -nosession
+
+    # Upstream fixture coverage: every language directory of
+    # PowerEditor/Test/FunctionList with a unitTest pair is parsed through the
+    # shipped definitions and the visible tree compared with the expected JSON.
+    covered=0
+    skipped=""
+    for dir in "$repo/PowerEditor/Test/FunctionList"/*/; do
+        name=$(basename -- "$dir")
+        [[ $name == udl-* ]] && { skipped="$skipped $name(udl)"; continue; }
+        [[ -f "$dir/unitTest" && -f "$dir/unitTest.expected.result" ]] || continue
+        cov="$case_dir/cov-$name"
+        mkdir -p "$cov"
+        # The upstream harness generates the expected results from the CRLF
+        # checkout of a Windows working copy; feeding the parser the same EOL
+        # shape keeps zone-boundary artifacts (bash) and multi-line captures
+        # (sql) byte-faithful to the reference environment.
+        python3 -c "import sys; data = open(sys.argv[1], 'rb').read().replace(b'\r\n', b'\n'); open(sys.argv[2], 'wb').write(data.replace(b'\n', b'\r\n'))" "$dir/unitTest" "$cov/unitTest"
+        cp -- "$dir/unitTest.expected.result" "$cov/expected.json"
+        # The embedded-javascript directory exercises the parser association
+        # the original reaches through the L_JS_EMBEDDED remap; the menu
+        # language carrying it is the standalone javascript.js.
+        langname="$name"
+        [[ $name == javascript ]] && langname="javascript.js"
+        if timeout 30s "${probe_env[@]}" PREVIEW_FL_STAGE=coverage PREVIEW_FL_LANG_NAME="$langname" \
+            PREVIEW_FL_EXPECTED="$cov/expected.json" NPP_UI_LANGUAGE=english \
+            "$preview/work/npp-linux-preview" -nosession "$cov/unitTest" > "$cov/out.log" 2>&1; then
+            covered=$((covered + 1))
+        else
+            echo "COVERAGE-FAIL $name" >&2
+            cat "$cov/out.log" >&2
+            exit 1
+        fi
+    done
+    echo "PASS coverage languages: $covered${skipped:+ skipped:$skipped}"
+    exit 0
+fi
+
 if [[ $probe == document-map ]]; then
     python3 - <<'FIXTURE'
 from pathlib import Path

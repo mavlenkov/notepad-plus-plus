@@ -61,6 +61,13 @@ ln -sfn libScintillaEditBase.so.5 "$lib/engines/libScintillaEditBase.so"
 install -m 0755 "$work/engines/liblexilla.so" "$lib/engines/liblexilla.so"
 install -m 0644 "$work/ui-languages.rcc" "$lib/ui-languages.rcc"
 install -m 0644 "$work/api-dictionaries.rcc" "$lib/api-dictionaries.rcc"
+# The Function List parser definitions ship verbatim with the package exactly
+# like the original installer — the panel loads them next to the executable
+# with no source tree needed, and the user profile copy overrides them.
+mkdir -p -- "$lib/functionList"
+for rule in "$scratch/tree/PowerEditor/installer/functionList/"*.xml; do
+	install -m 0644 "$rule" "$lib/functionList/$(basename -- "$rule")"
+done
 install -m 0755 "$work/plugins/xmltools/xmltools.so" "$lib/plugins/xmltools/xmltools.so"
 install -m 0644 "$scratch/tree/linux-preview/plugins/xmltools/LICENSE" "$lib/plugins/xmltools/LICENSE"
 ln -sfn "../lib/notepad-plus-plus/npp-linux-preview" "$root/bin/notepad-plus-plus"

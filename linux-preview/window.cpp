@@ -102,6 +102,7 @@
 #include "document-tabs.h"
 #include "document-list.h"
 #include "document-map.h"
+#include "function-list.h"
 #include "editor-splitter.h"
 #include "edit-commands.h"
 #include "edit-extras.h"
@@ -365,6 +366,7 @@ constexpr auto keepClipboardHistory = "Panels/KeepClipboardHistory";
 constexpr auto keepFolderWorkspace = "Panels/KeepFolderWorkspace";
 constexpr auto keepProjectPanels = "Panels/KeepProjectPanels";
 constexpr auto keepDocumentMap = "Panels/KeepDocumentMap";
+constexpr auto keepFunctionList = "Panels/KeepFunctionList";
 constexpr auto workspaceState = "Panels/FolderWorkspace";
 constexpr auto keepFindDialog = "Search/findDlgAlwaysVisible";
 constexpr auto preferSearchDisk = "Search/FiF_ignoreunsavedChangesInOpenedFiles";
@@ -860,6 +862,8 @@ private:
 	FindDialog *_findDialog = nullptr;
 	DocumentList *_documentList = nullptr;
 	DocumentMapPanel *_documentMap = nullptr;
+	NppFunctionList::FunctionListPanel *_functionList = nullptr;
+	std::unique_ptr<NppFunctionList::ParsersManager> _functionParsers;
 	QTimer _mapSync;
 	WorkspacePanel *_workspace = nullptr;
 	std::array<ProjectPanel *, 3> _projects{};
@@ -1069,6 +1073,8 @@ private:
 	void addWorkspacePanel();
 	void addProjectPanels();
 	void addDocumentMapPanel();
+	void addFunctionListPanel();
+	void queueFunctionListReload();
 	void queueMapSync();
 	void queueMapReload();
 	bool _mapNeedsReload = false;
@@ -1261,6 +1267,7 @@ void PreviewWindow::selectView(DocumentTabs *view)
 		updateActiveInfo(page);
 	queueSnapshot();
 	queueMapReload();
+	queueFunctionListReload();
 }
 
 void PreviewWindow::activatePage(DocumentPage *page)
@@ -1324,7 +1331,10 @@ bool PreviewWindow::setDocumentLanguage(DocumentPage *page, int id, bool force)
 	if (auto *peer = peerIn(page, otherView(tabsFor(page))))
 		peer->setLanguage(id, true, true);
 	if (page == currentDocument())
+	{
 		queueMapReload();
+		queueFunctionListReload();
+	}
 	return true;
 }
 
@@ -2361,6 +2371,8 @@ DocumentPage *PreviewWindow::attachPage(std::unique_ptr<DocumentPage> page, Docu
 			updatePosition(editor);
 			updateUndoActions(editor);
 			queueMapSync();
+			if (_functionList && !_functionList->isHidden())
+				_functionList->markEntry();
 		}
 	});
 	// SCN_MACRORECORD of the original: the notification is only emitted while
@@ -3065,7 +3077,8 @@ void PreviewWindow::addPreferencesMenu()
 		panelLayout->addWidget(description);
 		for (const auto &[id, key] : {std::pair{IDC_CHECK_CLIPBOARDHISTORY, keepClipboardHistory}, std::pair{IDC_CHECK_DOCLIST, keepDocumentList},
 			std::pair{IDC_CHECK_FILEBROWSER, keepFolderWorkspace}, std::pair{IDC_CHECK_PROJECTPANEL, keepProjectPanels},
-			std::pair{IDC_CHECK_DOCMAP, keepDocumentMap}})
+			std::pair{IDC_CHECK_DOCMAP, keepDocumentMap},
+			std::pair{IDC_CHECK_FUNCLIST, keepFunctionList}})
 		{
 			auto *box = new QCheckBox(panelLabel(id), panels);
 			box->setChecked(_preferences.value(key, false).toBool());
@@ -6807,6 +6820,60 @@ void PreviewWindow::addDocumentMapPanel()
 	connect(_documentMap->toggleViewAction(), &QAction::toggled, toggle, &QAction::setChecked);
 }
 
+void PreviewWindow::addFunctionListPanel()
+{
+	// init() of the original panel: the user profile functionList directory
+	// first, the installed one next to the executable as the fallback — both
+	// layers feed the override map and the per-language parser files.
+	const QString userDir = QFileInfo(_preferences.fileName()).absolutePath() + QStringLiteral("/functionList");
+	const QString installedDir = QCoreApplication::applicationDirPath() + QStringLiteral("/functionList");
+	_functionParsers = std::make_unique<NppFunctionList::ParsersManager>(userDir, installedDir);
+	_functionList = new NppFunctionList::FunctionListPanel(this, _functionParsers.get(),
+		[this]() -> ScintillaEditBase * { return currentDocument(); },
+		[this] {
+			const auto *page = currentDocument();
+			return page ? Languages::langType(page->doc->language) : -1;
+		},
+		[this] {
+			const auto *page = currentDocument();
+			return page && page->doc->source == Source::File ? page->doc->path : (page ? page->name() : QString());
+		},
+		[this] {
+			const auto *page = currentDocument();
+			return page ? page->name() : QString();
+		},
+		[this] {
+			const auto *page = currentDocument();
+			return page ? static_cast<unsigned>(page->doc->info.encoding) : 0u;
+		});
+	addDockWidget(Qt::RightDockWidgetArea, _functionList);
+	_functionList->hide();
+	connect(_functionList, &QDockWidget::visibilityChanged, this, [this](bool shown) {
+		// DMN_SWITCHIN of the original docking layer.
+		if (shown)
+			_functionList->reload();
+	});
+	auto *toggle = onCommand(IDM_VIEW_FUNC_LIST, [this](bool checked) {
+		_functionList->setVisible(checked);
+		if (checked)
+			_functionList->raise();
+	});
+	toggle->setCheckable(true);
+	connect(_functionList->toggleViewAction(), &QAction::toggled, toggle, &QAction::setChecked);
+	// 44108 of the original ShortcutMapper: focus the panel (and show it), no
+	// default shortcut either.
+	auto *focus = new QAction(NppUiLanguage::dialog("ShortcutMapper/MainCommandNames", IDM_VIEW_SWITCHTO_FUNC_LIST), this);
+	focus->setData(IDM_VIEW_SWITCHTO_FUNC_LIST);
+	addAction(focus);
+	connect(focus, &QAction::triggered, _functionList, &NppFunctionList::FunctionListPanel::focusTree);
+}
+
+void PreviewWindow::queueFunctionListReload()
+{
+	if (_functionList && !_functionList->isHidden())
+		_functionList->reload();
+}
+
 void PreviewWindow::queueMapSync()
 {
 	if (_documentMap && !_documentMap->isHidden())
@@ -6915,6 +6982,11 @@ void PreviewWindow::showWithDockLayout(bool noSession)
 			// restored state above already supplies the visibility half).
 			if (!_preferences.value(keepDocumentMap, false).toBool() && _documentMap)
 				_documentMap->hide();
+			// IDC_CHECK_FUNCLIST of the same original list — the historical
+			// misspelling lives in the upstream config.xml key "fuctionList";
+			// the port's own settings key carries the correct spelling.
+			if (!_preferences.value(keepFunctionList, false).toBool() && _functionList)
+				_functionList->hide();
 		}
 	}
 	show();
@@ -8806,6 +8878,7 @@ PreviewWindow::PreviewWindow(TrackEdit track, EditorGone editorGone, ForgetDocum
 	addWorkspacePanel();
 	addProjectPanels();
 	addDocumentMapPanel();
+	addFunctionListPanel();
 	setAcceptDrops(true);
 	_recentFiles = new RecentFiles(_menus, _preferences, [this](const QStringList &paths) { openPaths(paths); });
 	addLanguageActions();
@@ -8847,6 +8920,7 @@ PreviewWindow::PreviewWindow(TrackEdit track, EditorGone editorGone, ForgetDocum
 			}
 			queueSnapshot();
 			queueMapReload();
+			queueFunctionListReload();
 		});
 		connect(view, &QTabWidget::tabCloseRequested, this, [this, view](int index) {
 			selectView(view);

@@ -113,6 +113,16 @@ inline int langType(int command)
 	return entry ? entry->langType : 0;
 }
 
+// The xml base name of the language exactly as the first field of the
+// original _langNameInfoArray: functionList/<name>.xml resolves through it.
+inline QString nameForLangType(int type)
+{
+	for (const auto &entry : Detail::definitions)
+		if (entry.langType == type)
+			return QString::fromLatin1(entry.name);
+	return {};
+}
+
 inline QString defaultExtension(int command)
 {
 	const auto *entry = Detail::definition(command);

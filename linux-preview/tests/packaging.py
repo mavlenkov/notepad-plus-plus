@@ -130,7 +130,8 @@ def install_isolated(tarball, root):
     libdir = target / "lib/notepad-plus-plus"
     for required in ("npp-linux-preview", "libpreview-window.so", "ui-languages.rcc",
                      "engines/libScintillaEditBase.so.5", "engines/liblexilla.so",
-                     "plugins/xmltools/xmltools.so", "plugins/xmltools/LICENSE"):
+                     "plugins/xmltools/xmltools.so", "plugins/xmltools/LICENSE",
+                     "functionList/cpp.xml", "functionList/python.xml", "functionList/overrideMap.xml"):
         assert (libdir / required).exists(), f"runtime file installed: {required}"
     assert (target / "share/applications/notepad-plus-plus.desktop").exists()
     assert (target / "share/icons/hicolor/256x256/apps/notepad-plus-plus.png").exists()
