@@ -1061,6 +1061,8 @@ private:
 	void addProjectPanels();
 	void addDocumentMapPanel();
 	void queueMapSync();
+	void queueMapReload();
+	bool _mapNeedsReload = false;
 	void loadWorkspaceState();
 	QVector<QPair<QString, void *>> _pluginModules;
 	void saveDockLayout();
@@ -1249,7 +1251,7 @@ void PreviewWindow::selectView(DocumentTabs *view)
 	if (auto *page = currentDocument())
 		updateActiveInfo(page);
 	queueSnapshot();
-	queueMapSync();
+	queueMapReload();
 }
 
 void PreviewWindow::activatePage(DocumentPage *page)
@@ -1312,6 +1314,8 @@ bool PreviewWindow::setDocumentLanguage(DocumentPage *page, int id, bool force)
 		return false;
 	if (auto *peer = peerIn(page, otherView(tabsFor(page))))
 		peer->setLanguage(id, true, true);
+	if (page == currentDocument())
+		queueMapReload();
 	return true;
 }
 
@@ -2322,7 +2326,11 @@ DocumentPage *PreviewWindow::attachPage(std::unique_ptr<DocumentPage> page, Docu
 					_beginEnd[i].modified(static_cast<int>(flags) & SC_MOD_INSERTTEXT, position, length);
 		}
 		else if (static_cast<int>(flags) & (SC_MOD_CHANGEMARKER | SC_MOD_CHANGEFOLD))
+		{
 			_sessionChanged = true;
+			if ((static_cast<int>(flags) & SC_MOD_CHANGEFOLD) && editor == currentDocument())
+				queueMapReload();
+		}
 	});
 	connect(editor, &ScintillaEditBase::savePointChanged, this, [this, editor] {
 		if (editor->doc->refreshingMonitor)
@@ -2354,6 +2362,10 @@ DocumentPage *PreviewWindow::attachPage(std::unique_ptr<DocumentPage> page, Docu
 			return;
 		const bool windowsEol = editor->send(SCI_GETEOLMODE) == SC_EOL_CRLF;
 		NppMacro::recordStep(_macro, static_cast<int>(message), wParam, lParam, windowsEol);
+	});
+	connect(editor, &ScintillaEditBase::marginClicked, this, [this, editor](Scintilla::Position, Scintilla::KeyMod, int) {
+		if (editor == currentDocument())
+			queueMapReload();
 	});
 	connect(editor, &ScintillaEditBase::zoom, this, [this, editor](int zoom) {
 		if (editor == currentDocument())
@@ -6707,21 +6719,31 @@ void PreviewWindow::addDocumentMapPanel()
 {
 	_documentMap = new DocumentMapPanel(this, [this]() -> ScintillaEditBase * {
 		return currentDocument();
+	}, [this] {
+		const auto *page = currentDocument();
+		return page ? page->doc->language : -1;
 	});
 	addDockWidget(Qt::RightDockWidgetArea, _documentMap);
 	_documentMap->hide();
 	_mapSync.setSingleShot(true);
 	_mapSync.setInterval(30);
 	connect(&_mapSync, &QTimer::timeout, this, [this] {
-		if (_documentMap && !_documentMap->isHidden())
+		if (!_documentMap || _documentMap->isHidden())
+			return;
+		if (_mapNeedsReload || _documentMap->contractionDiffers())
+		{
+			_mapNeedsReload = false;
 			_documentMap->reload();
+		}
+		else
+			_documentMap->syncZone();
 	});
 	auto *toggle = onCommand(IDM_VIEW_DOC_MAP, [this](bool checked) {
 		_documentMap->setVisible(checked);
 		if (checked)
 		{
 			_documentMap->raise();
-			queueMapSync();
+			queueMapReload();
 		}
 	});
 	toggle->setCheckable(true);
@@ -6732,6 +6754,15 @@ void PreviewWindow::queueMapSync()
 {
 	if (_documentMap && !_documentMap->isHidden())
 		_mapSync.start();
+}
+
+void PreviewWindow::queueMapReload()
+{
+	if (_documentMap && !_documentMap->isHidden())
+	{
+		_mapNeedsReload = true;
+		_mapSync.start();
+	}
 }
 
 void PreviewWindow::openWorkspace(const QStringList &directories, bool replace)
@@ -6820,7 +6851,10 @@ void PreviewWindow::showWithDockLayout(bool noSession)
 void PreviewWindow::addViewMenu()
 {
 	for (int id : NppFolding::commandIds)
-		onCommand(id, [this, id] { NppFolding::execute(*currentDocument(), id); });
+		onCommand(id, [this, id] {
+		NppFolding::execute(*currentDocument(), id);
+		queueMapReload();
+	});
 	onCommand(IDM_VIEW_SUMMARY, &PreviewWindow::showSummary);
 	onCommand(IDM_VIEW_MONITORING, [this] { toggleMonitoring(); })->setCheckable(true);
 	_zoom = {_preferences.value("View/Zoom", 0).toInt(), _preferences.value("View/Zoom2", 0).toInt()};
@@ -8739,7 +8773,7 @@ PreviewWindow::PreviewWindow(TrackEdit track, EditorGone editorGone, ForgetDocum
 				editor->setFocus();
 			}
 			queueSnapshot();
-			queueMapSync();
+			queueMapReload();
 		});
 		connect(view, &QTabWidget::tabCloseRequested, this, [this, view](int index) {
 			selectView(view);

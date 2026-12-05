@@ -7,8 +7,20 @@
 // see it, so the panel can never modify the shared document, its undo history
 // or its savepoint; navigation is a pure SCI_LINESCROLL of the active editor,
 // exactly like the upstream DOCUMENTMAP_MOUSECLICKED handler.
+//
+// Sharing the document pointer does NOT share presentation in this Scintilla:
+// the contraction state lives in the view's EditModel (hidden lines of a
+// folded block stay visible in a freshly attached view) and the style table
+// is per-view as well (every colour reads zero until the view is configured).
+// The panel therefore mirrors the upstream reloadMap/setSyntaxHiliting pair:
+// on a full reload it reapplies the active document's language styles with
+// the shared lexer and replays the editor's contracted fold headers into the
+// map view (getCurrentFoldStates/syncFoldStateWith of the original), while
+// scroll synchronisation stays a handful of position lookups and never walks
+// the document.
 
 #include "ScintillaEditBase.h"
+#include "languages.h"
 #include "ui-language.h"
 
 #include <QDockWidget>
@@ -18,12 +30,15 @@
 #include <QVBoxLayout>
 #include <QWheelEvent>
 
+#include <algorithm>
 #include <functional>
+#include <vector>
 
 class DocumentMapPanel final : public QDockWidget
 {
 public:
 	using ActiveEditor = std::function<ScintillaEditBase *()>;
+	using ActiveLanguage = std::function<int()>;
 
 	// The translucent canvas of the upstream ViewZoneDlg: it covers the whole
 	// map viewport, paints the frosted sheet and the focus zone, and converts
@@ -77,8 +92,8 @@ public:
 		friend class DocumentMapPanel;
 	};
 
-	DocumentMapPanel(QWidget *parent, ActiveEditor active) :
-		QDockWidget(NppUiLanguage::panel("DocumentMap", "PanelTitle"), parent), _active(std::move(active))
+	DocumentMapPanel(QWidget *parent, ActiveEditor active, ActiveLanguage language) :
+		QDockWidget(NppUiLanguage::panel("DocumentMap", "PanelTitle"), parent), _active(std::move(active)), _languageOf(std::move(language))
 	{
 		setObjectName(QStringLiteral("documentMap"));
 		_body = new QWidget(this);
@@ -109,9 +124,9 @@ public:
 
 	ScintillaEditBase *map() const { return _map; }
 
-	// reloadMap of the original: reattach the active document, mirror its wrap
-	// mode and recompute the focus zone. Folding needs no explicit transfer —
-	// the contraction state lives inside the shared Scintilla document.
+	// reloadMap + setSyntaxHiliting of the original: reattach the active
+	// document, mirror its wrap mode, reapply the language styles when the
+	// language changed, replay the fold state and recompute the focus zone.
 	void reload()
 	{
 		auto *editor = currentEditor();
@@ -119,11 +134,52 @@ public:
 			return;
 		const auto document = editor->send(SCI_GETDOCPOINTER);
 		if (_map->send(SCI_GETDOCPOINTER) != document)
+		{
 			_map->send(SCI_SETDOCPOINTER, 0, document);
+			_language = -1; // styles of the previous document do not apply here
+		}
 		const auto wrap = editor->send(SCI_GETWRAPMODE);
 		if (_map->send(SCI_GETWRAPMODE) != wrap)
 			_map->send(SCI_SETWRAPMODE, wrap);
+		const int language = _languageOf ? _languageOf() : -1;
+		if (language >= 0 && language != _language && Languages::apply(*_map, language, true))
+			_language = language;
+		syncFolds(editor);
 		syncZone();
+	}
+
+	// getCurrentFoldStates + syncFoldStateWith of the original, in both
+	// directions: contract exactly the headers the editor has contracted and
+	// expand whatever the map still hides from an earlier state. Both walks
+	// use SCI_CONTRACTEDFOLDNEXT, so their cost follows the number of folded
+	// headers, never the line count of the document.
+	void syncFolds(ScintillaEditBase *editor)
+	{
+		auto collect = [](ScintillaEditBase *view) {
+			std::vector<sptr_t> contracted;
+			sptr_t line = 0;
+			while ((line = view->send(SCI_CONTRACTEDFOLDNEXT, line)) != -1)
+			{
+				contracted.push_back(line);
+				++line;
+			}
+			return contracted;
+		};
+		const auto want = collect(editor);
+		const auto have = collect(_map);
+		if (want == have)
+			return;
+		auto missing = [](const std::vector<sptr_t> &inside, const std::vector<sptr_t> &outside) {
+			std::vector<sptr_t> difference;
+			std::set_difference(inside.begin(), inside.end(), outside.begin(), outside.end(), std::back_inserter(difference));
+			return difference;
+		};
+		// Parents sort before their nested headers in both walks; expanding
+		// outer-to-inner keeps each child's own contracted state intact.
+		for (const sptr_t line : missing(have, want))
+			_map->send(SCI_FOLDLINE, line, SC_FOLDACTION_EXPAND);
+		for (const sptr_t line : missing(want, have))
+			_map->send(SCI_FOLDLINE, line, SC_FOLDACTION_CONTRACT);
 	}
 
 	// scrollMap of the original: translate the editor's visible span into map
@@ -151,6 +207,15 @@ public:
 		else
 			lowerY = _map->send(SCI_POINTYFROMPOSITION, 0, lowerPos) + lineHeight;
 		_overlay->setZone(static_cast<int>(higherY), static_cast<int>(lowerY));
+	}
+
+	// Two constant-time lookups: whether the hidden-line situation of the two
+	// views diverged (automatic folding on edits does not raise any event).
+	bool contractionDiffers()
+	{
+		auto *editor = currentEditor();
+		return editor && !isHidden()
+			&& editor->send(SCI_GETALLLINESVISIBLE) != _map->send(SCI_GETALLLINESVISIBLE);
 	}
 
 	void navigateTo(int y)
@@ -241,6 +306,8 @@ private:
 	ScintillaEditBase *currentEditor() const { return _active ? _active() : nullptr; }
 
 	ActiveEditor _active;
+	ActiveLanguage _languageOf;
+	int _language = -1;
 	QWidget *_body = nullptr;
 	ScintillaEditBase *_map = nullptr;
 	Overlay *_overlay = nullptr;

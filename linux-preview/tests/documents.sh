@@ -76,13 +76,25 @@ for title, seed in [("Первый.txt", 3), ("Второй.txt", 11)]:
     lines = [("line " + str(i) + " " + ("mn" if i < 100 else "+") * (1 + (i * seed) % 58)) for i in range(560)]
     lines[115] += "\0with tail"
     Path(title).write_bytes(b"\xef\xbb\xbf" + "\r\n".join(lines).encode())
+    Path("код.cpp").write_bytes(
+        "// комментарий образца\n"
+        "class Образец {\n"
+        "public:\n"
+        "\tint поле = 42;\n"
+        "\tvoid метод() {\n"
+        "\t\tif (поле) {\n"
+        "\t\t\tполе = 7;\n"
+        "\t\t}\n"
+        "\t}\n"
+        "\tconst char *текст = \"строка\";\n"
+        "};\n".encode())
 FIXTURE
     for clone in no yes; do
         for language in english russian; do
             timeout 30s "${probe_env[@]}" PREVIEW_MAP_STAGE=operate PREVIEW_MAP_CLONE="$clone" NPP_UI_LANGUAGE="$language" \
-                "$preview/work/npp-linux-preview" -multiInst -nosession "Первый.txt" "Второй.txt"
+                "$preview/work/npp-linux-preview" -multiInst -nosession "Первый.txt" "Второй.txt" "код.cpp"
             timeout 30s "${probe_env[@]}" PREVIEW_MAP_STAGE=reopen PREVIEW_MAP_CLONE="$clone" NPP_UI_LANGUAGE="$language" \
-                "$preview/work/npp-linux-preview" -multiInst -nosession "Первый.txt" "Второй.txt"
+                "$preview/work/npp-linux-preview" -multiInst -nosession "Первый.txt" "Второй.txt" "код.cpp"
         done
     done
     exit 0

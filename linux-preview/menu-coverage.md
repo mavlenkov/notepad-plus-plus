@@ -4,8 +4,8 @@
 
 | Счётчик | Единиц |
 | --- | ---: |
-| есть ссылка в тесте (не доказательство поведения) | 274 |
-| ссылка в логике порта, тест не именует | 86 |
+| есть ссылка в тесте (не доказательство поведения) | 275 |
+| ссылка в логике порта, тест не именует | 85 |
 | динамическое семейство | 0 |
 | согласованное отложенное поведение первого выпуска | 2 |
 | пробел: нет обработчика | 7 |
@@ -48,7 +48,7 @@
 | IDM_SETTING_IMPORTPLUGIN | Se&ttings › Import | Import plugin(s)... |  |
 | IDM_SETTING_IMPORTSTYLETHEMES | Se&ttings › Import | Import style theme(s)... |  |
 
-## Ссылка в логике без именующего теста (85)
+## Ссылка в логике без именующего теста (84)
 
 | Команда | Меню | Строка ресурса | Связь |
 | --- | --- | --- | --- |
@@ -70,7 +70,6 @@
 | IDM_VIEW_FOLD_CURRENT | &View | Fold Current Level | folding.h |
 | IDM_VIEW_SYNSCROLLV | &View | Sy&nchronize Vertical Scrolling | window.cpp |
 | IDM_VIEW_SYNSCROLLH | &View | Syn&chronize Horizontal Scrolling | window.cpp |
-| IDM_VIEW_UNFOLDALL | &View | Unfold All | folding.h |
 | IDM_VIEW_UNFOLD_CURRENT | &View | Unfold Current Level | folding.h |
 | IDM_VIEW_ZOOMOUT | &View › &Zoom | Zoom &Out (Ctrl+Mouse Wheel Down) | window.cpp |
 | IDM_VIEW_FOLD_1 | &View › Fold Level | 1 | folding.h |

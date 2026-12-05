@@ -37,7 +37,7 @@ QAction *command(QMainWindow &window, int id)
 void exercise(QMainWindow &window)
 {
 	auto *tabs = window.findChild<QTabWidget *>("mainDocumentTabs");
-	check(tabs && tabs->count() == 2, "two open documents");
+	check(tabs && tabs->count() == 3, "two plain documents and one C++ source");
 	auto *toggle = command(window, IDM_VIEW_DOC_MAP);
 	check(toggle && toggle->isEnabled() && toggle->isCheckable(), "localized View menu command");
 	const bool russian = qgetenv("NPP_UI_LANGUAGE") == "russian";
@@ -166,6 +166,77 @@ void exercise(QMainWindow &window)
 		settle(80);
 		check(!source->send(SCI_GETMODIFY), "still no modification after map navigation");
 	}
+
+	// Fold state and syntax styling of the active document must be mirrored:
+	// both live in the view, not in the shared document. Drive the real menu
+	// commands on the C++ source and compare the two views line by line.
+	tabs->setCurrentIndex(2);
+	auto *code = qobject_cast<ScintillaEditBase *>(tabs->currentWidget());
+	check(code && dock->widget()->findChild<ScintillaEditBase *>(), "C++ tab active with the map open");
+	auto *mapView = dock->widget()->findChild<ScintillaEditBase *>();
+	code->setFocus();
+	settle(150);
+	const QByteArray listing = content(code);
+	auto lineOf = [&](const QByteArray &needle) {
+		const int at = listing.indexOf(needle);
+		check(at >= 0, "fixture token present");
+		return static_cast<sptr_t>(code->send(SCI_LINEFROMPOSITION, at));
+	};
+	const sptr_t innerLine = lineOf("\xD0\xBF\xD0\xBE\xD0\xBB\xD0\xB5 = 7");  // поле = 7
+	const sptr_t nestedLine = lineOf("class ");
+	auto foldCmd = command(window, IDM_VIEW_FOLDALL);
+	check(foldCmd && foldCmd->isEnabled(), "Fold All command");
+	foldCmd->trigger();
+	settle(160);
+	check(code->send(SCI_GETLINEVISIBLE, innerLine) == 0, "editor really hides the folded class body");
+	check(mapView->send(SCI_GETLINEVISIBLE, innerLine) == 0, "map mirrors the contracted fold state");
+	check(mapView->send(SCI_GETLINEVISIBLE, nestedLine) == 1, "fold header itself stays visible in the map");
+	auto unfoldCmd = command(window, IDM_VIEW_UNFOLDALL);
+	check(unfoldCmd && unfoldCmd->isEnabled(), "Unfold All command");
+	unfoldCmd->trigger();
+	settle(160);
+	check(code->send(SCI_GETLINEVISIBLE, innerLine) == 1 && mapView->send(SCI_GETLINEVISIBLE, innerLine) == 1,
+		"expanding in the editor expands the map without touching the document");
+	check(!code->send(SCI_GETMODIFY), "fold synchronisation never modifies the document");
+
+	// Style ids and colours: comment, keyword, number and string must carry
+	// the editor's real colours into the miniature.
+	struct { const char *token; const char *what; } tokens[] = {
+		{"// ", "comment"}, {"class", "keyword"}, {"42", "number"}, {"\"\xD1\x81\xD1\x82\xD1\x80\xD0\xBE\xD0\xBA\xD0\xB0\"", "string"},
+	};
+	int fores[4] = {};
+	int index = 0;
+	for (const auto &probe : tokens)
+	{
+		const int found = listing.indexOf(probe.token);
+		check(found >= 0, "token present for styling");
+		const int at = found + (probe.token[0] == '\"' ? 1 : 0);
+		const auto styleE = code->send(SCI_GETSTYLEAT, at);
+		const auto styleM = mapView->send(SCI_GETSTYLEAT, at);
+		check(styleE == styleM, "same style index in both views");
+		const auto foreE = code->send(SCI_STYLEGETFORE, styleE);
+		const auto foreM = mapView->send(SCI_STYLEGETFORE, styleM);
+		check(foreE != 0 && foreE == foreM, "map carries the editor's syntax colours");
+		fores[index++] = static_cast<int>(foreE);
+	}
+	check(fores[0] != fores[1] && fores[1] != fores[2] && fores[2] != fores[3], "distinct token colours are distinct");
+
+	// Switching the document language restyles the miniature to match.
+	auto *text = command(window, IDM_LANG_TEXT);
+	check(text && text->isEnabled(), "Normal Text language command");
+	text->trigger();
+	settle(180);
+	{
+		const int at = listing.indexOf("class");
+		const auto styleE = code->send(SCI_GETSTYLEAT, at);
+		const auto styleM = mapView->send(SCI_GETSTYLEAT, at);
+		check(styleE == styleM && code->send(SCI_STYLEGETFORE, styleE) == mapView->send(SCI_STYLEGETFORE, styleM),
+			"map follows the new active language");
+	}
+	check(!code->send(SCI_GETMODIFY) && content(code) == listing, "language restyling keeps bytes and savepoint");
+
+	tabs->setCurrentIndex(0);
+	settle(120);
 
 	dock->close();
 	settle(80);
