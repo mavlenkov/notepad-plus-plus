@@ -5205,13 +5205,15 @@ namespace {
 // Win32 dialog manager always delivers it to the default button. Qt's own
 // propagation is conditional — the editable combobox line edit consumes Return
 // whenever its completer can match the text against the model, which is exactly
-// the case of a command already present in history, so the event intermittently
-// never reaches the dialog and the default button stays unclicked. The filter
-// makes the activation deterministic and exactly-once: with no popup open it
-// clicks Run itself and swallows the key, so neither the line edit nor the
-// dialog can produce a second activation; while the list or the completer popup
-// is open the key keeps its selection meaning, as with the original's dropped
-// list.
+// the case of a command already present in history. The window system may also
+// address the key to the QComboBox itself after modal focus transitions (the
+// embedded line edit is only its input proxy), so filtering the line edit alone
+// still leaves the physical receiver without the original activation. The
+// filter is installed on both widgets and makes activation deterministic and
+// exactly-once: with no popup open it clicks Run itself and swallows the key,
+// so neither the combo, line edit nor dialog can produce a second activation;
+// while the list or the completer popup is open the key keeps its selection
+// meaning, as with the original's dropped list.
 class RunComboActivation : public QObject
 {
 public:
@@ -5284,8 +5286,10 @@ void PreviewWindow::showRunDialog()
 	saveButton->setObjectName(QStringLiteral("runSave"));
 	cancelButton->setObjectName(QStringLiteral("runCancel"));
 	runButton->setDefault(true);
+	auto *activation = new RunComboActivation(combo, runButton);
+	combo->installEventFilter(activation);
 	if (auto *edit = combo->lineEdit())
-		edit->installEventFilter(new RunComboActivation(combo, runButton));
+		edit->installEventFilter(activation);
 	buttons->addStretch(1);
 	buttons->addWidget(runButton);
 	buttons->addWidget(saveButton);

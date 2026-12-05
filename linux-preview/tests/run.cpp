@@ -670,8 +670,11 @@ bool waitInvocationCount(int target)
 void verifyEnterActivation(QMainWindow &window)
 {
 	const QString quoted = QStringLiteral("\"%1\"").arg(receiver());
-	const QString seeded = quoted + QStringLiteral(" enterseeded");
-	expectRun(seeded, {QStringLiteral("enterseeded")}, "enter seed execution through the button");
+	// A distinct program name makes the completion unique at its first few
+	// characters, exactly like the independently reproduced ./before retained:
+	// every other history entry uses the full receiver path instead.
+	const QString seeded = QStringLiteral("./before retained");
+	expectRun(seeded, {QStringLiteral("retained")}, "enter seed execution through the button");
 	const int baseline = invocationCount();
 	check(baseline > 0, "append log counting live");
 
@@ -706,12 +709,11 @@ void verifyEnterActivation(QMainWindow &window)
 		auto *edit = combo->lineEdit();
 		edit->clear();
 		edit->setFocus();
-		const QString prefix = seeded.left(seeded.size() * 2 / 3);
+		const QString prefix = seeded.left(5);
 		for (const QChar ch : prefix)
 		{
-			// Real key events with proper key values and text — QTest's ascii
-			// table cannot represent characters like the quote the command
-			// path is wrapped in.
+			// Real key events with proper key values and text keep the completer
+			// in the same state as user typing; direct setText would not.
 			QKeyEvent press(QEvent::KeyPress, Qt::Key(ch.unicode()), Qt::NoModifier, QString(ch));
 			QApplication::sendEvent(edit, &press);
 			QApplication::processEvents();
@@ -737,6 +739,55 @@ void verifyEnterActivation(QMainWindow &window)
 		qPrintable(QStringLiteral("exactly one execution for the retained command — got %1 extra")
 			.arg(invocationCount() - beforeSelection)));
 	delete returned;
+
+	// The physical window-system target can be the QComboBox itself rather
+	// than its embedded line edit after a modal native chooser/warning cycle.
+	// Build the retained command's real inline-completion state with key events
+	// in the field, then address the single decisive Return to runCombo. Before
+	// the fix the line-edit-only filter never saw this key and the command
+	// stayed unexecuted.
+	const int beforeComboTarget = invocationCount();
+	bool *comboReturned = new bool(false);
+	driveRunDialog(window, [seeded, comboReturned](QDialog *dialog) {
+		auto *combo = inside<QComboBox>(dialog, "runCombo");
+		auto *edit = combo->lineEdit();
+		combo->setFocus();
+		edit->setFocus();
+		QKeyEvent selectAll(QEvent::KeyPress, Qt::Key_A, Qt::ControlModifier, QString());
+		QApplication::sendEvent(edit, &selectAll);
+		QApplication::processEvents();
+		const QString prefix = seeded.left(5);
+		for (const QChar ch : prefix)
+		{
+			// Real key events build the same inline-completion state as the
+			// physical typing; only the decisive Return below is addressed to
+			// the physical receiver runCombo rather than to the embedded field.
+			QKeyEvent press(QEvent::KeyPress, Qt::Key(ch.unicode()), Qt::NoModifier, QString(ch));
+			QApplication::sendEvent(edit, &press);
+			QApplication::processEvents();
+		}
+		if (edit->text() != seeded || !edit->hasSelectedText())
+			qFatal("Run: combo-target typing did not produce the retained inline completion — text '%s'",
+				qPrintable(edit->text()));
+		QTest::keyClick(combo, Qt::Key_Return);
+		*comboReturned = true;
+		// On the defective build the combo consumes the key itself and the
+		// dialog stays open — close it so the missing execution surfaces as a
+		// clean append-log count mismatch rather than a stuck modal loop.
+		QTimer::singleShot(600, dialog, [dialog] {
+			if (!dialog->isHidden())
+				dialog->reject();
+		});
+	});
+	check(*comboReturned, "combo-target return key delivered");
+	check(waitInvocationCount(beforeComboTarget + 1), "combo-target return executed the retained command");
+	pumpEvents(500);
+	check(invocationCount() == beforeComboTarget + 1,
+		qPrintable(QStringLiteral("exactly one execution for the combo-target return — got %1 extra")
+			.arg(invocationCount() - beforeComboTarget)));
+	check(readOutputExact() == QStringList{QStringLiteral("retained")},
+		qPrintable(QStringLiteral("combo-target execution argv exact — got [%1]").arg(readOutputExact().join(QLatin1String(" | ")))));
+	delete comboReturned;
 
 	// Fresh typed input: exactly one run as well, never zero, never two.
 	const int beforeTyping = invocationCount();

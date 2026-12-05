@@ -546,6 +546,7 @@ if [[ $probe == run ]]; then
     # delivered. No network, shell scripts or system services are involved.
     mkdir -p "probe bin"
     c++ -std=c++17 -O2 -Wall -Wextra "$preview/tests/run-receiver.cpp" -o "probe bin/receiver"
+    cp -- "probe bin/receiver" before
     mkdir -p "документы probe"
     printf 'hello \xd0\xbc\xd0\xb8\xd1\x80 testword\n' > "документы probe/файл тест.txt"
     printf 'multi\n' > "документы probe/архив тест.tar.GZ"
