@@ -29,6 +29,7 @@
 #include <QMouseEvent>
 #include <QPainter>
 #include <QTimer>
+#include <QPointer>
 #include <QVBoxLayout>
 #include <QWheelEvent>
 
@@ -267,6 +268,8 @@ public:
 			cancelIntent();
 		_intentEditor = editor;
 		_intentEditor->viewport()->installEventFilter(this);
+		_intentEditor->verticalScrollBar()->installEventFilter(this);
+		_intentEditor->horizontalScrollBar()->installEventFilter(this);
 		_intentDoc = editor->send(SCI_GETDOCPOINTER);
 		_intentPos = pos;
 		_intentTicks = 0;
@@ -295,7 +298,11 @@ public:
 	void cancelIntent()
 	{
 		if (_intentEditor)
+		{
 			_intentEditor->viewport()->removeEventFilter(this);
+			_intentEditor->verticalScrollBar()->removeEventFilter(this);
+			_intentEditor->horizontalScrollBar()->removeEventFilter(this);
+		}
 		_intentEditor = nullptr;
 		_intentPos = -1;
 		_intentTimer.stop();
@@ -322,7 +329,7 @@ protected:
 		// Input aimed at the editor itself while an intent is pending is the
 		// user taking control: cancel the deferred correction but never
 		// consume the event.
-		if (_intentEditor && watched == _intentEditor->viewport())
+		if (_intentEditor && (watched == _intentEditor->viewport() || watched == _intentEditor->verticalScrollBar() || watched == _intentEditor->horizontalScrollBar()))
 		{
 			switch (event->type())
 			{
@@ -415,6 +422,12 @@ private:
 	{
 		if (_intentPos < 0)
 			return;
+		if (!_intentEditor) // the tab was closed and the widget is gone — QPointer nulled itself
+		{
+			_intentPos = -1;
+			_intentTimer.stop();
+			return;
+		}
 		auto *editor = currentEditor();
 		if (!editor || editor != _intentEditor || editor->send(SCI_GETDOCPOINTER) != _intentDoc || isHidden())
 			return cancelIntent();
@@ -448,7 +461,7 @@ private:
 		_intentProbeStable = 1;
 	}
 
-	ScintillaEditBase *_intentEditor = nullptr;
+	QPointer<ScintillaEditBase> _intentEditor;
 	sptr_t _intentDoc = 0;
 	sptr_t _intentPos = -1;
 	sptr_t _intentFirstVisible = -1;

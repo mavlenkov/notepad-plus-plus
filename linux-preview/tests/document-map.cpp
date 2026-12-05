@@ -4,6 +4,7 @@
 #include <QApplication>
 #include <QDockWidget>
 #include <QMainWindow>
+#include <QScrollBar>
 #include <QTabWidget>
 #include <QTest>
 #include <QTimer>
@@ -55,6 +56,8 @@ QAction *command(QMainWindow &window, int id)
 
 void exercise(QMainWindow &window)
 {
+	QElapsedTimer exerciseClock;
+	exerciseClock.start();
 	auto *tabs = window.findChild<QTabWidget *>("mainDocumentTabs");
 	check(tabs && tabs->count() == 5, "two plain documents, one C++ source and two wrap fixtures");
 	auto *toggle = command(window, IDM_VIEW_DOC_MAP);
@@ -376,6 +379,44 @@ void exercise(QMainWindow &window)
 		check(wrapped->send(SCI_GETCURRENTPOS) == wrapped->send(SCI_GETLENGTH), "the user caret move itself is intact");
 	}
 
+	// The editor's own scrollbar is user input too: a page step right after
+	// the map click must retire the pending intent mid-reflow — the deferred
+	// correction may never yank the view back to the clicked fragment. The
+	// click goes onto the real vertical scrollbar widget below the slider.
+	wrapped->send(SCI_LINESCROLL, 0, -wrapped->send(SCI_GETFIRSTVISIBLELINE));
+	stableLayout(wrapped);
+	window.resize(qMax(window.width() - 260, 480), window.height());
+	sptr_t barClicked = -1;
+	{
+		auto *viewport = mapView->viewport();
+		const int xv = viewport->width() / 2;
+		const int yv = viewport->height() * 80 / 100;
+		barClicked = mapView->send(SCI_POSITIONFROMPOINT, xv, yv);
+		QWidget *target = viewport->childAt(xv, yv);
+		if (!target)
+			target = viewport;
+		QTest::mouseClick(target, Qt::LeftButton, Qt::NoModifier, target->mapFrom(viewport, QPoint(xv, yv)));
+	}
+	auto *vbar = wrapped->verticalScrollBar();
+	check(vbar && vbar->isVisible(), "the editor shows a real vertical scrollbar");
+	{
+		const sptr_t beforeScroll = wrapped->send(SCI_GETFIRSTVISIBLELINE);
+		QTest::mouseClick(vbar, Qt::LeftButton, Qt::NoModifier, QPoint(vbar->width() / 2, vbar->height() - 3));
+		settle(120);
+		check(wrapped->send(SCI_GETFIRSTVISIBLELINE) != beforeScroll, "the real scrollbar click paged the editor");
+	}
+	for (int round = 0; round < 8; ++round)
+		QTest::qWait(100); // several intent ticks pass while the reflow settles
+	{
+		const sptr_t visY = wrapped->send(SCI_POINTYFROMPOSITION, 0, barClicked);
+		if (visY >= 0 && visY < wrapped->height())
+			qFatal("Document Map: scrollbar override ignored — intent yanked back to position %lld at viewport y %lld of %d",
+				static_cast<long long>(barClicked), static_cast<long long>(visY), wrapped->height());
+		check(visY < 0 || visY >= wrapped->height(), "scrollbar paging after the click is not overridden by the intent");
+	}
+	window.resize(before_resize);
+	stableLayout(wrapped);
+
 	// A pending intent must not reach into another tab: arm it, switch away
 	// and prove the other editor's scroll position is untouched.
 	wrapped->send(SCI_LINESCROLL, 0, -wrapped->send(SCI_GETFIRSTVISIBLELINE));
@@ -450,6 +491,49 @@ void exercise(QMainWindow &window)
 	tabs->setCurrentIndex(0);
 	settle(120);
 
+	// Lifetime of the deferred binding: arm an intent on the wrap fixture and
+	// close that very tab while the intent is still pending. The widget dies
+	// through deleteLater — the intent must die with it instead of dereferencing
+	// a stale pointer, and a fresh unsaved tab must accept input unaffected.
+	tabs->setCurrentIndex(3);
+	settle(150);
+	{
+		auto *viewport = mapView->viewport();
+		const int xv = viewport->width() / 2;
+		const int yv = viewport->height() * 80 / 100;
+		QWidget *target = viewport->childAt(xv, yv);
+		if (!target)
+			target = viewport;
+		QTest::mouseClick(target, Qt::LeftButton, Qt::NoModifier, target->mapFrom(viewport, QPoint(xv, yv)));
+	}
+	{
+		auto *closeCmd = command(window, IDM_FILE_CLOSE);
+		check(closeCmd, "close command available");
+		closeCmd->trigger();
+	}
+	for (int round = 0; round < 8; ++round)
+		QTest::qWait(100); // deleteLater runs, several intent ticks pass — survival is the proof
+	check(tabs->count() == 4, "the wrap fixture tab is closed");
+	{
+		auto *newCmd = command(window, IDM_FILE_NEW);
+		check(newCmd, "new command available");
+		newCmd->trigger();
+		settle(150);
+		auto *fresh = qobject_cast<ScintillaEditBase *>(tabs->currentWidget());
+		check(fresh, "a fresh unsaved tab is active");
+		fresh->setFocus();
+		QTest::keyClick(fresh, Qt::Key_X);
+		settle(80);
+		check(fresh->send(SCI_GETMODIFY) && fresh->send(SCI_GETLENGTH) == 1, "the fresh unsaved tab accepts input after the armed editor died");
+		fresh->send(SCI_UNDO); // the scratch edit reverts to the savepoint: the draft is clean and closes silently
+		settle(60);
+		check(!fresh->send(SCI_GETMODIFY) && fresh->send(SCI_GETLENGTH) == 0, "the undone scratch tab is clean again");
+		auto *closeCmd = command(window, IDM_FILE_CLOSE);
+		closeCmd->trigger();
+		settle(150);
+		check(tabs->count() == 4, "the scratch tab is dismissed");
+	}
+
 	dock->close();
 	settle(80);
 	check(!findDock() && !toggle->isChecked(), "closing the dock resets the menu checkbox");
@@ -473,7 +557,13 @@ void schedule()
 				}
 		qFatal("Document Map: main window not found");
 	});
-	QTimer::singleShot(15000, [] { qFatal("Document Map: timeout"); });
+	QTimer::singleShot(26000, [] {
+		for (auto *w : QApplication::topLevelWidgets())
+			if (w->isVisible())
+				std::fprintf(stderr, "TIMEOUT-VISIBLE %s modal=%d title=%s\n", w->metaObject()->className(),
+					int(w->isModal()), qobject_cast<QWidget*>(w)->windowTitle().toUtf8().constData());
+		qFatal("Document Map: timeout");
+	});
 }
 }
 Q_COREAPP_STARTUP_FUNCTION(schedule)
