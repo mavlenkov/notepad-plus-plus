@@ -21,6 +21,7 @@
 #include <QClipboard>
 #include <QCloseEvent>
 #include <QComboBox>
+#include <QCompleter>
 #include <QContextMenuEvent>
 #include <QCryptographicHash>
 #include <QLibraryInfo>
@@ -5177,6 +5178,51 @@ static bool runPickerNeedsProcess()
 	return !qgetenv("XDG_CURRENT_DESKTOP").isEmpty();
 }
 
+namespace {
+// Enter in the Run combo is the original's DEFPUSHBUTTON IDOK activation: the
+// Win32 dialog manager always delivers it to the default button. Qt's own
+// propagation is conditional — the editable combobox line edit consumes Return
+// whenever its completer can match the text against the model, which is exactly
+// the case of a command already present in history, so the event intermittently
+// never reaches the dialog and the default button stays unclicked. The filter
+// makes the activation deterministic and exactly-once: with no popup open it
+// clicks Run itself and swallows the key, so neither the line edit nor the
+// dialog can produce a second activation; while the list or the completer popup
+// is open the key keeps its selection meaning, as with the original's dropped
+// list.
+class RunComboActivation : public QObject
+{
+public:
+	RunComboActivation(QComboBox *combo, QPushButton *run) : QObject(combo), _combo(combo), _run(run) {}
+
+protected:
+	bool eventFilter(QObject *watched, QEvent *event) override
+	{
+		if (event->type() == QEvent::KeyPress)
+		{
+			auto *key = static_cast<QKeyEvent *>(event);
+			if (key->key() == Qt::Key_Return || key->key() == Qt::Key_Enter)
+			{
+				bool selecting = _combo->view() && _combo->view()->isVisible();
+				if (auto *completer = _combo->completer())
+					if (completer->popup() && completer->popup()->isVisible())
+						selecting = true;
+				if (!selecting)
+				{
+					_run->click();
+					return true;
+				}
+			}
+		}
+		return QObject::eventFilter(watched, event);
+	}
+
+private:
+	QComboBox *_combo;
+	QPushButton *_run;
+};
+}
+
 void PreviewWindow::showRunDialog()
 {
 	if (!_shortcutsLoadAttempted)
@@ -5216,6 +5262,8 @@ void PreviewWindow::showRunDialog()
 	saveButton->setObjectName(QStringLiteral("runSave"));
 	cancelButton->setObjectName(QStringLiteral("runCancel"));
 	runButton->setDefault(true);
+	if (auto *edit = combo->lineEdit())
+		edit->installEventFilter(new RunComboActivation(combo, runButton));
 	buttons->addStretch(1);
 	buttons->addWidget(runButton);
 	buttons->addWidget(saveButton);

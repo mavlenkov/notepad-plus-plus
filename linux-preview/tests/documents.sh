@@ -347,7 +347,7 @@ if [[ $probe == run ]]; then
     mkdir -p "документы probe"
     printf 'hello \xd0\xbc\xd0\xb8\xd1\x80 testword\n' > "документы probe/файл тест.txt"
     printf 'multi\n' > "документы probe/архив тест.tar.GZ"
-    export NPP_RUN_RECEIVER="$case_dir/probe bin/receiver" RECEIVER_OUT="$case_dir/receiver.out"
+    export NPP_RUN_RECEIVER="$case_dir/probe bin/receiver" RECEIVER_OUT="$case_dir/receiver.out" RECEIVER_LOG="$case_dir/receiver.log"
     export NPP_RUN_DOC="$case_dir/документы probe/файл тест.txt"
     export NPP_RUN_DOC2="$case_dir/документы probe/архив тест.tar.GZ"
     for run in english russian; do

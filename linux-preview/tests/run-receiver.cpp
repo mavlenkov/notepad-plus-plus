@@ -27,5 +27,19 @@ int main(int argc, char **argv)
 		return 4;
 	if (rename(tmp, out) != 0)
 		return 5;
+	// Invocation counting for exact-once verification: one appended line per
+	// execution. The atomic replacement above cannot detect a double run —
+	// the second overwrite leaves no trace — while this append log keeps a
+	// faithful count of every invocation.
+	const char *log = getenv("RECEIVER_LOG");
+	if (log && *log)
+	{
+		FILE *counting = fopen(log, "ab");
+		if (counting)
+		{
+			fprintf(counting, "invocation argc %d\n", argc);
+			fclose(counting);
+		}
+	}
 	return 0;
 }

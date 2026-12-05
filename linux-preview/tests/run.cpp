@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <functional>
 
+#include <QAbstractItemView>
 #include <QApplication>
 #include <QtXml/QDomDocument>
 #include <QComboBox>
@@ -633,6 +634,202 @@ void verifyHistoryFlow(QMainWindow &window)
 }
 
 
+// Invocation counting through the receiver append log: the atomic output
+// replacement cannot detect a double execution — the second overwrite leaves
+// no trace — so exact-once verification counts the appended lines.
+int invocationCount()
+{
+	QFile file(qEnvironmentVariable("RECEIVER_LOG"));
+	if (!file.open(QIODevice::ReadOnly))
+		return 0;
+	int lines = 0;
+	while (!file.atEnd())
+		if (!QString::fromUtf8(file.readLine()).trimmed().isEmpty())
+			++lines;
+	return lines;
+}
+
+bool waitInvocationCount(int target)
+{
+	for (int elapsed = 0; elapsed < 8000; elapsed += 50)
+	{
+		QApplication::processEvents();
+		if (invocationCount() >= target)
+			return true;
+		QThread::msleep(50);
+	}
+	return false;
+}
+
+// Enter in the combo is the original's DEFPUSHBUTTON activation and must run
+// the command exactly once — for a history-listed command just as for fresh
+// input. Qt's own default-button propagation is conditional on completer
+// state, so this is the regression of the intermittently lost activation.
+// Nothing else may execute: plain selection, Escape, the error box dismissal
+// and the open list are all inert by themselves.
+void verifyEnterActivation(QMainWindow &window)
+{
+	const QString quoted = QStringLiteral("\"%1\"").arg(receiver());
+	const QString seeded = quoted + QStringLiteral(" enterseeded");
+	expectRun(seeded, {QStringLiteral("enterseeded")}, "enter seed execution through the button");
+	const int baseline = invocationCount();
+	check(baseline > 0, "append log counting live");
+
+	// Pure history selection executes nothing by itself.
+	const int beforeSelection = invocationCount();
+	bool *selectionSeen = new bool(false);
+	driveRunDialog(window, [seeded, selectionSeen](QDialog *dialog) {
+		auto *combo = inside<QComboBox>(dialog, "runCombo");
+		const int row = combo->findText(seeded);
+		check(row >= 0, "seeded command listed in history");
+		combo->setCurrentIndex(row);
+		*selectionSeen = combo->currentText() == seeded;
+		dialog->reject();
+	});
+	pumpEvents(400);
+	check(*selectionSeen, "history entry selected");
+	check(invocationCount() == beforeSelection, "plain history selection never executes");
+	delete selectionSeen;
+
+	// Return in the visible field of the existing command: exactly one run.
+	// The field is retyped physically: the editable combo completes inline
+	// (the default completer mode of an editable QComboBox), so once the
+	// typed prefix matches the history entry the remainder sits there as
+	// selected text — exactly the state in which Qt's own key handling
+	// swallows Return to accept the completion instead of activating the
+	// dialog's default button. The probe proves the precondition explicitly.
+	bool *returned = new bool(false);
+	driveRunDialog(window, [seeded, returned](QDialog *dialog) {
+		auto *combo = inside<QComboBox>(dialog, "runCombo");
+		const int row = combo->findText(seeded);
+		check(row >= 0, "seeded command still listed");
+		auto *edit = combo->lineEdit();
+		edit->clear();
+		edit->setFocus();
+		const QString prefix = seeded.left(seeded.size() * 2 / 3);
+		for (const QChar ch : prefix)
+		{
+			// Real key events with proper key values and text — QTest's ascii
+			// table cannot represent characters like the quote the command
+			// path is wrapped in.
+			QKeyEvent press(QEvent::KeyPress, Qt::Key(ch.unicode()), Qt::NoModifier, QString(ch));
+			QApplication::sendEvent(edit, &press);
+			QApplication::processEvents();
+		}
+		if (!edit->hasSelectedText())
+			qFatal("Run: inline completion never engaged — prefix '%s' text '%s'",
+				qPrintable(prefix), qPrintable(edit->text()));
+		check(edit->hasSelectedText(), "inline completion selected the remainder like in real typing");
+		QTest::keyClick(edit, Qt::Key_Return);
+		*returned = true;
+		// On the defective build the key is swallowed by completion and the
+		// dialog stays open — close it so the missing execution surfaces as a
+		// clean count mismatch instead of a stuck modal loop.
+		QTimer::singleShot(600, dialog, [dialog] {
+			if (!dialog->isHidden())
+				dialog->reject();
+		});
+	});
+	check(*returned, "return key delivered");
+	check(waitInvocationCount(beforeSelection + 1), "return executed the retained command");
+	pumpEvents(500);
+	check(invocationCount() == beforeSelection + 1,
+		qPrintable(QStringLiteral("exactly one execution for the retained command — got %1 extra")
+			.arg(invocationCount() - beforeSelection)));
+	delete returned;
+
+	// Fresh typed input: exactly one run as well, never zero, never two.
+	const int beforeTyping = invocationCount();
+	const QString typed = quoted + QStringLiteral(" enteredfresh");
+	bool *typedReturn = new bool(false);
+	driveRunDialog(window, [typed, typedReturn](QDialog *dialog) {
+		auto *combo = inside<QComboBox>(dialog, "runCombo");
+		combo->lineEdit()->setText(typed);
+		combo->lineEdit()->setFocus();
+		QTest::keyClick(combo->lineEdit(), Qt::Key_Return);
+		*typedReturn = true;
+	});
+	check(*typedReturn, "typed return delivered");
+	check(waitInvocationCount(beforeTyping + 1), "return executed the freshly typed command");
+	pumpEvents(500);
+	check(invocationCount() == beforeTyping + 1,
+		qPrintable(QStringLiteral("exactly one execution for fresh input — got %1 extra")
+			.arg(invocationCount() - beforeTyping)));
+	delete typedReturn;
+
+	// Escape in the field closes the dialog and executes nothing.
+	const int beforeEscape = invocationCount();
+	bool *escaped = new bool(false);
+	driveRunDialog(window, [escaped](QDialog *dialog) {
+		auto *combo = inside<QComboBox>(dialog, "runCombo");
+		combo->lineEdit()->setFocus();
+		QTest::keyClick(combo->lineEdit(), Qt::Key_Escape);
+		*escaped = true;
+	});
+	pumpEvents(300);
+	check(*escaped, "escape delivered");
+	check(invocationCount() == beforeEscape, "escape never executes");
+
+	// The error box of a failed start: its own Return dismissal executes
+	// nothing — and the follow-up Return in the corrected field runs once.
+	const int beforeFailure = invocationCount();
+	const QString failing = QStringLiteral("/definitely/missing/program enterfail");
+	bool *failureDone = new bool(false);
+	driveRunDialog(window, [failing, quoted, failureDone](QDialog *dialog) {
+		auto *combo = inside<QComboBox>(dialog, "runCombo");
+		combo->lineEdit()->setText(failing);
+		combo->lineEdit()->setFocus();
+		QTimer::singleShot(400, dialog, [dialog, combo, quoted, failureDone] {
+			// The error is modal above the Run dialog: Return activates its
+			// own button and nothing else.
+			for (auto *widget : QApplication::topLevelWidgets())
+				if (auto *box = qobject_cast<QMessageBox *>(widget))
+					if (box->isVisible())
+					{
+						QTest::keyClick(box, Qt::Key_Return);
+						break;
+					}
+			QTimer::singleShot(200, dialog, [dialog, combo, quoted, failureDone] {
+				combo->lineEdit()->setText(quoted + QStringLiteral(" enterafterfail"));
+				combo->lineEdit()->setFocus();
+				QTest::keyClick(combo->lineEdit(), Qt::Key_Return);
+				*failureDone = true;
+			});
+		});
+		QTest::keyClick(combo->lineEdit(), Qt::Key_Return);
+	});
+	check(*failureDone, "failure dismissal flow completed");
+	check(waitInvocationCount(beforeFailure + 1), "corrected command executed after the error dismissal");
+	pumpEvents(500);
+	check(invocationCount() == beforeFailure + 1,
+		qPrintable(QStringLiteral("error dismissal executed nothing and the retry exactly once — got %1 extra")
+			.arg(invocationCount() - beforeFailure)));
+	delete failureDone;
+
+	// The dropped list keeps its selection meaning: Return with the popup
+	// open picks the entry but runs nothing.
+	const int beforePopup = invocationCount();
+	bool *popupDone = new bool(false);
+	driveRunDialog(window, [popupDone](QDialog *dialog) {
+		auto *combo = inside<QComboBox>(dialog, "runCombo");
+		combo->setCurrentIndex(0);
+		combo->showPopup();
+		QTimer::singleShot(250, dialog, [dialog, combo, popupDone] {
+			if (combo->view() && combo->view()->isVisible())
+				QTest::keyClick(combo->view(), Qt::Key_Return);
+			*popupDone = true;
+			if (!dialog->isHidden())
+				dialog->reject();
+		});
+	});
+	pumpEvents(500);
+	check(*popupDone, "popup flow completed");
+	check(invocationCount() == beforePopup, "list selection return never executes");
+	delete popupDone;
+	std::printf("PASS run enter activation exactly once, selection and escape inert\n");
+}
+
+
 // Zero-based Scintilla coordinates of the original: on the second line the
 // numbers are line 1 / column N — never shifted by one — and CURRENT_LINESTR
 // keeps the document's own line ending when the line has one.
@@ -1050,6 +1247,7 @@ void verifyMain(QMainWindow &window)
 	verifyVariableInsertion(window);
 	verifyFilePicker(window);
 	verifyHistoryFlow(window);
+	verifyEnterActivation(window);
 	verifyZeroBasedAndLinestr(window);
 	verifyMultiDotPath(window);
 	verifyExecutableNameAndDocumentState(window);
