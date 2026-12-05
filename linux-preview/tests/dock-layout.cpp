@@ -48,37 +48,67 @@ void keepPanels(QMainWindow &window, bool document, bool clipboard)
 
 void verify(QMainWindow &window)
 {
+	// The layout is window chrome and is saved at every normal close, even for
+	// -nosession instances (upstream keeps it in config.xml, outside sessions).
+	// Every stage therefore both reads what the previous one published and
+	// leaves an explicit, self-consistent state for the next one.
 	const auto mode = qgetenv("PREVIEW_DOCK_STAGE");
 	auto *docs = window.findChild<QDockWidget *>("documentList");
 	auto *clips = window.findChild<QDockWidget *>("clipboardHistory");
 	auto *showDocs = command(window, IDM_VIEW_DOCLIST);
 	auto *showClips = command(window, IDM_EDIT_CLIPBOARDHISTORY_PANEL);
 	require(docs && clips, "both panels are installed");
-	const bool expectDocs = mode == "keep-document" || mode == "restore" || mode == "closed";
-	const bool expectClips = mode == "keep-clipboard" || mode == "restore";
-	require(docs->isVisible() == expectDocs && showDocs->isChecked() == expectDocs, "Document List visibility and menu check");
-	require(clips->isVisible() == expectClips && showClips->isChecked() == expectClips, "Clipboard History visibility and menu check");
+	auto expect = [&](bool docVisible, bool clipVisible, const char *stage) {
+		require(docs->isVisible() == docVisible && showDocs->isChecked() == docVisible, stage);
+		require(clips->isVisible() == clipVisible && showClips->isChecked() == clipVisible, stage);
+	};
 	if (mode == "save")
 	{
+		expect(false, false, "fresh profile hides both panels");
 		showDocs->trigger();
 		showClips->trigger();
 		window.addDockWidget(Qt::BottomDockWidgetArea, docs);
 	}
-	else
-		require(window.dockWidgetArea(docs) == Qt::BottomDockWidgetArea, "docking position survives restart");
-	if (mode == "isolated")
+	else if (mode == "isolated")
 	{
+		// -nosession still restores the saved layout, but the preferences hide
+		// panels that are not kept yet (fresh profile keeps nothing).
+		expect(false, false, "-nosession startup hides unkept panels");
 		keepPanels(window, true, false);
 		window.addDockWidget(Qt::LeftDockWidgetArea, docs);
-		showClips->trigger();
+		showDocs->trigger();
+		require(docs->isVisible(), "kept panel shown again in isolated stage");
 	}
 	else if (mode == "keep-document")
+	{
+		// The isolated stage published docs visible on the left, clips hidden.
+		expect(true, false, "-nosession restores the kept document list");
+		require(window.dockWidgetArea(docs) == Qt::LeftDockWidgetArea, "docking position survives -nosession restart");
 		keepPanels(window, false, true);
+		showClips->trigger();
+		require(clips->isVisible(), "clipboard history shown before close");
+	}
+	else if (mode == "keep-clipboard")
+	{
+		// Both panels were visible at close, but the swapped preferences keep
+		// only the clipboard history: the document list is hidden at startup.
+		expect(false, true, "unkept panel hidden, kept panel restored");
+		showDocs->trigger();
+		require(docs->isVisible(), "document list reshown for the session stages");
+	}
 	else if (mode == "restore")
 	{
+		expect(true, true, "session restart restores both panels");
+		require(window.dockWidgetArea(docs) == Qt::LeftDockWidgetArea, "docking position survives into the session mode");
 		clips->close();
 		require(!showClips->isChecked(), "dock close button synchronizes the menu");
 	}
+	else if (mode == "closed")
+	{
+		expect(true, false, "close-button state persists across restart");
+	}
+	else
+		qFatal("Dock layout: unknown stage");
 	require(window.close(), "normal close accepts the layout");
 	std::printf("PASS dock layout %s\n", mode.constData());
 	qApp->quit();

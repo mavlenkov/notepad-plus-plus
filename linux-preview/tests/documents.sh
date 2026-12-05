@@ -53,7 +53,7 @@ export TMPDIR="$case_dir"
 export QT_QPA_PLATFORM=offscreen QT_QPA_PLATFORMTHEME=generic
 unset NPP_PREVIEW_SNAPSHOT
 probe_flags=()
-if [[ $probe == run || $probe == document-list || $probe == windows-dialog || $probe == window-order-session || $probe == file-status || $probe == monitoring || $probe == new-document || $probe == hash-tools || $probe == about-tools || $probe == search-extras || $probe == macros ]]; then
+if [[ $probe == run || $probe == document-list || $probe == windows-dialog || $probe == window-order-session || $probe == file-status || $probe == monitoring || $probe == new-document || $probe == hash-tools || $probe == about-tools || $probe == search-extras || $probe == macros || $probe == document-map ]]; then
     pkg-config --cflags --libs Qt6Test > "$case_dir/qt-test.flags"
     probe_flags+=("@$case_dir/qt-test.flags")
 fi
@@ -69,6 +69,24 @@ printf '\xFF\xFE\x2F\x04\x3C\xD8\x0D\xDF\x0D\x00\x0A\x00' > unicode.txt
 touch second.txt
 # ld.so treats spaces in LD_PRELOAD as separators even when the shell quotes the path.
 probe_env=(env LD_LIBRARY_PATH="$case_dir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" LD_PRELOAD=test.so)
+if [[ $probe == document-map ]]; then
+    python3 - <<'FIXTURE'
+from pathlib import Path
+for title, seed in [("Первый.txt", 3), ("Второй.txt", 11)]:
+    lines = [("line " + str(i) + " " + ("mn" if i < 100 else "+") * (1 + (i * seed) % 58)) for i in range(560)]
+    lines[115] += "\0with tail"
+    Path(title).write_bytes(b"\xef\xbb\xbf" + "\r\n".join(lines).encode())
+FIXTURE
+    for clone in no yes; do
+        for language in english russian; do
+            timeout 30s "${probe_env[@]}" PREVIEW_MAP_STAGE=operate PREVIEW_MAP_CLONE="$clone" NPP_UI_LANGUAGE="$language" \
+                "$preview/work/npp-linux-preview" -multiInst -nosession "Первый.txt" "Второй.txt"
+            timeout 30s "${probe_env[@]}" PREVIEW_MAP_STAGE=reopen PREVIEW_MAP_CLONE="$clone" NPP_UI_LANGUAGE="$language" \
+                "$preview/work/npp-linux-preview" -multiInst -nosession "Первый.txt" "Второй.txt"
+        done
+    done
+    exit 0
+fi
 if [[ $probe == window-order-session ]]; then
     mkdir -p notepad-plus-plus
     printf '[Backup]\nIntervalSeconds=1\n' > notepad-plus-plus/linux-preview.ini

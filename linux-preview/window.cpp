@@ -100,6 +100,7 @@
 #include "desktop-folders.h"
 #include "document-tabs.h"
 #include "document-list.h"
+#include "document-map.h"
 #include "editor-splitter.h"
 #include "edit-commands.h"
 #include "edit-extras.h"
@@ -856,6 +857,8 @@ private:
 	SearchResults *_results;
 	FindDialog *_findDialog = nullptr;
 	DocumentList *_documentList = nullptr;
+	DocumentMapPanel *_documentMap = nullptr;
+	QTimer _mapSync;
 	WorkspacePanel *_workspace = nullptr;
 	std::array<ProjectPanel *, 3> _projects{};
 	bool _workspaceLoaded = false;
@@ -1056,6 +1059,8 @@ private:
 	void addDocumentListPanel();
 	void addWorkspacePanel();
 	void addProjectPanels();
+	void addDocumentMapPanel();
+	void queueMapSync();
 	void loadWorkspaceState();
 	QVector<QPair<QString, void *>> _pluginModules;
 	void saveDockLayout();
@@ -1244,6 +1249,7 @@ void PreviewWindow::selectView(DocumentTabs *view)
 	if (auto *page = currentDocument())
 		updateActiveInfo(page);
 	queueSnapshot();
+	queueMapSync();
 }
 
 void PreviewWindow::activatePage(DocumentPage *page)
@@ -2337,6 +2343,7 @@ DocumentPage *PreviewWindow::attachPage(std::unique_ptr<DocumentPage> page, Docu
 		{
 			updatePosition(editor);
 			updateUndoActions(editor);
+			queueMapSync();
 		}
 	});
 	// SCN_MACRORECORD of the original: the notification is only emitted while
@@ -5759,8 +5766,10 @@ void PreviewWindow::closeEvent(QCloseEvent *event)
 			_recentFiles->closed((*it)->doc->path);
 	}
 	_backupTimer.stop();
-	if (ownsSession)
-		saveDockLayout();
+	// The docking layout is window chrome, not session data: upstream keeps it
+	// in config.xml independently of sessions, so even a -nosession or a
+	// non-owning instance still remembers which panels were on screen.
+	saveDockLayout();
 	saveProjectPanelSettings();
 	event->accept();
 }
@@ -6692,6 +6701,37 @@ void PreviewWindow::addProjectPanels()
 		_findDialog->setProjectPanels([this](int index) {
 			return index >= 0 && index < 3 && _projects[index] && !_projects[index]->isHidden();
 		});
+}
+
+void PreviewWindow::addDocumentMapPanel()
+{
+	_documentMap = new DocumentMapPanel(this, [this]() -> ScintillaEditBase * {
+		return currentDocument();
+	});
+	addDockWidget(Qt::RightDockWidgetArea, _documentMap);
+	_documentMap->hide();
+	_mapSync.setSingleShot(true);
+	_mapSync.setInterval(30);
+	connect(&_mapSync, &QTimer::timeout, this, [this] {
+		if (_documentMap && !_documentMap->isHidden())
+			_documentMap->reload();
+	});
+	auto *toggle = onCommand(IDM_VIEW_DOC_MAP, [this](bool checked) {
+		_documentMap->setVisible(checked);
+		if (checked)
+		{
+			_documentMap->raise();
+			queueMapSync();
+		}
+	});
+	toggle->setCheckable(true);
+	connect(_documentMap->toggleViewAction(), &QAction::toggled, toggle, &QAction::setChecked);
+}
+
+void PreviewWindow::queueMapSync()
+{
+	if (_documentMap && !_documentMap->isHidden())
+		_mapSync.start();
 }
 
 void PreviewWindow::openWorkspace(const QStringList &directories, bool replace)
@@ -8658,6 +8698,7 @@ PreviewWindow::PreviewWindow(TrackEdit track, EditorGone editorGone, ForgetDocum
 	addDocumentListPanel();
 	addWorkspacePanel();
 	addProjectPanels();
+	addDocumentMapPanel();
 	setAcceptDrops(true);
 	_recentFiles = new RecentFiles(_menus, _preferences, [this](const QStringList &paths) { openPaths(paths); });
 	addLanguageActions();
@@ -8698,6 +8739,7 @@ PreviewWindow::PreviewWindow(TrackEdit track, EditorGone editorGone, ForgetDocum
 				editor->setFocus();
 			}
 			queueSnapshot();
+			queueMapSync();
 		});
 		connect(view, &QTabWidget::tabCloseRequested, this, [this, view](int index) {
 			selectView(view);
