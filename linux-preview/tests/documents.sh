@@ -885,6 +885,15 @@ EOFSM
     done
     exit 0
 fi
+if [[ $probe == mimetools ]]; then
+    for lang in english russian; do
+        export XDG_CONFIG_HOME="$case_dir/mime-$lang"
+        mkdir -m 700 -p "$XDG_CONFIG_HOME"
+        timeout 30s "${probe_env[@]}" LC_ALL=C.UTF-8 NPP_UI_LANGUAGE="$lang" \
+            "$preview/work/npp-linux-preview" -nosession second.txt
+    done
+    exit 0
+fi
 if [[ $probe == character-panel ]]; then
     python3 - <<'EOFCHARFIX'
 from pathlib import Path

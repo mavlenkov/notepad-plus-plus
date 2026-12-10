@@ -140,6 +140,14 @@ cp -f -- "$repo/PowerEditor/installer/functionList/"*.xml "$work/functionList/"
         mv -- "$plugin.new" "$plugin"
     fi
 
+    mime_plugin="$work/plugins/mimetools/mimetools.so"
+    mime_source="$preview/plugins/mimetools/mimetools-plugin.cpp"
+    if [[ -f "$mime_source" ]] && { [[ ! -f "$mime_plugin" ]] || [[ "$mime_source" -nt "$mime_plugin" ]] || [[ "$preview/plugin-api.h" -nt "$mime_plugin" ]]; }; then
+        mkdir -p "$work/plugins/mimetools"
+        c++ -std=c++17 -O2 -Wall -Wextra -fPIC -shared -I"$repo/scintilla/include" "$mime_source" -ldl -o "$mime_plugin.new"
+        mv -- "$mime_plugin.new" "$mime_plugin"
+    fi
+
     binary="$work/npp-linux-preview"
     if [[ ! -x "$binary" || "$preview/main.rs" -nt "$binary" || "$preview/sort_lines.rs" -nt "$binary" || "$preview/summary.rs" -nt "$binary" || "$preview/search_results.rs" -nt "$binary" || "$preview/encoding.rs" -nt "$binary" || "$preview/search.rs" -nt "$binary" || "$preview/пример.rs" -nt "$binary" ||
         "$preview/legacy.rs" -nt "$binary" || "$work/legacy-tables.rs" -nt "$binary" || "$work/version.rs" -nt "$binary" || ! -s "$work/version.rs" ||

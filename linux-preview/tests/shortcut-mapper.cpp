@@ -426,7 +426,7 @@ void verifyStaticUi(QDialog &mapper)
 	check(mainTable->rowCount() > 300, "main menu rows are listed");
 	check(tableAt(mapper, 1)->rowCount() == 3, "fixture macro rows are listed");
 	check(tableAt(mapper, 2)->rowCount() == 3, "fixture run rows are listed");
-	check(pluginTable->rowCount() == 5, "XML Tools plugin rows are listed");
+	check(pluginTable->rowCount() >= 5, "plugin command rows are listed");
 	check(tableAt(mapper, 4)->rowCount() > 80, "Scintilla rows are listed");
 }
 

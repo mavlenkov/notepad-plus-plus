@@ -50,7 +50,7 @@ cd "$scratch/tree/linux-preview"
 echo "== assembling package layout"
 root="$scratch/package/$name"
 lib="$root/lib/notepad-plus-plus"
-mkdir -p -- "$lib/engines" "$lib/plugins/xmltools" "$root/bin" \
+mkdir -p -- "$lib/engines" "$lib/plugins/xmltools" "$lib/plugins/mimetools" "$root/bin" \
 	"$root/share/applications" "$root/share/icons/hicolor" \
 	"$root/share/doc/notepad-plus-plus" "$root/share/mime/packages"
 work="$scratch/tree/linux-preview/work"
@@ -70,6 +70,7 @@ for rule in "$scratch/tree/PowerEditor/installer/functionList/"*.xml; do
 done
 install -m 0755 "$work/plugins/xmltools/xmltools.so" "$lib/plugins/xmltools/xmltools.so"
 install -m 0644 "$scratch/tree/linux-preview/plugins/xmltools/LICENSE" "$lib/plugins/xmltools/LICENSE"
+install -m 0755 "$work/plugins/mimetools/mimetools.so" "$lib/plugins/mimetools/mimetools.so"
 ln -sfn "../lib/notepad-plus-plus/npp-linux-preview" "$root/bin/notepad-plus-plus"
 
 # The application icon ships inside PowerEditor as a multi-size .ico with

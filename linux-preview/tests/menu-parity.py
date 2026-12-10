@@ -162,11 +162,12 @@ def native_labels(language):
 
 def plugin_rows():
     """Declared dynamic family: rows the in-tree plugins register at runtime.
-    Scanned from the plugin source itself — an explicit source, not a guess."""
-    source = (PREVIEW / "plugins/xmltools/xmltools-plugin.cpp").read_text(encoding="utf-8")
+    Scanned from the plugin sources themselves — an explicit source, not a guess."""
     rows = []
-    for menu, label, keys in re.findall(r'addCommand\(user, "([^"]+)", "([^"]+)", (?:"([^"]+)"|nullptr)', source):
-        rows.append({"menu": menu, "label": label, "keys": keys or ""})
+    for path in sorted((PREVIEW / "plugins").rglob("*-plugin.cpp")):
+        source = path.read_text(encoding="utf-8")
+        for menu, label, keys in re.findall(r'addCommand\(user, "([^"]+)", "([^"]+)", (?:"([^"]+)"|nullptr)', source):
+            rows.append({"menu": menu, "label": label, "keys": keys or ""})
     menu_titles = sorted({r["menu"] for r in rows})
     assert rows and menu_titles, "plugin row extraction empty — audit would silently lose the family"
     return rows, menu_titles

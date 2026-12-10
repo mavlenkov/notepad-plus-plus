@@ -33,7 +33,7 @@ while read -r entry; do
 done < "$list"
 
 # Drop only directories owned by this installation and only when empty.
-for dir in lib/notepad-plus-plus/plugins/xmltools lib/notepad-plus-plus/plugins lib/notepad-plus-plus/engines lib/notepad-plus-plus share/doc/notepad-plus-plus; do
+for dir in lib/notepad-plus-plus/plugins/xmltools lib/notepad-plus-plus/plugins/mimetools lib/notepad-plus-plus/plugins lib/notepad-plus-plus/engines lib/notepad-plus-plus share/doc/notepad-plus-plus; do
 	rmdir -- "$target/$dir" 2>/dev/null || true
 done
 
