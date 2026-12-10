@@ -20,10 +20,30 @@ public:
 	QMenu *documentListMenu() const { return _documentListMenu; }
 	QMenu *macroMenu() const { return _macroMenu; }
 
+	struct CommandInfo
+	{
+		int id = 0;
+		QString name;
+		QString category;
+		QList<QKeySequence> defaultBindings;
+		QList<QKeySequence> bindings;
+	};
+	QVector<CommandInfo> commandInfos() const;
+	QList<QKeySequence> defaultBindings(int id) const { return _bindings.value(id); }
+	bool hasShortcutOverride(int id) const { return _shortcutOverrides.contains(id); }
+	void setShortcutOverride(int id, const QList<QKeySequence> &bindings);
+	void clearShortcutOverride(int id);
+
 private:
+	void applyShortcut(int id);
 	QMenuBar *_bar = nullptr;
 	QHash<int, QAction *> _commands;
 	QHash<int, QList<QKeySequence>> _bindings;
+	QHash<int, QList<QKeySequence>> _shortcutOverrides;
+	QHash<int, QString> _baseLabels;
+	QHash<int, QString> _defaultLegends;
+	QHash<int, QString> _categories;
+	QVector<int> _commandOrder;
 	QMenu *_windowMenu = nullptr;
 	QMenu *_pluginsMenu = nullptr;
 	QMenu *_documentListMenu = nullptr;
@@ -52,9 +72,11 @@ inline UpstreamMenu::UpstreamMenu(QMenuBar *bar) : QObject(bar), _bar(bar)
 	right->setNativeMenuBar(false);
 	bar->setCornerWidget(right, Qt::TopRightCorner);
 	QList<QMenu *> parents;
+	QStringList menuLabels;
 	for (const auto &entry : entries)
 	{
 		parents.resize(entry.depth);
+		menuLabels.resize(entry.depth);
 		auto label = QString::fromUtf8(entry.label);
 		if (entry.kind == Kind::Command || entry.kind == Kind::RecentCommand)
 			label = NppUiLanguage::menu("Commands", QString::number(entry.id), label);
@@ -71,6 +93,7 @@ inline UpstreamMenu::UpstreamMenu(QMenuBar *bar) : QObject(bar), _bar(bar)
 				auto *menu = parent ? parent->addMenu(label) : menubar->addMenu(label);
 				menu->setSeparatorsCollapsible(false);
 				parents.append(menu);
+				menuLabels.append(label);
 				if (entry.kind == Kind::Window)
 					_windowMenu = menu;
 				if (entry.depth == 0 && std::string_view(entry.folderKey) == "Plugins")
@@ -92,11 +115,16 @@ inline UpstreamMenu::UpstreamMenu(QMenuBar *bar) : QObject(bar), _bar(bar)
 				if (entry.kind == Kind::RecentCommand)
 					action->setVisible(false);
 				action->setData(entry.id);
+				if (!_commands.contains(entry.id))
+					_commandOrder.append(entry.id);
 				_commands.insert(entry.id, action);
+				_baseLabels.insert(entry.id, label);
+				_categories.insert(entry.id, menuLabels.isEmpty() ? QString() : NppUiLanguage::plainCaption(menuLabels.first()));
 				if (*entry.keys)
 				{
 					// Show unavailable bindings in the menu without reserving them in the editor.
 					action->setText(label + '\t' + QString::fromUtf8(entry.keyLabel));
+					_defaultLegends.insert(entry.id, QString::fromUtf8(entry.keyLabel));
 					_bindings.insert(entry.id, QKeySequence::listFromString(
 						QString::fromLatin1(entry.keys), QKeySequence::PortableText));
 				}
@@ -115,23 +143,71 @@ inline UpstreamMenu::UpstreamMenu(QMenuBar *bar) : QObject(bar), _bar(bar)
 	}
 }
 
+inline QVector<UpstreamMenu::CommandInfo> UpstreamMenu::commandInfos() const
+{
+	QVector<CommandInfo> result;
+	for (const int id : _commandOrder)
+	{
+		auto *action = _commands.value(id);
+		if (!action)
+			continue;
+		CommandInfo info;
+		info.id = id;
+		info.name = NppUiLanguage::plainCaption(_baseLabels.value(id));
+		info.category = _categories.value(id);
+		info.defaultBindings = _bindings.value(id);
+		info.bindings = _shortcutOverrides.contains(id) ? _shortcutOverrides.value(id) : info.defaultBindings;
+		result.append(info);
+	}
+	return result;
+}
+
+inline void UpstreamMenu::setShortcutOverride(int id, const QList<QKeySequence> &bindings)
+{
+	if (!_commands.contains(id))
+		return;
+	_shortcutOverrides.insert(id, bindings);
+	applyShortcut(id);
+}
+
+inline void UpstreamMenu::clearShortcutOverride(int id)
+{
+	if (!_commands.contains(id))
+		return;
+	_shortcutOverrides.remove(id);
+	applyShortcut(id);
+}
+
+inline void UpstreamMenu::applyShortcut(int id)
+{
+	auto *action = command(id);
+	if (!action)
+		return;
+	action->setShortcuts(_shortcutOverrides.contains(id) ? _shortcutOverrides.value(id) : _bindings.value(id));
+	QString label = _baseLabels.value(id, action->text().section('\t', 0, 0));
+	if (!_shortcutOverrides.contains(id))
+	{
+		// Qt displays its primary binding automatically. Preserve the upstream
+		// legend when it spells the key differently or lists multiple bindings.
+		const QString legend = _defaultLegends.value(id);
+		if (!legend.isEmpty() && legend != action->shortcut().toString(QKeySequence::NativeText))
+			label += '\t' + legend;
+	}
+	action->setText(label);
+}
+
 inline QAction *UpstreamMenu::activate(int id)
 {
 	auto *action = command(id);
 	if (action)
 	{
-		action->setShortcuts(_bindings.value(id));
+		applyShortcut(id);
 		// Menu-owned shortcuts alone do not reach the shortcut map reliably
 		// (and never while the menu bar is hidden in fullscreen/post-it):
 		// the action must belong to the window widget itself. The object is
 		// shared with the menu, so nothing is duplicated or ambiguous.
 		if (_bar && _bar->parentWidget())
 			_bar->parentWidget()->addAction(action);
-		// Qt displays its primary binding automatically. Preserve the upstream
-		// legend when it spells the key differently or lists multiple bindings.
-		const auto label = action->text();
-		if (label.section('\t', 1) == action->shortcut().toString(QKeySequence::NativeText))
-			action->setText(label.section('\t', 0, 0));
 		action->setEnabled(true);
 	}
 	return action;

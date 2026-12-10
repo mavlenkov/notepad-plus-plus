@@ -4,11 +4,11 @@
 
 | Счётчик | Единиц |
 | --- | ---: |
-| есть ссылка в тесте (не доказательство поведения) | 276 |
+| есть ссылка в тесте (не доказательство поведения) | 277 |
 | ссылка в логике порта, тест не именует | 85 |
 | динамическое семейство | 0 |
 | согласованное отложенное поведение первого выпуска | 2 |
-| пробел: нет обработчика | 6 |
+| пробел: нет обработчика | 5 |
 | **всего** | **369** |
 
 «Есть ссылка в тесте» — текстовое совпадение id в сценарном тесте: связь, а не доказательство поведения. Структурные проверки присутствия/порядка (toolbar.cpp), сама эта сверка и упоминания, служащие только позиционным ориентиром indexOf(...), из доказательств исключены. Настоящие пользовательские проверки по группам — в разделе «Поведенческие доказательства по группам» ниже.
@@ -33,13 +33,12 @@
 | IDM_CONFUPDATERPROXY | &? | Set Updater Proxy... | настройка proxy встроенного обновлятора — отложена вместе с WinGUp |
 | IDM_UPDATE_NPP | &? | Update Notepad++ | встроенная проверка обновлений WinGUp отложена решением пользователя; согласованный путь — установка нового пакета в тот же префикс (tests/upgrade.py) |
 
-## Открытые пробелы без обработчика (6 команд, семейства учтены выше)
+## Открытые пробелы без обработчика (5 команд, семейства учтены выше)
 
 | Команда | Меню | Строка ресурса | Сочетание по умолчанию |
 | --- | --- | --- | --- |
 | IDM_SETTING_OPENPLUGINSDIR | &Plugins | Open Plugins Folder... |  |
 | IDM_SETTING_EDITCONTEXTMENU | Se&ttings | Edit Popup ContextMenu |  |
-| IDM_SETTING_SHORTCUT_MAPPER | Se&ttings | Shortcut Mapper... |  |
 | IDM_LANGSTYLE_CONFIG_DLG | Se&ttings | Style Configurator... |  |
 | IDM_SETTING_IMPORTPLUGIN | Se&ttings › Import | Import plugin(s)... |  |
 | IDM_SETTING_IMPORTSTYLETHEMES | Se&ttings › Import | Import style theme(s)... |  |
@@ -67,7 +66,7 @@
 | IDM_VIEW_SYNSCROLLV | &View | Sy&nchronize Vertical Scrolling | window.cpp |
 | IDM_VIEW_SYNSCROLLH | &View | Syn&chronize Horizontal Scrolling | window.cpp |
 | IDM_VIEW_UNFOLD_CURRENT | &View | Unfold Current Level | folding.h |
-| IDM_VIEW_ZOOMOUT | &View › &Zoom | Zoom &Out (Ctrl+Mouse Wheel Down) | window.cpp |
+| IDM_VIEW_ZOOMOUT | &View › &Zoom | Zoom &Out (Ctrl+Mouse Wheel Down) | shortcut-mapper.h, window.cpp |
 | IDM_VIEW_FOLD_1 | &View › Fold Level | 1 | folding.h |
 | IDM_VIEW_FOLD_2 | &View › Fold Level | 2 | folding.h |
 | IDM_VIEW_FOLD_3 | &View › Fold Level | 3 | folding.h |
@@ -163,6 +162,7 @@
 | Внешние программы | desktop-folders.py — терминал/PowerShell/стандартное приложение через реальные запуски-рекордеры |
 | Переводы интерфейса | ui-language.cpp, preferences-language.cpp, file-language.cpp — подписи против nativeLang |
 | Макросы | macros.cpp — запись физических клавиш и команд Scintilla, воспроизведение на другой вкладке, одиночное Undo всего прохода, read-only без изменений, режим до конца файла с защитой от отсутствия продвижения, совместимость формата shortcuts.xml (Ctrl+Shift+F9, экранированный &, SCI_REPLACESEL/SCI_CHARLEFT, нормализация CR/LF в SCI_NEWLINE), сохранение нового макроса с чужими секциями |
+| Shortcut Mapper | shortcut-mapper.cpp — 5 вкладок nativeLang EN/RU (Основные, Макросы, Команды Запуска, Плагины, Scintilla), фильтр и очистка, обнаружение конфликтов между вкладками, живое переназначение и очистка QAction/Scintilla/XML Tools, сохранение shortcuts.xml с чужими секциями и восстановление после перезапуска, отказ перезаписи битого shortcuts.xml |
 | Плагин XML Tools | xmltools.py + приёмка packaging.py — Pretty print по эталону QuickXml |
 | Группы пробелов из раздела выше | доказательств нет — команды не обслуживаются |
 

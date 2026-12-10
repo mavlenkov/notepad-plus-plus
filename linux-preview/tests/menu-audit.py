@@ -253,6 +253,7 @@ GROUP_EVIDENCE = [
     ("Внешние программы", "desktop-folders.py — терминал/PowerShell/стандартное приложение через реальные запуски-рекордеры"),
     ("Переводы интерфейса", "ui-language.cpp, preferences-language.cpp, file-language.cpp — подписи против nativeLang"),
     ("Макросы", "macros.cpp — запись физических клавиш и команд Scintilla, воспроизведение на другой вкладке, одиночное Undo всего прохода, read-only без изменений, режим до конца файла с защитой от отсутствия продвижения, совместимость формата shortcuts.xml (Ctrl+Shift+F9, экранированный &, SCI_REPLACESEL/SCI_CHARLEFT, нормализация CR/LF в SCI_NEWLINE), сохранение нового макроса с чужими секциями"),
+    ("Shortcut Mapper", "shortcut-mapper.cpp — 5 вкладок nativeLang EN/RU (Основные, Макросы, Команды Запуска, Плагины, Scintilla), фильтр и очистка, обнаружение конфликтов между вкладками, живое переназначение и очистка QAction/Scintilla/XML Tools, сохранение shortcuts.xml с чужими секциями и восстановление после перезапуска, отказ перезаписи битого shortcuts.xml"),
     ("Плагин XML Tools", "xmltools.py + приёмка packaging.py — Pretty print по эталону QuickXml"),
 ]
 

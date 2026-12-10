@@ -53,7 +53,7 @@ export TMPDIR="$case_dir"
 export QT_QPA_PLATFORM=offscreen QT_QPA_PLATFORMTHEME=generic
 unset NPP_PREVIEW_SNAPSHOT
 probe_flags=()
-if [[ $probe == run || $probe == document-list || $probe == windows-dialog || $probe == window-order-session || $probe == file-status || $probe == monitoring || $probe == new-document || $probe == hash-tools || $probe == about-tools || $probe == search-extras || $probe == macros || $probe == document-map || $probe == function-list || $probe == character-panel || $probe == user-defined-languages ]]; then
+if [[ $probe == run || $probe == document-list || $probe == windows-dialog || $probe == window-order-session || $probe == file-status || $probe == monitoring || $probe == new-document || $probe == hash-tools || $probe == about-tools || $probe == search-extras || $probe == macros || $probe == document-map || $probe == function-list || $probe == character-panel || $probe == user-defined-languages || $probe == shortcut-mapper ]]; then
     pkg-config --cflags --libs Qt6Test > "$case_dir/qt-test.flags"
     probe_flags+=("@$case_dir/qt-test.flags")
 fi
@@ -834,6 +834,55 @@ after = {line.split()[1]: line.split()[0] for line in Path("xml-after-readonly.s
 for key, digest in after.items():
     assert before[key] == digest, f"opening/editing rewrote {key}"
 PYUDLCMP
+    exit 0
+fi
+if [[ $probe == shortcut-mapper ]]; then
+    printf 'alpha beta gamma\nsecond line\n' > sm-doc.txt
+    for lang in english russian; do
+        cfg="$case_dir/sm-$lang/notepad-plus-plus"
+        mkdir -m 700 -p "$cfg"
+        cat > "$cfg/shortcuts.xml" <<'EOFSM'
+<?xml version="1.0" encoding="UTF-8" ?>
+<NotepadPlus foreignRoot="kept">
+    <!--root-comment-->
+    <ForeignSection keep="yes"><Nested answer="42" /></ForeignSection>
+    <InternalCommands />
+    <Macros>
+        <Macro name="Macro Edit" Ctrl="yes" Alt="yes" Shift="yes" Key="66" custom="keep">
+            <Action type="1" message="2170" wParam="0" lParam="0" sParam="X" />
+        </Macro>
+        <Macro name="Macro Clear" Ctrl="yes" Alt="no" Shift="yes" Key="115" custom="keep">
+            <Action type="1" message="2170" wParam="0" lParam="0" sParam="Y" />
+        </Macro>
+        <Macro name="Macro Delete" Ctrl="no" Alt="no" Shift="no" Key="0" custom="keep">
+            <Action type="1" message="2170" wParam="0" lParam="0" sParam="Z" />
+        </Macro>
+    </Macros>
+    <UserDefinedCommands>
+        <Command name="Run Edit" Ctrl="no" Alt="no" Shift="no" Key="0" custom="keep">/bin/echo fixture</Command>
+        <Command name="Run Clear" Ctrl="yes" Alt="yes" Shift="no" Key="116" custom="keep">/bin/echo fixture</Command>
+        <Command name="Run Delete" Ctrl="no" Alt="no" Shift="no" Key="0" custom="keep">/bin/echo fixture</Command>
+    </UserDefinedCommands>
+    <PluginCommands />
+    <ScintillaKeys />
+</NotepadPlus>
+EOFSM
+        hash=$(sha256sum "$cfg/shortcuts.xml" | cut -d' ' -f1)
+        printf '[run]\nshortcutsTrustedHash=%s\n' "$hash" > "$cfg/linux-preview.ini"
+        timeout 60s "${probe_env[@]}" XDG_CONFIG_HOME="$case_dir/sm-$lang" LC_ALL=C.UTF-8 \
+            NPP_UI_LANGUAGE="$lang" PREVIEW_SM_STAGE=main \
+            "$preview/work/npp-linux-preview" -nosession sm-doc.txt
+        timeout 60s "${probe_env[@]}" XDG_CONFIG_HOME="$case_dir/sm-$lang" LC_ALL=C.UTF-8 \
+            NPP_UI_LANGUAGE="$lang" PREVIEW_SM_STAGE=restart \
+            "$preview/work/npp-linux-preview" -nosession sm-doc.txt
+
+        corrupt_cfg="$case_dir/sm-corrupt-$lang/notepad-plus-plus"
+        mkdir -m 700 -p "$corrupt_cfg"
+        printf '<<< broken xml not a document' > "$corrupt_cfg/shortcuts.xml"
+        timeout 60s "${probe_env[@]}" XDG_CONFIG_HOME="$case_dir/sm-corrupt-$lang" LC_ALL=C.UTF-8 \
+            NPP_UI_LANGUAGE="$lang" PREVIEW_SM_STAGE=corrupt \
+            "$preview/work/npp-linux-preview" -nosession sm-doc.txt
+    done
     exit 0
 fi
 if [[ $probe == character-panel ]]; then

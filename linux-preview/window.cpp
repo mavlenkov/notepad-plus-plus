@@ -155,6 +155,7 @@
 #include "windows-dialog.h"
 #include "workspace-panel.h"
 #include "upstream-menu.h"
+#include "shortcut-mapper.h"
 #include "ScintillaEditBase.h"
 #include "BoostRegexSearch.h"
 #include "SciLexer.h"
@@ -797,34 +798,13 @@ struct RunUserCommand
 
 	QKeySequence sequence() const
 	{
-		int qt = 0;
-		if (key >= 'A' && key <= 'Z')
-			qt = key; // ASCII letters coincide in Qt::Key
-		else if (key >= '0' && key <= '9')
-			qt = key;
-		else if (key >= 0x70 && key <= 0x7B) // VK_F1..VK_F12
-			qt = Qt::Key_F1 + (key - 0x70);
-		if (!qt)
-			return {};
-		if (ctrl)
-			qt |= Qt::CTRL;
-		if (alt)
-			qt |= Qt::ALT;
-		if (shift)
-			qt |= Qt::SHIFT;
-		return QKeySequence(qt);
+		return NppShortcutMapper::KeyStroke{ctrl, alt, shift, key}.sequence();
 	}
 };
 
 static int vkFromQtKey(int qt)
 {
-	if (qt >= Qt::Key_A && qt <= Qt::Key_Z)
-		return qt - Qt::Key_A + 'A';
-	if (qt >= Qt::Key_0 && qt <= Qt::Key_9)
-		return qt - Qt::Key_0 + '0';
-	if (qt >= Qt::Key_F1 && qt <= Qt::Key_F12)
-		return qt - Qt::Key_F1 + 0x70;
-	return 0;
+	return NppShortcutMapper::vkForQtKey(qt);
 }
 
 class PreviewWindow final : public QMainWindow
@@ -846,6 +826,7 @@ public:
 	intptr_t pluginScintilla(unsigned int message, uintptr_t wParam, intptr_t lParam);
 	intptr_t pluginDocumentText(char *buffer, intptr_t capacity);
 	void pluginReplaceDocument(const char *text, intptr_t length);
+	void addPluginCommand(QMenu *menu, const QString &title, const QString &shortcut, void (*callback)(void *), void *callbackData);
 
 protected:
 	void closeEvent(QCloseEvent *event) override;
@@ -1088,7 +1069,18 @@ private:
 	void queueMapReload();
 	bool _mapNeedsReload = false;
 	void loadWorkspaceState();
+	struct PluginCommandInfo
+	{
+		QString moduleName;
+		int internalID = 0;
+		QString title;
+		QString defaultShortcut;
+		QAction *action = nullptr;
+	};
 	QVector<QPair<QString, void *>> _pluginModules;
+	QVector<PluginCommandInfo> _pluginCommands;
+	QString _loadingPluginModule;
+	int _loadingPluginCommandIndex = 0;
 	void saveDockLayout();
 	void saveProjectPanelSettings();
 	bool checkProjectPanels();
@@ -1161,6 +1153,31 @@ private:
 	bool saveUserCommands(const RunUserCommand &newCommand, QString *error = nullptr);
 	void rebuildRunMenu();
 	QVector<RunUserCommand> _userCommands;
+
+	struct ScintillaCommandState
+	{
+		int scintillaId = 0;
+		int menuCmdId = 0;
+		QString name;
+		QVector<NppShortcutMapper::KeyStroke> defaultKeys;
+		QVector<NppShortcutMapper::KeyStroke> keys;
+	};
+	QVector<ScintillaCommandState> _scintillaCommands;
+	QVector<int> _internalXmlOverrideIds;
+	QHash<QString, NppShortcutMapper::KeyStroke> _pluginXmlOverrides;
+	void resetScintillaCommands();
+	void applyScintillaKeys(DocumentPage *page);
+	void applyAllScintillaKeys();
+	void showShortcutMapper();
+	QVector<NppShortcutMapper::Item> shortcutMapperItems() const;
+	bool applyShortcutMapperItem(const NppShortcutMapper::Item &original, const NppShortcutMapper::Item &edited, QString *error);
+	bool deleteShortcutMapperItem(const NppShortcutMapper::Item &item, QString *error);
+	template <typename Edit> bool updateShortcutsXml(Edit &&edit, QString *errorOut);
+	bool saveInternalCommandShortcut(int id, const NppShortcutMapper::KeyStroke &key, QString *error);
+	bool savePluginCommandShortcut(const QString &moduleName, int internalID, const NppShortcutMapper::KeyStroke &key, QString *error);
+	bool saveScintillaCommandKeys(int scintillaId, int menuCmdId, const QVector<NppShortcutMapper::KeyStroke> &keys, QString *error);
+	bool saveMapperMacro(int index, const QString &originalName, const QString &name, const NppShortcutMapper::KeyStroke &key, bool remove, QString *error);
+	bool saveMapperUserCommand(int index, const QString &originalName, const QString &name, const NppShortcutMapper::KeyStroke &key, bool remove, QString *error);
 
 	// Macro state of the original: one recorder for both views, the last
 	// recorded macro surviving until the next recording, and the named macros
@@ -2070,10 +2087,7 @@ void hostAddCommand(void *user, const char *menuPath, const char *title, const c
 	QMenu *menu = window->pluginsMenuFor(QString::fromUtf8(menuPath ? menuPath : ""));
 	if (!menu || !callback)
 		return;
-	auto *action = menu->addAction(QString::fromUtf8(title ? title : ""));
-	if (shortcut && *shortcut)
-		action->setShortcut(QKeySequence(QString::fromUtf8(shortcut)));
-	QObject::connect(action, &QAction::triggered, action, [callback, callbackData]() { callback(callbackData); });
+	window->addPluginCommand(menu, QString::fromUtf8(title ? title : ""), QString::fromUtf8(shortcut ? shortcut : ""), callback, callbackData);
 }
 
 void hostMessageBox(void *user, int warning, const char *title, const char *text)
@@ -2104,6 +2118,28 @@ void hostReplaceDocument(void *user, const char *text, intptr_t length)
 }
 
 } // namespace
+
+void PreviewWindow::addPluginCommand(QMenu *menu, const QString &title, const QString &shortcut,
+	void (*callback)(void *), void *callbackData)
+{
+	auto *action = menu->addAction(title);
+	PluginCommandInfo info;
+	info.moduleName = _loadingPluginModule;
+	info.internalID = _loadingPluginCommandIndex++;
+	info.title = title;
+	info.defaultShortcut = shortcut;
+	info.action = action;
+	const QString overrideKey = info.moduleName.toLower() + u'\n' + QString::number(info.internalID);
+	if (_pluginXmlOverrides.contains(overrideKey))
+	{
+		const QKeySequence sequence = _pluginXmlOverrides.value(overrideKey).sequence();
+		action->setShortcuts(sequence.isEmpty() ? QList<QKeySequence>() : QList<QKeySequence>{sequence});
+	}
+	else if (!shortcut.isEmpty())
+		action->setShortcut(QKeySequence(shortcut));
+	QObject::connect(action, &QAction::triggered, action, [callback, callbackData]() { callback(callbackData); });
+	_pluginCommands.append(info);
+}
 
 intptr_t PreviewWindow::pluginScintilla(unsigned int message, uintptr_t wParam, intptr_t lParam)
 {
@@ -2166,7 +2202,12 @@ void PreviewWindow::loadPlugins()
 			continue;
 		}
 		auto entryPoint = reinterpret_cast<NppPluginEntry>(dlsym(handle, "nppPluginEntry"));
-		if (!entryPoint || entryPoint(&host, this) != 0) {
+		_loadingPluginModule = entry.fileName();
+		_loadingPluginCommandIndex = 0;
+		const int entryResult = entryPoint ? entryPoint(&host, this) : -1;
+		_loadingPluginModule.clear();
+		_loadingPluginCommandIndex = 0;
+		if (!entryPoint || entryResult != 0) {
 			dlclose(handle);
 			continue;
 		}
@@ -2187,9 +2228,67 @@ void PreviewWindow::finishStartup()
 		addDocument(Source::Untitled);
 }
 
+void PreviewWindow::resetScintillaCommands()
+{
+	_scintillaCommands.clear();
+	for (const auto &def : NppShortcutMapper::defaultScintillaCommands())
+	{
+		ScintillaCommandState command;
+		command.scintillaId = def.scintillaId;
+		command.menuCmdId = def.menuCmdId;
+		command.name = def.name;
+		command.defaultKeys = def.defaultKeys;
+		command.keys = def.defaultKeys;
+		_scintillaCommands.append(command);
+	}
+}
+
+void PreviewWindow::applyScintillaKeys(DocumentPage *page)
+{
+	if (!page)
+		return;
+	if (_scintillaCommands.isEmpty())
+		resetScintillaCommands();
+	page->send(SCI_CLEARALLCMDKEYS, 0, 0);
+	// Notepad++ assigns in reverse order so the row closest to the top of the
+	// mapper wins when several rows share the same physical key.
+	for (int i = int(_scintillaCommands.size()) - 1; i >= 0; --i)
+	{
+		const auto &command = _scintillaCommands[i];
+		for (const auto &key : command.keys)
+			if (key.key)
+				page->send(SCI_ASSIGNCMDKEY, NppShortcutMapper::scintillaKeyDefinition(key), command.scintillaId);
+	}
+}
+
+void PreviewWindow::applyAllScintillaKeys()
+{
+	if (_scintillaCommands.isEmpty())
+		resetScintillaCommands();
+	for (auto *page : allPages())
+		applyScintillaKeys(page);
+	for (const auto &command : std::as_const(_scintillaCommands))
+	{
+		if (!command.menuCmdId || !_menus.command(command.menuCmdId)
+			|| _internalXmlOverrideIds.contains(command.menuCmdId))
+			continue;
+		if (NppShortcutMapper::sameShortcutSet(command.keys, command.defaultKeys))
+		{
+			_menus.clearShortcutOverride(command.menuCmdId);
+			continue;
+		}
+		QList<QKeySequence> sequences;
+		for (const auto &key : command.keys)
+			if (const QKeySequence sequence = key.sequence(); !sequence.isEmpty())
+				sequences.append(sequence);
+		_menus.setShortcutOverride(command.menuCmdId, sequences);
+	}
+}
+
 void PreviewWindow::preparePage(DocumentPage &page)
 {
 	styleEditor(page);
+	applyScintillaKeys(&page);
 	page.volatileFindNext = _menus.command(IDM_SEARCH_VOLATILE_FINDNEXT);
 	page.setMultiEditing(_preferences.value(multiSelectionKey, true).toBool(), _preferences.value(columnToMultiEditKey, true).toBool());
 	page.send(SCI_SETADDITIONALSELECTIONTYPING, true);
@@ -3230,6 +3329,7 @@ void PreviewWindow::addPreferencesMenu()
 		dialog.exec();
 		_preferencePage = categories->currentRow();
 	});
+	onCommand(IDM_SETTING_SHORTCUT_MAPPER, [this] { showShortcutMapper(); });
 }
 
 bool PreviewWindow::confirmSaveAll()
@@ -3762,19 +3862,17 @@ void PreviewWindow::rebuildMacroMenu()
 	(void)tail;
 }
 
-// Saves one named macro into shortcuts.xml under the same instance lock as
-// the user commands: merge into the CURRENT confirmed on-disk document, keep
-// every foreign section and every existing key binding untouched, refuse a
-// corrupted or unvalidated file. The XML format is exactly insertMacro of
-// the original: a <Macro> element with the key attributes and one <Action>
-// per step, string payloads in the sParam attribute.
-bool PreviewWindow::saveMacroToShortcuts(const NamedMacro &macro, QString *errorOut)
+// Shared read-merge-write machinery of shortcuts.xml. Writers serialize on
+// the sidecar flock, merge into the CURRENT confirmed document, preserve all
+// unknown XML nodes/attributes/comments through QDomDocument, publish through
+// QSaveFile and atomically refresh the trust hash before releasing the lock.
+template <typename Edit>
+bool PreviewWindow::updateShortcutsXml(Edit &&edit, QString *errorOut)
 {
 	const QString profileDirectory = QFileInfo(_preferences.fileName()).absolutePath();
 	const QString path = profileDirectory + QStringLiteral("/shortcuts.xml");
-	QString error;
 	const auto refuse = [&](const QString &key) {
-		error = NppUiLanguage::port(key.toLatin1().constData());
+		const QString error = NppUiLanguage::port(key.toLatin1().constData());
 		if (errorOut)
 			*errorOut = error;
 		return false;
@@ -3819,59 +3917,66 @@ bool PreviewWindow::saveMacroToShortcuts(const NamedMacro &macro, QString *error
 		if (trusted.isEmpty() || trusted != hash)
 			return refuse(QStringLiteral("run.save-unvalidated"));
 	}
-	auto root = doc.documentElement();
-	QDomElement section = root.firstChildElement(QStringLiteral("Macros"));
-	if (section.isNull())
-	{
-		section = doc.createElement(QStringLiteral("Macros"));
-		root.appendChild(section);
-	}
-	auto node = doc.createElement(QStringLiteral("Macro"));
-	node.setAttribute(QStringLiteral("name"), macro.name);
-	node.setAttribute(QStringLiteral("Ctrl"), boolYesNo(macro.ctrl));
-	node.setAttribute(QStringLiteral("Alt"), boolYesNo(macro.alt));
-	node.setAttribute(QStringLiteral("Shift"), boolYesNo(macro.shift));
-	node.setAttribute(QStringLiteral("Key"), macro.key);
-	for (const NppMacro::Step &step : macro.steps)
-	{
-		auto action = doc.createElement(QStringLiteral("Action"));
-		action.setAttribute(QStringLiteral("type"), step.type);
-		action.setAttribute(QStringLiteral("message"), step.message);
-		action.setAttribute(QStringLiteral("wParam"), QString::number(step.wParam));
-		// recordedMacroStep of the original zeroes the numeric lParam of string
-		// steps: the in-memory value is a process address and must never be
-		// written as portable data. Numeric lengths are meaningless for these
-		// messages — playback takes exactly the saved sParam bytes.
-		action.setAttribute(QStringLiteral("lParam"), step.type == 1 ? QStringLiteral("0") : QString::number(step.lParam));
-		// insertMacro of the original writes sParam unconditionally — string
-		// payloads matter for type 1 (Scintilla text) and type 3 alike (the
-		// 1601/1602 find/replace strings of a saved search command).
-		if (step.type == 1 || step.type == 3)
-			action.setAttribute(QStringLiteral("sParam"), QString::fromUtf8(step.sParam));
-		node.appendChild(action);
-	}
-	section.appendChild(node);
-	// Atomic publication exactly like the user-command save: QSaveFile stages
-	// the content and commit() either renames the complete file or leaves the
-	// old bytes entirely untouched — a short write, a full disk or a rename
-	// failure can never truncate the user's shortcuts.xml.
+	if (!edit(doc))
+		return false;
 	QSaveFile out(path);
 	if (!out.open(QIODevice::WriteOnly))
 		return refuse(QStringLiteral("run.save-write"));
-	const QByteArray bytes = serializeShortcutsXml(doc, exists ? current : QByteArray());
+	const QByteArray bytes = serializeShortcutsXml(doc, current);
 	if (out.write(bytes) != bytes.size())
 		return refuse(QStringLiteral("run.save-write"));
 	if (!out.commit())
 		return refuse(QStringLiteral("run.save-write"));
-	// The written content is known by construction — ours, extended over
-	// exactly the confirmed bytes. The baseline and the trust hash are
-	// flushed before the flock is released, so another instance never sees
-	// the new file without its confirmation.
 	_shortcutsBaseline = QString::fromLatin1(QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex());
 	_shortcutsLoadExisted = true;
 	_preferences.setValue(QStringLiteral("run/shortcutsTrustedHash"), _shortcutsBaseline);
 	_preferences.sync();
 	return true;
+}
+
+// Saves one named macro into shortcuts.xml under the same instance lock as
+// the user commands: merge into the CURRENT confirmed on-disk document, keep
+// every foreign section and every existing key binding untouched, refuse a
+// corrupted or unvalidated file. The XML format is exactly insertMacro of
+// the original: a <Macro> element with the key attributes and one <Action>
+// per step, string payloads in the sParam attribute.
+bool PreviewWindow::saveMacroToShortcuts(const NamedMacro &macro, QString *errorOut)
+{
+	return updateShortcutsXml([&](QDomDocument &doc) {
+		auto root = doc.documentElement();
+		QDomElement section = root.firstChildElement(QStringLiteral("Macros"));
+		if (section.isNull())
+		{
+			section = doc.createElement(QStringLiteral("Macros"));
+			root.appendChild(section);
+		}
+		auto node = doc.createElement(QStringLiteral("Macro"));
+		node.setAttribute(QStringLiteral("name"), macro.name);
+		node.setAttribute(QStringLiteral("Ctrl"), boolYesNo(macro.ctrl));
+		node.setAttribute(QStringLiteral("Alt"), boolYesNo(macro.alt));
+		node.setAttribute(QStringLiteral("Shift"), boolYesNo(macro.shift));
+		node.setAttribute(QStringLiteral("Key"), macro.key);
+		for (const NppMacro::Step &step : macro.steps)
+		{
+			auto action = doc.createElement(QStringLiteral("Action"));
+			action.setAttribute(QStringLiteral("type"), step.type);
+			action.setAttribute(QStringLiteral("message"), step.message);
+			action.setAttribute(QStringLiteral("wParam"), QString::number(step.wParam));
+			// recordedMacroStep of the original zeroes the numeric lParam of string
+			// steps: the in-memory value is a process address and must never be
+			// written as portable data. Numeric lengths are meaningless for these
+			// messages — playback takes exactly the saved sParam bytes.
+			action.setAttribute(QStringLiteral("lParam"), step.type == 1 ? QStringLiteral("0") : QString::number(step.lParam));
+			// insertMacro of the original writes sParam unconditionally — string
+			// payloads matter for type 1 (Scintilla text) and type 3 alike (the
+			// 1601/1602 find/replace strings of a saved search command).
+			if (step.type == 1 || step.type == 3)
+				action.setAttribute(QStringLiteral("sParam"), QString::fromUtf8(step.sParam));
+			node.appendChild(action);
+		}
+		section.appendChild(node);
+		return true;
+	}, errorOut);
 }
 
 // The "Save current recorded macro" dialog of the original: a name and an
@@ -5056,6 +5161,21 @@ void PreviewWindow::loadUserCommands()
 	_shortcutsLoadAttempted = true;
 	const QString path = QFileInfo(_preferences.fileName()).absolutePath() + QStringLiteral("/shortcuts.xml");
 	_userCommands.clear();
+	for (const int id : std::as_const(_internalXmlOverrideIds))
+		_menus.clearShortcutOverride(id);
+	_internalXmlOverrideIds.clear();
+	_pluginXmlOverrides.clear();
+	for (const auto &plugin : std::as_const(_pluginCommands))
+	{
+		if (!plugin.action)
+			continue;
+		if (plugin.defaultShortcut.isEmpty())
+			plugin.action->setShortcuts({});
+		else
+			plugin.action->setShortcut(QKeySequence(plugin.defaultShortcut));
+	}
+	resetScintillaCommands();
+	applyAllScintillaKeys();
 	_shortcutsBaseline.clear();
 	_shortcutsLoadExisted = false;
 	QFile file(path);
@@ -5075,6 +5195,81 @@ void PreviewWindow::loadUserCommands()
 	const auto root = doc.documentElement();
 	if (root.isNull() || root.tagName() != QStringLiteral("NotepadPlus"))
 		return;
+
+	const auto strokeOf = [](const QDomElement &node) {
+		NppShortcutMapper::KeyStroke key;
+		key.ctrl = node.attribute(QStringLiteral("Ctrl")) == QStringLiteral("yes");
+		key.alt = node.attribute(QStringLiteral("Alt")) == QStringLiteral("yes");
+		key.shift = node.attribute(QStringLiteral("Shift")) == QStringLiteral("yes");
+		key.key = node.attribute(QStringLiteral("Key")).toInt();
+		if (!key.key)
+			key.ctrl = key.alt = key.shift = false;
+		return key;
+	};
+
+	const auto internal = root.firstChildElement(QStringLiteral("InternalCommands"));
+	for (auto node = internal.firstChildElement(QStringLiteral("Shortcut")); !node.isNull();
+		node = node.nextSiblingElement(QStringLiteral("Shortcut")))
+	{
+		const int id = node.attribute(QStringLiteral("id")).toInt();
+		if (!id || !_menus.command(id))
+			continue;
+		const auto key = strokeOf(node);
+		QList<QKeySequence> sequences;
+		if (const QKeySequence sequence = key.sequence(); !sequence.isEmpty())
+			sequences.append(sequence);
+		_menus.setShortcutOverride(id, sequences);
+		if (!_internalXmlOverrideIds.contains(id))
+			_internalXmlOverrideIds.append(id);
+	}
+
+	const auto plugins = root.firstChildElement(QStringLiteral("PluginCommands"));
+	for (auto node = plugins.firstChildElement(QStringLiteral("PluginCommand")); !node.isNull();
+		node = node.nextSiblingElement(QStringLiteral("PluginCommand")))
+	{
+		const QString moduleName = node.attribute(QStringLiteral("moduleName"));
+		const int internalID = node.attribute(QStringLiteral("internalID"), QStringLiteral("-1")).toInt();
+		if (moduleName.isEmpty() || internalID < 0)
+			continue;
+		const auto key = strokeOf(node);
+		const QString lookup = moduleName.toLower() + u'\n' + QString::number(internalID);
+		_pluginXmlOverrides.insert(lookup, key);
+		for (const auto &plugin : _pluginCommands)
+		{
+			if (!plugin.action || plugin.internalID != internalID || plugin.moduleName.compare(moduleName, Qt::CaseInsensitive) != 0)
+				continue;
+			const QKeySequence sequence = key.sequence();
+			plugin.action->setShortcuts(sequence.isEmpty() ? QList<QKeySequence>() : QList<QKeySequence>{sequence});
+		}
+	}
+
+	const auto scintillaKeys = root.firstChildElement(QStringLiteral("ScintillaKeys"));
+	for (auto child = scintillaKeys.firstChildElement(); !child.isNull(); child = child.nextSiblingElement())
+	{
+		if (child.tagName() != QStringLiteral("ScintillaKey") && child.tagName() != QStringLiteral("ScintKey"))
+			continue;
+		const int scintillaId = child.attribute(QStringLiteral("ScintID"), QStringLiteral("-1")).toInt();
+		const int menuCmdId = child.attribute(QStringLiteral("menuCmdID"), QStringLiteral("-1")).toInt();
+		for (auto &command : _scintillaCommands)
+		{
+			if (command.scintillaId != scintillaId || command.menuCmdId != menuCmdId)
+				continue;
+			command.keys.clear();
+			const auto first = strokeOf(child);
+			if (first.key)
+				command.keys.append(first);
+			for (auto next = child.firstChildElement(QStringLiteral("NextKey")); !next.isNull();
+				next = next.nextSiblingElement(QStringLiteral("NextKey")))
+			{
+				const auto key = strokeOf(next);
+				if (key.key)
+					command.keys.append(key);
+			}
+			break;
+		}
+	}
+	applyAllScintillaKeys();
+
 	for (auto section = root.firstChildElement(QStringLiteral("UserDefinedCommands")); !section.isNull(); section = QDomElement())
 	{
 		for (auto node = section.firstChildElement(QStringLiteral("Command")); !node.isNull();
@@ -5215,120 +5410,449 @@ void PreviewWindow::executeUserCommand(const QString &name)
 //  - the file existed when this instance read it and has since been removed.
 bool PreviewWindow::saveUserCommands(const RunUserCommand &newCommand, QString *errorOut)
 {
-	const QString profileDirectory = QFileInfo(_preferences.fileName()).absolutePath();
-	const QString path = profileDirectory + QStringLiteral("/shortcuts.xml");
-	QString error;
-	const auto refuse = [&](const QString &key) {
-		error = NppUiLanguage::port(key.toLatin1().constData());
-		if (errorOut)
-			*errorOut = error;
-		return false;
-	};
-
-	// Serialize writers of this profile across instances. The lock is held
-	// only for the read-merge-write sequence and never escaped by a refusal.
-	QFile lockFile(profileDirectory + QStringLiteral("/shortcuts.xml.lock"));
-	if (!lockFile.open(QIODevice::ReadWrite))
-		return refuse(QStringLiteral("run.save-write"));
-	const int lockFd = lockFile.handle();
-	if (lockFd < 0 || ::flock(lockFd, LOCK_EX) != 0)
-		return refuse(QStringLiteral("run.save-write"));
-	const auto unlock = qScopeGuard([lockFd] { if (lockFd >= 0) ::flock(lockFd, LOCK_UN); });
-
-	QFile file(path);
-	const bool exists = file.exists();
-	QByteArray current;
-	if (exists)
-	{
-		if (!file.open(QIODevice::ReadOnly))
-			return refuse(QStringLiteral("run.save-read"));
-		current = file.readAll();
-		file.close();
-	}
-
-	QDomDocument doc;
-	if (!exists)
-	{
-		// A file this instance saw before is never recreated — its removal
-		// was somebody else's decision. First creation in a genuinely absent
-		// file is the normal case and proceeds.
-		if (_shortcutsLoadExisted || !_shortcutsBaseline.isEmpty())
-			return refuse(QStringLiteral("run.save-removed"));
-		doc.appendChild(doc.createProcessingInstruction(QStringLiteral("xml"), QStringLiteral("version=\"1.0\" encoding=\"UTF-8\"")));
-		doc.appendChild(doc.createElement(QStringLiteral("NotepadPlus")));
-	}
-	else
-	{
-		bool parsedOk = false;
-		doc = parseShortcutsXml(current, &parsedOk);
-		if (!parsedOk)
-			return refuse(QStringLiteral("run.save-corrupt"));
-		const auto rootTag = doc.documentElement().tagName();
-		if (rootTag != QStringLiteral("NotepadPlus"))
-			return refuse(QStringLiteral("run.save-wrongroot"));
-		// The content we are about to extend must be the content the user
-		// confirmed. The trusted hash channel is shared per profile, so a
-		// file just written by another instance of this same profile is
-		// recognized and merged instead of refused.
-		const QString hash = QString::fromLatin1(QCryptographicHash::hash(current, QCryptographicHash::Sha256).toHex());
-		// The trusted hash is read fresh from disk inside the lock: it is the
-		// cross-instance channel, and a cached QSettings would never see the
-		// confirmation another process just wrote.
-		const QSettings freshSettings(_preferences.fileName(), QSettings::IniFormat);
-		const QString trusted = freshSettings.value(QStringLiteral("run/shortcutsTrustedHash")).toString();
-		if (trusted.isEmpty() || trusted != hash)
-			return refuse(QStringLiteral("run.save-unvalidated"));
-	}
-
-	auto root = doc.documentElement();
-	QDomElement section = root.firstChildElement(QStringLiteral("UserDefinedCommands"));
-	if (section.isNull())
-	{
-		section = doc.createElement(QStringLiteral("UserDefinedCommands"));
-		root.appendChild(section);
-	}
-	// Only the one command the user just asked to save joins the confirmed
-	// document. Anything the user renamed, edited or deleted in this version
-	// (in another instance, then confirmed) must NOT be resurrected from this
-	// instance's stale in-memory copy.
-	bool present = false;
-	for (auto node = section.firstChildElement(QStringLiteral("Command")); !node.isNull();
-		node = node.nextSiblingElement(QStringLiteral("Command")))
-	{
-		if (node.attribute(QStringLiteral("name")) == newCommand.name && node.text() == newCommand.cmdline)
+	return updateShortcutsXml([&](QDomDocument &doc) {
+		auto root = doc.documentElement();
+		QDomElement section = root.firstChildElement(QStringLiteral("UserDefinedCommands"));
+		if (section.isNull())
 		{
-			present = true;
-			break;
+			section = doc.createElement(QStringLiteral("UserDefinedCommands"));
+			root.appendChild(section);
+		}
+		// Only the one command the user just asked to save joins the confirmed
+		// document. Anything renamed, edited or deleted in this version must not
+		// be resurrected from this instance's stale in-memory copy.
+		bool present = false;
+		for (auto node = section.firstChildElement(QStringLiteral("Command")); !node.isNull();
+			node = node.nextSiblingElement(QStringLiteral("Command")))
+		{
+			if (node.attribute(QStringLiteral("name")) == newCommand.name && node.text() == newCommand.cmdline)
+			{
+				present = true;
+				break;
+			}
+		}
+		if (!present)
+		{
+			auto node = doc.createElement(QStringLiteral("Command"));
+			node.setAttribute(QStringLiteral("name"), newCommand.name);
+			node.setAttribute(QStringLiteral("Ctrl"), boolYesNo(newCommand.ctrl));
+			node.setAttribute(QStringLiteral("Alt"), boolYesNo(newCommand.alt));
+			node.setAttribute(QStringLiteral("Shift"), boolYesNo(newCommand.shift));
+			node.setAttribute(QStringLiteral("Key"), newCommand.key);
+			node.appendChild(doc.createTextNode(newCommand.cmdline));
+			section.appendChild(node);
+		}
+		return true;
+	}, errorOut);
+}
+
+bool PreviewWindow::saveInternalCommandShortcut(int id, const NppShortcutMapper::KeyStroke &key, QString *error)
+{
+	return updateShortcutsXml([&](QDomDocument &doc) {
+		auto root = doc.documentElement();
+		auto section = root.firstChildElement(QStringLiteral("InternalCommands"));
+		if (section.isNull())
+		{
+			section = doc.createElement(QStringLiteral("InternalCommands"));
+			root.appendChild(section);
+		}
+		QDomElement node;
+		for (auto candidate = section.firstChildElement(QStringLiteral("Shortcut")); !candidate.isNull();
+			candidate = candidate.nextSiblingElement(QStringLiteral("Shortcut")))
+			if (candidate.attribute(QStringLiteral("id")).toInt() == id)
+			{
+				node = candidate;
+				break;
+			}
+		if (node.isNull())
+		{
+			node = doc.createElement(QStringLiteral("Shortcut"));
+			section.appendChild(node);
+		}
+		node.setAttribute(QStringLiteral("id"), id);
+		node.setAttribute(QStringLiteral("Ctrl"), boolYesNo(key.ctrl));
+		node.setAttribute(QStringLiteral("Alt"), boolYesNo(key.alt));
+		node.setAttribute(QStringLiteral("Shift"), boolYesNo(key.shift));
+		node.setAttribute(QStringLiteral("Key"), key.key);
+		return true;
+	}, error);
+}
+
+bool PreviewWindow::savePluginCommandShortcut(const QString &moduleName, int internalID,
+	const NppShortcutMapper::KeyStroke &key, QString *error)
+{
+	return updateShortcutsXml([&](QDomDocument &doc) {
+		auto root = doc.documentElement();
+		auto section = root.firstChildElement(QStringLiteral("PluginCommands"));
+		if (section.isNull())
+		{
+			section = doc.createElement(QStringLiteral("PluginCommands"));
+			root.appendChild(section);
+		}
+		QDomElement node;
+		for (auto candidate = section.firstChildElement(QStringLiteral("PluginCommand")); !candidate.isNull();
+			candidate = candidate.nextSiblingElement(QStringLiteral("PluginCommand")))
+			if (candidate.attribute(QStringLiteral("moduleName")).compare(moduleName, Qt::CaseInsensitive) == 0
+				&& candidate.attribute(QStringLiteral("internalID")).toInt() == internalID)
+			{
+				node = candidate;
+				break;
+			}
+		if (node.isNull())
+		{
+			node = doc.createElement(QStringLiteral("PluginCommand"));
+			section.appendChild(node);
+		}
+		node.setAttribute(QStringLiteral("moduleName"), moduleName);
+		node.setAttribute(QStringLiteral("internalID"), internalID);
+		node.setAttribute(QStringLiteral("Ctrl"), boolYesNo(key.ctrl));
+		node.setAttribute(QStringLiteral("Alt"), boolYesNo(key.alt));
+		node.setAttribute(QStringLiteral("Shift"), boolYesNo(key.shift));
+		node.setAttribute(QStringLiteral("Key"), key.key);
+		return true;
+	}, error);
+}
+
+bool PreviewWindow::saveScintillaCommandKeys(int scintillaId, int menuCmdId,
+	const QVector<NppShortcutMapper::KeyStroke> &keys, QString *error)
+{
+	return updateShortcutsXml([&](QDomDocument &doc) {
+		auto root = doc.documentElement();
+		auto section = root.firstChildElement(QStringLiteral("ScintillaKeys"));
+		if (section.isNull())
+		{
+			section = doc.createElement(QStringLiteral("ScintillaKeys"));
+			root.appendChild(section);
+		}
+		QDomElement node;
+		for (auto candidate = section.firstChildElement(); !candidate.isNull(); candidate = candidate.nextSiblingElement())
+		{
+			if ((candidate.tagName() == QStringLiteral("ScintillaKey") || candidate.tagName() == QStringLiteral("ScintKey"))
+				&& candidate.attribute(QStringLiteral("ScintID")).toInt() == scintillaId
+				&& candidate.attribute(QStringLiteral("menuCmdID")).toInt() == menuCmdId)
+			{
+				node = candidate;
+				break;
+			}
+		}
+		if (!node.isNull() && node.tagName() != QStringLiteral("ScintillaKey"))
+		{
+			section.removeChild(node);
+			node = QDomElement();
+		}
+		if (node.isNull())
+		{
+			node = doc.createElement(QStringLiteral("ScintillaKey"));
+			section.appendChild(node);
+		}
+		node.setAttribute(QStringLiteral("ScintID"), scintillaId);
+		node.setAttribute(QStringLiteral("menuCmdID"), menuCmdId);
+		for (auto child = node.firstChildElement(QStringLiteral("NextKey")); !child.isNull();)
+		{
+			const auto next = child.nextSiblingElement(QStringLiteral("NextKey"));
+			node.removeChild(child);
+			child = next;
+		}
+		const auto write = [](QDomElement target, const NppShortcutMapper::KeyStroke &key) {
+			target.setAttribute(QStringLiteral("Ctrl"), boolYesNo(key.ctrl));
+			target.setAttribute(QStringLiteral("Alt"), boolYesNo(key.alt));
+			target.setAttribute(QStringLiteral("Shift"), boolYesNo(key.shift));
+			target.setAttribute(QStringLiteral("Key"), key.key);
+		};
+		write(node, keys.value(0));
+		for (int i = 1; i < keys.size(); ++i)
+		{
+			auto next = doc.createElement(QStringLiteral("NextKey"));
+			write(next, keys[i]);
+			node.appendChild(next);
+		}
+		return true;
+	}, error);
+}
+
+bool PreviewWindow::saveMapperMacro(int index, const QString &originalName, const QString &name,
+	const NppShortcutMapper::KeyStroke &key, bool remove, QString *error)
+{
+	(void)index;
+	return updateShortcutsXml([&](QDomDocument &doc) {
+		auto root = doc.documentElement();
+		auto section = root.firstChildElement(QStringLiteral("Macros"));
+		if (section.isNull())
+		{
+			if (remove)
+				return true;
+			section = doc.createElement(QStringLiteral("Macros"));
+			root.appendChild(section);
+		}
+		for (auto node = section.firstChildElement(QStringLiteral("Macro")); !node.isNull();
+			node = node.nextSiblingElement(QStringLiteral("Macro")))
+		{
+			if (node.attribute(QStringLiteral("name")) != originalName)
+				continue;
+			if (remove)
+			{
+				section.removeChild(node);
+				return true;
+			}
+			node.setAttribute(QStringLiteral("name"), name);
+			node.setAttribute(QStringLiteral("Ctrl"), boolYesNo(key.ctrl));
+			node.setAttribute(QStringLiteral("Alt"), boolYesNo(key.alt));
+			node.setAttribute(QStringLiteral("Shift"), boolYesNo(key.shift));
+			node.setAttribute(QStringLiteral("Key"), key.key);
+			return true;
+		}
+		return true;
+	}, error);
+}
+
+bool PreviewWindow::saveMapperUserCommand(int index, const QString &originalName, const QString &name,
+	const NppShortcutMapper::KeyStroke &key, bool remove, QString *error)
+{
+	(void)index;
+	return updateShortcutsXml([&](QDomDocument &doc) {
+		auto root = doc.documentElement();
+		auto section = root.firstChildElement(QStringLiteral("UserDefinedCommands"));
+		if (section.isNull())
+		{
+			if (remove)
+				return true;
+			section = doc.createElement(QStringLiteral("UserDefinedCommands"));
+			root.appendChild(section);
+		}
+		for (auto node = section.firstChildElement(QStringLiteral("Command")); !node.isNull();
+			node = node.nextSiblingElement(QStringLiteral("Command")))
+		{
+			if (node.attribute(QStringLiteral("name")) != originalName)
+				continue;
+			if (remove)
+			{
+				section.removeChild(node);
+				return true;
+			}
+			node.setAttribute(QStringLiteral("name"), name);
+			node.setAttribute(QStringLiteral("Ctrl"), boolYesNo(key.ctrl));
+			node.setAttribute(QStringLiteral("Alt"), boolYesNo(key.alt));
+			node.setAttribute(QStringLiteral("Shift"), boolYesNo(key.shift));
+			node.setAttribute(QStringLiteral("Key"), key.key);
+			return true;
+		}
+		return true;
+	}, error);
+}
+
+QVector<NppShortcutMapper::Item> PreviewWindow::shortcutMapperItems() const
+{
+	using NppShortcutMapper::Item;
+	using NppShortcutMapper::Kind;
+	QVector<Item> result;
+	int index = 0;
+	for (const auto &command : _menus.commandInfos())
+	{
+		Item item;
+		item.kind = Kind::MainMenu;
+		item.id = command.id;
+		item.index = index++;
+		item.name = NppUiLanguage::dialog("ShortcutMapper/MainCommandNames", command.id, command.name);
+		item.category = command.category;
+		for (const auto &sequence : command.bindings)
+		{
+			const auto key = NppShortcutMapper::strokeFromSequence(sequence);
+			if (key.key)
+				item.keys.append(key);
+		}
+		result.append(item);
+	}
+	index = 0;
+	for (const auto &macro : _namedMacros)
+	{
+		Item item;
+		item.kind = Kind::Macro;
+		item.id = index;
+		item.index = index++;
+		item.name = macro.name;
+		if (macro.key)
+			item.keys.append({macro.ctrl, macro.alt, macro.shift, macro.key});
+		result.append(item);
+	}
+	index = 0;
+	for (const auto &command : _userCommands)
+	{
+		Item item;
+		item.kind = Kind::RunCommand;
+		item.id = index;
+		item.index = index++;
+		item.name = command.name;
+		if (command.key)
+			item.keys.append({command.ctrl, command.alt, command.shift, command.key});
+		result.append(item);
+	}
+	index = 0;
+	for (const auto &plugin : _pluginCommands)
+	{
+		Item item;
+		item.kind = Kind::PluginCommand;
+		item.id = plugin.internalID;
+		item.index = index++;
+		item.name = plugin.title;
+		item.category = plugin.moduleName;
+		item.moduleName = plugin.moduleName;
+		if (plugin.action && !plugin.action->shortcut().isEmpty())
+		{
+			const auto key = NppShortcutMapper::strokeFromSequence(plugin.action->shortcut());
+			if (key.key)
+				item.keys.append(key);
+		}
+		result.append(item);
+	}
+	index = 0;
+	for (const auto &command : _scintillaCommands)
+	{
+		Item item;
+		item.kind = Kind::ScintillaCommand;
+		item.id = command.scintillaId;
+		item.subId = command.menuCmdId;
+		item.index = index++;
+		item.name = command.name;
+		item.keys = command.keys;
+		result.append(item);
+	}
+	return result;
+}
+
+bool PreviewWindow::applyShortcutMapperItem(const NppShortcutMapper::Item &original,
+	const NppShortcutMapper::Item &edited, QString *error)
+{
+	using NppShortcutMapper::Kind;
+	const auto key = edited.keys.value(0);
+	switch (original.kind)
+	{
+		case Kind::MainMenu:
+		{
+			if (!saveInternalCommandShortcut(original.id, key, error))
+				return false;
+			QList<QKeySequence> sequences;
+			if (const QKeySequence sequence = key.sequence(); !sequence.isEmpty())
+				sequences.append(sequence);
+			_menus.setShortcutOverride(original.id, sequences);
+			if (!_internalXmlOverrideIds.contains(original.id))
+				_internalXmlOverrideIds.append(original.id);
+			return true;
+		}
+		case Kind::Macro:
+		{
+			const int index = original.id;
+			if (index < 0 || index >= _namedMacros.size() || edited.name.trimmed().isEmpty())
+				return false;
+			if (!saveMapperMacro(index, original.name, edited.name.trimmed(), key, false, error))
+				return false;
+			_namedMacros[index].name = edited.name.trimmed();
+			_namedMacros[index].ctrl = key.ctrl;
+			_namedMacros[index].alt = key.alt;
+			_namedMacros[index].shift = key.shift;
+			_namedMacros[index].key = key.key;
+			rebuildMacroMenu();
+			updateMacroState();
+			return true;
+		}
+		case Kind::RunCommand:
+		{
+			const int index = original.id;
+			if (index < 0 || index >= _userCommands.size() || edited.name.trimmed().isEmpty())
+				return false;
+			if (!saveMapperUserCommand(index, original.name, edited.name.trimmed(), key, false, error))
+				return false;
+			_userCommands[index].name = edited.name.trimmed();
+			_userCommands[index].ctrl = key.ctrl;
+			_userCommands[index].alt = key.alt;
+			_userCommands[index].shift = key.shift;
+			_userCommands[index].key = key.key;
+			rebuildRunMenu();
+			return true;
+		}
+		case Kind::PluginCommand:
+		{
+			for (const auto &plugin : _pluginCommands)
+			{
+				if (plugin.internalID != original.id || plugin.moduleName.compare(original.moduleName, Qt::CaseInsensitive) != 0)
+					continue;
+				if (!savePluginCommandShortcut(plugin.moduleName, plugin.internalID, key, error))
+					return false;
+				const QKeySequence sequence = key.sequence();
+				if (plugin.action)
+					plugin.action->setShortcuts(sequence.isEmpty() ? QList<QKeySequence>() : QList<QKeySequence>{sequence});
+				_pluginXmlOverrides.insert(plugin.moduleName.toLower() + u'\n' + QString::number(plugin.internalID), key);
+				return true;
+			}
+			return false;
+		}
+		case Kind::ScintillaCommand:
+		{
+			for (auto &command : _scintillaCommands)
+			{
+				if (command.scintillaId != original.id || command.menuCmdId != original.subId)
+					continue;
+				if (!saveScintillaCommandKeys(command.scintillaId, command.menuCmdId, edited.keys, error))
+					return false;
+				command.keys = edited.keys;
+				applyAllScintillaKeys();
+				return true;
+			}
+			return false;
 		}
 	}
-	if (!present)
+	return false;
+}
+
+bool PreviewWindow::deleteShortcutMapperItem(const NppShortcutMapper::Item &item, QString *error)
+{
+	using NppShortcutMapper::Kind;
+	const int index = item.id;
+	if (item.kind == Kind::Macro)
 	{
-		auto node = doc.createElement(QStringLiteral("Command"));
-		node.setAttribute(QStringLiteral("name"), newCommand.name);
-		node.setAttribute(QStringLiteral("Ctrl"), boolYesNo(newCommand.ctrl));
-		node.setAttribute(QStringLiteral("Alt"), boolYesNo(newCommand.alt));
-		node.setAttribute(QStringLiteral("Shift"), boolYesNo(newCommand.shift));
-		node.setAttribute(QStringLiteral("Key"), newCommand.key);
-		node.appendChild(doc.createTextNode(newCommand.cmdline));
-		section.appendChild(node);
+		if (index < 0 || index >= _namedMacros.size())
+			return false;
+		if (!saveMapperMacro(index, item.name, item.name, {}, true, error))
+			return false;
+		if (auto *action = _namedMacros[index].action)
+		{
+			if (_macroMenu)
+				_macroMenu->removeAction(action);
+			removeAction(action);
+			delete action;
+			_namedMacros[index].action = nullptr;
+		}
+		_namedMacros.removeAt(index);
+		rebuildMacroMenu();
+		updateMacroState();
+		return true;
 	}
-	QSaveFile out(path);
-	if (!out.open(QIODevice::WriteOnly))
-		return refuse(QStringLiteral("run.save-write"));
-	const QByteArray bytes = serializeShortcutsXml(doc, current);
-	if (out.write(bytes) != bytes.size())
-		return refuse(QStringLiteral("run.save-write"));
-	if (!out.commit())
-		return refuse(QStringLiteral("run.save-write"));
-	// What this instance writes is known content by construction: it is either
-	// fully ours or an extension of exactly the user-confirmed bytes.
-	_shortcutsBaseline = QString::fromLatin1(QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex());
-	_shortcutsLoadExisted = true;
-	_preferences.setValue(QStringLiteral("run/shortcutsTrustedHash"), _shortcutsBaseline);
-	// Flush inside the lock: the xml write and the trust confirmation become
-	// one ordered sequence other instances can rely on.
-	_preferences.sync();
-	return true;
+	if (item.kind == Kind::RunCommand)
+	{
+		if (index < 0 || index >= _userCommands.size())
+			return false;
+		if (!saveMapperUserCommand(index, item.name, item.name, {}, true, error))
+			return false;
+		_userCommands.removeAt(index);
+		rebuildRunMenu();
+		return true;
+	}
+	return false;
+}
+
+void PreviewWindow::showShortcutMapper()
+{
+	if (!_shortcutsLoadAttempted)
+		loadUserCommands();
+	NppShortcutMapper::Hooks hooks;
+	hooks.items = [this] { return shortcutMapperItems(); };
+	hooks.apply = [this](const NppShortcutMapper::Item &original, const NppShortcutMapper::Item &edited, QString *error) {
+		return applyShortcutMapperItem(original, edited, error);
+	};
+	hooks.remove = [this](const NppShortcutMapper::Item &item, QString *error) {
+		return deleteShortcutMapperItem(item, error);
+	};
+	NppShortcutMapper::ShortcutMapperDialog dialog(hooks, this);
+	dialog.exec();
 }
 
 // The user commands live in the Run menu after the Validate entry, exactly
