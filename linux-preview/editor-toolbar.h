@@ -39,7 +39,23 @@ public:
 			action->setToolTip(label);
 			addAction(action);
 			if (auto *button = qobject_cast<QToolButton *>(widgetForAction(action)))
+			{
 				button->setAccessibleName(label);
+				if (entry.command == IDM_VIEW_ALL_CHARACTERS)
+				{
+					auto *menu = new QMenu(button);
+					menu->setObjectName(QStringLiteral("showSymbolDropdown"));
+					for (int id : {IDM_VIEW_TAB_SPACE, IDM_VIEW_EOL, IDM_VIEW_NPC, IDM_VIEW_NPC_CCUNIEOL, 0, IDM_VIEW_ALL_CHARACTERS})
+					{
+						if (!id)
+							menu->addSeparator();
+						else if (auto *sub = menus.command(id))
+							menu->addAction(sub);
+					}
+					button->setMenu(menu);
+					button->setPopupMode(QToolButton::MenuButtonPopup);
+				}
+			}
 		}
 		updateIcons();
 	}

@@ -82,6 +82,16 @@ int main(int argc, char **argv)
 	QTest::mouseClick(wrapButton, Qt::LeftButton);
 	require(!wrap->isChecked(), "toolbar toggles the same checked menu action");
 
+	auto *allChars = menus.command(IDM_VIEW_ALL_CHARACTERS);
+	auto *allCharsBtn = qobject_cast<QToolButton *>(bar->widgetForAction(allChars));
+	require(allCharsBtn && allCharsBtn->popupMode() == QToolButton::MenuButtonPopup && allCharsBtn->menu(),
+		"Show All Characters button has upstream dropdown menu");
+	const QList<int> expectedDropdown{IDM_VIEW_TAB_SPACE, IDM_VIEW_EOL, IDM_VIEW_NPC, IDM_VIEW_NPC_CCUNIEOL, 0, IDM_VIEW_ALL_CHARACTERS};
+	QList<int> actualDropdown;
+	for (auto *item : allCharsBtn->menu()->actions())
+		actualDropdown.append(item->isSeparator() ? 0 : item->data().toInt());
+	require(actualDropdown == expectedDropdown, "Show All Characters dropdown lists the 5 upstream symbol toggles");
+
 	auto *create = menus.command(IDM_FILE_NEW);
 	auto light = create->icon().pixmap(16).toImage();
 	require(light.pixelColor(0, 0).alpha() == 0, "classic BMP background blends into the toolbar");

@@ -71,12 +71,13 @@ public:
 		void paintEvent(QPaintEvent *) override
 		{
 			QPainter painter(this);
-			// Upstream frosts the whole canvas and fills the zone with the
-			// focus colour; the window itself is 50/256 opaque there.
-			painter.fillRect(rect(), QColor(255, 255, 255, 190));
+			// Keep the miniature text crisp and readable: use only a subtle tint
+			// outside the focus zone (upstream sets layered window alpha 50/256)
+			// and highlight the visible viewport slice clearly.
+			painter.fillRect(rect(), QColor(255, 255, 255, 20));
 			if (_lower > _higher)
 			{
-				painter.fillRect(QRect(0, _higher, width(), _lower - _higher), QColor(255, 128, 0, 120));
+				painter.fillRect(QRect(0, _higher, width(), _lower - _higher), QColor(255, 128, 0, 80));
 				painter.setPen(QColor(255, 128, 0, 220));
 				painter.drawLine(0, _higher, width(), _higher);
 				painter.drawLine(0, _lower - 1, width(), _lower - 1);
@@ -104,7 +105,7 @@ public:
 		auto *layout = new QVBoxLayout(_body);
 		layout->setContentsMargins(0, 0, 0, 0);
 		_map = new ScintillaEditBase(_body);
-		_map->send(SCI_SETZOOM, -10);
+		_map->send(SCI_SETZOOM, -8);
 		_map->send(SCI_SETVSCROLLBAR, 0);
 		_map->send(SCI_SETHSCROLLBAR, 0);
 		_map->send(SCI_SETMODEVENTMASK, 0);
