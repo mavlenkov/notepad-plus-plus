@@ -885,6 +885,15 @@ EOFSM
     done
     exit 0
 fi
+if [[ $probe == compareplus ]]; then
+    for lang in english russian; do
+        export XDG_CONFIG_HOME="$case_dir/cmp-$lang"
+        mkdir -m 700 -p "$XDG_CONFIG_HOME"
+        timeout 30s "${probe_env[@]}" LC_ALL=C.UTF-8 NPP_UI_LANGUAGE="$lang" \
+            "$preview/work/npp-linux-preview" -nosession second.txt unicode.txt
+    done
+    exit 0
+fi
 if [[ $probe == mimetools || $probe == converter || $probe == jsontools || $probe == nppexport ]]; then
     for lang in english russian; do
         export XDG_CONFIG_HOME="$case_dir/$probe-$lang"

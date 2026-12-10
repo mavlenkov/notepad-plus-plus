@@ -172,6 +172,14 @@ cp -f -- "$repo/PowerEditor/installer/functionList/"*.xml "$work/functionList/"
         mv -- "$export_plugin.new" "$export_plugin"
     fi
 
+    cmp_plugin="$work/plugins/compareplus/compareplus.so"
+    cmp_source="$preview/plugins/compareplus/compareplus-plugin.cpp"
+    if [[ -f "$cmp_source" ]] && { [[ ! -f "$cmp_plugin" ]] || [[ "$cmp_source" -nt "$cmp_plugin" ]] || [[ "$preview/plugin-api.h" -nt "$cmp_plugin" ]]; }; then
+        mkdir -p "$work/plugins/compareplus"
+        c++ -std=c++17 -O2 -Wall -Wextra -fPIC -shared -DSCINTILLA_QT=1 -I"$repo/scintilla/qt/ScintillaEditBase" -I"$repo/scintilla/include" -I"$repo/scintilla/src" $(pkg-config --cflags Qt6Widgets) "$cmp_source" -L"$engines" -lScintillaEditBase $(pkg-config --libs Qt6Widgets) -Wl,--enable-new-dtags,-rpath,'$ORIGIN/../../engines' -o "$cmp_plugin.new"
+        mv -- "$cmp_plugin.new" "$cmp_plugin"
+    fi
+
     binary="$work/npp-linux-preview"
     if [[ ! -x "$binary" || "$preview/main.rs" -nt "$binary" || "$preview/sort_lines.rs" -nt "$binary" || "$preview/summary.rs" -nt "$binary" || "$preview/search_results.rs" -nt "$binary" || "$preview/encoding.rs" -nt "$binary" || "$preview/search.rs" -nt "$binary" || "$preview/пример.rs" -nt "$binary" ||
         "$preview/legacy.rs" -nt "$binary" || "$work/legacy-tables.rs" -nt "$binary" || "$work/version.rs" -nt "$binary" || ! -s "$work/version.rs" ||

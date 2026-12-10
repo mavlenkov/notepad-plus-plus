@@ -89,6 +89,7 @@ python3 -B "$preview/tests/run-native-lifecycle.py"
 "$preview/tests/documents.sh" converter
 "$preview/tests/documents.sh" jsontools
 "$preview/tests/documents.sh" nppexport
+"$preview/tests/documents.sh" compareplus
 "$preview/tests/documents.sh" tab-context
 "$preview/tests/documents.sh" manual-session
 python3 -B "$preview/tests/menu-audit.py" --check

@@ -135,6 +135,7 @@ def install_isolated(tarball, root):
                      "plugins/converter/converter.so",
                      "plugins/jsontools/jsontools.so",
                      "plugins/nppexport/nppexport.so",
+                     "plugins/compareplus/compareplus.so",
                      "functionList/cpp.xml", "functionList/python.xml", "functionList/overrideMap.xml"):
         assert (libdir / required).exists(), f"runtime file installed: {required}"
     assert (target / "share/applications/notepad-plus-plus.desktop").exists()
