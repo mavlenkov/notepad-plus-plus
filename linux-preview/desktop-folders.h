@@ -48,6 +48,37 @@ inline void revealFile(const QString &absoluteFile, QObject *context, std::funct
 	});
 }
 
+inline void openFolder(const QString &absoluteDir, QObject *context, std::function<void()> onError)
+{
+	const QFileInfo directory(absoluteDir);
+	if (!context || !directory.isAbsolute() || absoluteDir.contains(QChar::Null) || !directory.isDir())
+	{
+		if (context && onError)
+			onError();
+		return;
+	}
+	const auto openFallback = [absoluteDir, onError] {
+		if ((!QFileInfo(absoluteDir).isDir() || !QDesktopServices::openUrl(QUrl::fromLocalFile(absoluteDir))) && onError)
+			onError();
+	};
+	auto bus = QDBusConnection::sessionBus();
+	if (!bus.isConnected())
+	{
+		openFallback();
+		return;
+	}
+	auto message = QDBusMessage::createMethodCall(QStringLiteral("org.freedesktop.FileManager1"),
+		QStringLiteral("/org/freedesktop/FileManager1"), QStringLiteral("org.freedesktop.FileManager1"), QStringLiteral("ShowFolders"));
+	message << QStringList{QUrl::fromLocalFile(absoluteDir).toString(QUrl::FullyEncoded)} << QString();
+	auto *watcher = new QDBusPendingCallWatcher(bus.asyncCall(message), context);
+	QObject::connect(watcher, &QDBusPendingCallWatcher::finished, context, [openFallback](QDBusPendingCallWatcher *finished) {
+		const QDBusPendingReply<> reply = *finished;
+		finished->deleteLater();
+		if (reply.isError())
+			openFallback();
+	});
+}
+
 namespace detail
 {
 inline QString terminalProgram(const QString &name)

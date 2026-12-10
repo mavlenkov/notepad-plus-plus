@@ -17,6 +17,7 @@
 #include <QMenu>
 #include <QMessageBox>
 #include <QMenuBar>
+#include <QStandardPaths>
 #include <QTabBar>
 #include <QTabWidget>
 #include <QTextBrowser>
@@ -58,24 +59,29 @@ class FileManager final : public QDBusVirtualObject
 {
 public:
 	QStringList calls;
+	QStringList folderCalls;
 	bool reject = false;
 
 	QString introspect(const QString &) const override
 	{
-		return QStringLiteral("<interface name='org.freedesktop.FileManager1'><method name='ShowItems'>"
-			"<arg type='as' direction='in'/><arg type='s' direction='in'/></method></interface>");
+		return QStringLiteral("<interface name='org.freedesktop.FileManager1'>"
+			"<method name='ShowItems'><arg type='as' direction='in'/><arg type='s' direction='in'/></method>"
+			"<method name='ShowFolders'><arg type='as' direction='in'/><arg type='s' direction='in'/></method>"
+			"</interface>");
 	}
 
 	bool handleMessage(const QDBusMessage &message, const QDBusConnection &connection) override
 	{
 		if (message.interface() != service)
 			return false;
-		check(message.path() == dbusPath && message.member() == "ShowItems" && message.signature() == "ass",
-			"expected FileManager1.ShowItems with an array of URLs and a startup ID");
+		const bool isItems = message.member() == "ShowItems";
+		const bool isFolders = message.member() == "ShowFolders";
+		check(message.path() == dbusPath && (isItems || isFolders) && message.signature() == "ass",
+			"expected FileManager1.ShowItems/ShowFolders with an array of URLs and a startup ID");
 		const auto args = message.arguments();
 		const auto uris = qdbus_cast<QStringList>(args.at(0));
-		check(uris.size() == 1 && args.at(1).toString().isEmpty(), "each request selects just the active file");
-		calls.append(uris.first());
+		check(uris.size() == 1 && args.at(1).toString().isEmpty(), "each request passes a single target URI");
+		(isFolders ? folderCalls : calls).append(uris.first());
 		const auto reply = reject ? message.createErrorReply(QDBusError::Failed, "test file manager declined") : message.createReply();
 		check(connection.send(reply), "reply on isolated file manager bus");
 		return true;
@@ -226,14 +232,34 @@ void verify(QMainWindow &window, QTabWidget &main, QTabWidget &sub)
 	waitFor([&] { return readBytes(qEnvironmentVariable("NPP_TEST_TERMINAL_LOG")) == expectedPowerShell; },
 		"tab PowerShell forwards to the same document command");
 
+	auto &pluginsDir = command(window, IDM_SETTING_OPENPLUGINSDIR);
+	check(pluginsDir.isEnabled() && plain(pluginsDir.text()) == label("Open Plugins Folder...", "Открыть папку плагинов..."),
+		"Plugins / Open Plugins Folder... is localized and enabled");
+	const QString expectedPluginsDir = QStandardPaths::writableLocation(QStandardPaths::AppConfigLocation) + QStringLiteral("/plugins");
+	QDir(expectedPluginsDir).removeRecursively();
+	check(!QFileInfo::exists(expectedPluginsDir), "user plugins directory does not exist before trigger");
+	pluginsDir.trigger();
+	waitFor([&] { return manager.folderCalls.size() == 1; }, "Open Plugins Folder reaches FileManager1.ShowFolders");
+	check(QFileInfo(expectedPluginsDir).isDir()
+		&& manager.folderCalls.last() == QUrl::fromLocalFile(expectedPluginsDir).toString(QUrl::FullyEncoded),
+		"Open Plugins Folder creates the user plugins directory and passes its URI to ShowFolders");
+
 	manager.reject = true;
+	pluginsDir.trigger();
+	waitFor([&] { return fallbacks.size() == 1; }, "Open Plugins Folder falls back to QDesktopServices on D-Bus error");
+	check(manager.folderCalls.size() == 2 && fallbacks.last() == QUrl::fromLocalFile(expectedPluginsDir),
+		"fallback opens the exact user plugins directory");
 	reveal.trigger();
-	waitFor([&] { return fallbacks.size() == 1; }, "a D-Bus error falls back to the containing folder");
+	waitFor([&] { return fallbacks.size() == 2; }, "a D-Bus error falls back to the containing folder");
 	check(manager.calls.size() == 3 && manager.calls.last() == uri && fallbacks.last().toLocalFile() == parent, "rejected file selection opens only its parent");
 	check(server.unregisterService(service), "simulate a desktop without FileManager1");
 	reveal.trigger();
-	waitFor([&] { return fallbacks.size() == 2; }, "an absent file manager service also reaches the fallback");
+	waitFor([&] { return fallbacks.size() == 3; }, "an absent file manager service also reaches the fallback");
 	check(fallbacks.last() == QUrl::fromLocalFile(parent) && manager.calls.size() == 3, "both fallback paths agree");
+	pluginsDir.trigger();
+	waitFor([&] { return fallbacks.size() == 4; }, "Open Plugins Folder also falls back when FileManager1 is absent");
+	check(fallbacks.last() == QUrl::fromLocalFile(expectedPluginsDir) && manager.folderCalls.size() == 2,
+		"Open Plugins Folder fallback works without FileManager1");
 
 	const auto hold = source + ".held";
 	check(QFile::rename(source, hold), "external source temporarily unavailable");

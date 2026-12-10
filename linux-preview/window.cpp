@@ -822,6 +822,8 @@ public:
 	DocumentPage *currentDocumentPublic() const { return currentDocument(); }
 	void setDocumentLanguagePublic(DocumentPage *page, int id) { if (setDocumentLanguage(page, id, true)) updateActiveInfo(page); }
 	void loadPlugins();
+	QString userPluginsDirectory() const;
+	void openPluginsFolder();
 	QMenu *pluginsMenuFor(const QString &path);
 	intptr_t pluginScintilla(unsigned int message, uintptr_t wParam, intptr_t lParam);
 	intptr_t pluginDocumentText(char *buffer, intptr_t capacity);
@@ -2174,6 +2176,25 @@ void PreviewWindow::pluginReplaceDocument(const char *text, intptr_t length)
 	page->send(SCI_SETANCHOR, 0, 0);
 }
 
+QString PreviewWindow::userPluginsDirectory() const
+{
+	return QStandardPaths::writableLocation(QStandardPaths::AppConfigLocation) + QStringLiteral("/plugins");
+}
+
+void PreviewWindow::openPluginsFolder()
+{
+	const QString directory = userPluginsDirectory();
+	const auto failed = [this, directory] {
+		showFileError(NppUiLanguage::commandCaption(IDM_SETTING_OPENPLUGINSDIR), NppUiLanguage::port("file.folder-open-failed"), directory);
+	};
+	if (directory.isEmpty() || !QDir().mkpath(directory))
+	{
+		failed();
+		return;
+	}
+	NppDesktopFolders::openFolder(directory, this, failed);
+}
+
 void PreviewWindow::loadPlugins()
 {
 	pluginWindow = this;
@@ -2186,7 +2207,7 @@ void PreviewWindow::loadPlugins()
 	// Plugins are loaded from two roots, like Notepad++ ships some plugins next to the
 	// executable and installs others per user: the user config plugins directory plus
 	// the plugins directory beside the binary (the preview build drops modules there).
-	QStringList roots{QStandardPaths::writableLocation(QStandardPaths::AppConfigLocation) + QStringLiteral("/plugins"),
+	QStringList roots{userPluginsDirectory(),
 		QCoreApplication::applicationDirPath() + QStringLiteral("/plugins")};
 	QSet<QString> loaded;
 	for (const QString &base : roots)
@@ -3330,6 +3351,7 @@ void PreviewWindow::addPreferencesMenu()
 		_preferencePage = categories->currentRow();
 	});
 	onCommand(IDM_SETTING_SHORTCUT_MAPPER, [this] { showShortcutMapper(); });
+	onCommand(IDM_SETTING_OPENPLUGINSDIR, [this] { openPluginsFolder(); });
 }
 
 bool PreviewWindow::confirmSaveAll()
