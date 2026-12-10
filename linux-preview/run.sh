@@ -156,6 +156,14 @@ cp -f -- "$repo/PowerEditor/installer/functionList/"*.xml "$work/functionList/"
         mv -- "$conv_plugin.new" "$conv_plugin"
     fi
 
+    json_plugin="$work/plugins/jsontools/jsontools.so"
+    json_source="$preview/plugins/jsontools/jsontools-plugin.cpp"
+    if [[ -f "$json_source" ]] && { [[ ! -f "$json_plugin" ]] || [[ "$json_source" -nt "$json_plugin" ]] || [[ "$preview/plugin-api.h" -nt "$json_plugin" ]]; }; then
+        mkdir -p "$work/plugins/jsontools"
+        c++ -std=c++17 -O2 -Wall -Wextra -fPIC -shared -I"$repo/scintilla/include" $(pkg-config --cflags Qt6Widgets) "$json_source" $(pkg-config --libs Qt6Widgets) -o "$json_plugin.new"
+        mv -- "$json_plugin.new" "$json_plugin"
+    fi
+
     binary="$work/npp-linux-preview"
     if [[ ! -x "$binary" || "$preview/main.rs" -nt "$binary" || "$preview/sort_lines.rs" -nt "$binary" || "$preview/summary.rs" -nt "$binary" || "$preview/search_results.rs" -nt "$binary" || "$preview/encoding.rs" -nt "$binary" || "$preview/search.rs" -nt "$binary" || "$preview/пример.rs" -nt "$binary" ||
         "$preview/legacy.rs" -nt "$binary" || "$work/legacy-tables.rs" -nt "$binary" || "$work/version.rs" -nt "$binary" || ! -s "$work/version.rs" ||

@@ -50,7 +50,7 @@ cd "$scratch/tree/linux-preview"
 echo "== assembling package layout"
 root="$scratch/package/$name"
 lib="$root/lib/notepad-plus-plus"
-mkdir -p -- "$lib/engines" "$lib/plugins/xmltools" "$lib/plugins/mimetools" "$lib/plugins/converter" "$root/bin" \
+mkdir -p -- "$lib/engines" "$lib/plugins/xmltools" "$lib/plugins/mimetools" "$lib/plugins/converter" "$lib/plugins/jsontools" "$root/bin" \
 	"$root/share/applications" "$root/share/icons/hicolor" \
 	"$root/share/doc/notepad-plus-plus" "$root/share/mime/packages"
 work="$scratch/tree/linux-preview/work"
@@ -72,6 +72,7 @@ install -m 0755 "$work/plugins/xmltools/xmltools.so" "$lib/plugins/xmltools/xmlt
 install -m 0644 "$scratch/tree/linux-preview/plugins/xmltools/LICENSE" "$lib/plugins/xmltools/LICENSE"
 install -m 0755 "$work/plugins/mimetools/mimetools.so" "$lib/plugins/mimetools/mimetools.so"
 install -m 0755 "$work/plugins/converter/converter.so" "$lib/plugins/converter/converter.so"
+install -m 0755 "$work/plugins/jsontools/jsontools.so" "$lib/plugins/jsontools/jsontools.so"
 ln -sfn "../lib/notepad-plus-plus/npp-linux-preview" "$root/bin/notepad-plus-plus"
 
 # The application icon ships inside PowerEditor as a multi-size .ico with
