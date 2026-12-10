@@ -148,6 +148,14 @@ cp -f -- "$repo/PowerEditor/installer/functionList/"*.xml "$work/functionList/"
         mv -- "$mime_plugin.new" "$mime_plugin"
     fi
 
+    conv_plugin="$work/plugins/converter/converter.so"
+    conv_source="$preview/plugins/converter/converter-plugin.cpp"
+    if [[ -f "$conv_source" ]] && { [[ ! -f "$conv_plugin" ]] || [[ "$conv_source" -nt "$conv_plugin" ]] || [[ "$preview/plugin-api.h" -nt "$conv_plugin" ]]; }; then
+        mkdir -p "$work/plugins/converter"
+        c++ -std=c++17 -O2 -Wall -Wextra -fPIC -shared -I"$repo/scintilla/include" $(pkg-config --cflags Qt6Widgets) "$conv_source" $(pkg-config --libs Qt6Widgets) -o "$conv_plugin.new"
+        mv -- "$conv_plugin.new" "$conv_plugin"
+    fi
+
     binary="$work/npp-linux-preview"
     if [[ ! -x "$binary" || "$preview/main.rs" -nt "$binary" || "$preview/sort_lines.rs" -nt "$binary" || "$preview/summary.rs" -nt "$binary" || "$preview/search_results.rs" -nt "$binary" || "$preview/encoding.rs" -nt "$binary" || "$preview/search.rs" -nt "$binary" || "$preview/пример.rs" -nt "$binary" ||
         "$preview/legacy.rs" -nt "$binary" || "$work/legacy-tables.rs" -nt "$binary" || "$work/version.rs" -nt "$binary" || ! -s "$work/version.rs" ||

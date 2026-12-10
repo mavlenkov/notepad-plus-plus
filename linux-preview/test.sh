@@ -86,6 +86,7 @@ python3 -B "$preview/tests/run-native-lifecycle.py"
 "$preview/tests/documents.sh" user-defined-languages
 "$preview/tests/documents.sh" shortcut-mapper
 "$preview/tests/documents.sh" mimetools
+"$preview/tests/documents.sh" converter
 "$preview/tests/documents.sh" tab-context
 "$preview/tests/documents.sh" manual-session
 python3 -B "$preview/tests/menu-audit.py" --check

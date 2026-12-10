@@ -132,6 +132,7 @@ def install_isolated(tarball, root):
                      "engines/libScintillaEditBase.so.5", "engines/liblexilla.so",
                      "plugins/xmltools/xmltools.so", "plugins/xmltools/LICENSE",
                      "plugins/mimetools/mimetools.so",
+                     "plugins/converter/converter.so",
                      "functionList/cpp.xml", "functionList/python.xml", "functionList/overrideMap.xml"):
         assert (libdir / required).exists(), f"runtime file installed: {required}"
     assert (target / "share/applications/notepad-plus-plus.desktop").exists()
