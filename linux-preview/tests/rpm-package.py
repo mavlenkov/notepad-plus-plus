@@ -324,14 +324,15 @@ def run_namespace(old_rpm, new_rpm, scratch):
     hostusr_ns = NS + "/host-usr"
     # Payload paths of the package itself, per merged root: the private layer
     # owns them — they are never mirrored from the host (see symlink_merge).
-    listing = subprocess.run(["rpm", "-qpl", str(old_rpm)], capture_output=True, text=True)
-    assert listing.returncode == 0, f"cannot list the package payload: {listing.stderr}"
     payload_roots = ("/usr/bin", "/usr/lib64", "/usr/share")
     exclusions = {root: set() for root in payload_roots}
-    for path in listing.stdout.split():
-        for root in payload_roots:
-            if path.startswith(root + "/"):
-                exclusions[root].add(tuple(Path(path).relative_to(root).parts))
+    for pkg in (old_rpm, new_rpm):
+        listing = subprocess.run(["rpm", "-qpl", str(pkg)], capture_output=True, text=True)
+        assert listing.returncode == 0, f"cannot list the package payload: {listing.stderr}"
+        for path in listing.stdout.split():
+            for root in payload_roots:
+                if path.startswith(root + "/"):
+                    exclusions[root].add(tuple(Path(path).relative_to(root).parts))
     merges = {
         "/usr/bin": symlink_merge("/usr/bin", scratch, hostusr_ns,
                                   chains=[("x86_64-alt-linux",)] if Path("/usr/bin/x86_64-alt-linux").is_dir() else [],
@@ -339,7 +340,7 @@ def run_namespace(old_rpm, new_rpm, scratch):
         "/usr/lib64": symlink_merge("/usr/lib64", scratch, hostusr_ns, exclude=exclusions["/usr/lib64"]),
         "/usr/share": symlink_merge("/usr/share", scratch, hostusr_ns, chains=[
             ("applications",),
-            ("icons", "hicolor", "256x256", "apps"),
+            *[("icons", "hicolor", f"{s}x{s}", "apps") for s in (16, 32, 48, 64, 128, 256)],
             ("mime", "packages"),
             ("doc",),
         ], exclude=exclusions["/usr/share"]),
