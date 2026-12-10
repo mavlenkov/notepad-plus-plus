@@ -885,7 +885,7 @@ EOFSM
     done
     exit 0
 fi
-if [[ $probe == mimetools || $probe == converter || $probe == jsontools ]]; then
+if [[ $probe == mimetools || $probe == converter || $probe == jsontools || $probe == nppexport ]]; then
     for lang in english russian; do
         export XDG_CONFIG_HOME="$case_dir/$probe-$lang"
         mkdir -m 700 -p "$XDG_CONFIG_HOME"

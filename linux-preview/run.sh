@@ -164,6 +164,14 @@ cp -f -- "$repo/PowerEditor/installer/functionList/"*.xml "$work/functionList/"
         mv -- "$json_plugin.new" "$json_plugin"
     fi
 
+    export_plugin="$work/plugins/nppexport/nppexport.so"
+    export_source="$preview/plugins/nppexport/nppexport-plugin.cpp"
+    if [[ -f "$export_source" ]] && { [[ ! -f "$export_plugin" ]] || [[ "$export_source" -nt "$export_plugin" ]] || [[ "$preview/plugin-api.h" -nt "$export_plugin" ]]; }; then
+        mkdir -p "$work/plugins/nppexport"
+        c++ -std=c++17 -O2 -Wall -Wextra -fPIC -shared -I"$repo/scintilla/include" $(pkg-config --cflags Qt6Widgets) "$export_source" $(pkg-config --libs Qt6Widgets) -o "$export_plugin.new"
+        mv -- "$export_plugin.new" "$export_plugin"
+    fi
+
     binary="$work/npp-linux-preview"
     if [[ ! -x "$binary" || "$preview/main.rs" -nt "$binary" || "$preview/sort_lines.rs" -nt "$binary" || "$preview/summary.rs" -nt "$binary" || "$preview/search_results.rs" -nt "$binary" || "$preview/encoding.rs" -nt "$binary" || "$preview/search.rs" -nt "$binary" || "$preview/пример.rs" -nt "$binary" ||
         "$preview/legacy.rs" -nt "$binary" || "$work/legacy-tables.rs" -nt "$binary" || "$work/version.rs" -nt "$binary" || ! -s "$work/version.rs" ||
