@@ -51,7 +51,7 @@ echo "== assembling package layout"
 root="$scratch/package/$name"
 lib="$root/lib/notepad-plus-plus"
 mkdir -p -- "$lib/engines" "$lib/plugins/xmltools" "$root/bin" \
-	"$root/share/applications" "$root/share/icons/hicolor/256x256/apps" \
+	"$root/share/applications" "$root/share/icons/hicolor" \
 	"$root/share/doc/notepad-plus-plus" "$root/share/mime/packages"
 work="$scratch/tree/linux-preview/work"
 install -m 0755 "$work/npp-linux-preview" "$lib/npp-linux-preview"
@@ -72,23 +72,61 @@ install -m 0755 "$work/plugins/xmltools/xmltools.so" "$lib/plugins/xmltools/xmlt
 install -m 0644 "$scratch/tree/linux-preview/plugins/xmltools/LICENSE" "$lib/plugins/xmltools/LICENSE"
 ln -sfn "../lib/notepad-plus-plus/npp-linux-preview" "$root/bin/notepad-plus-plus"
 
-# The application icon ships inside PowerEditor as a multi-size .ico; the 256px
-# image is a PNG stream, extract it for the freedesktop theme.
-python3 - "$scratch/tree/PowerEditor/src/icons/npp.ico" "$root/share/icons/hicolor/256x256/apps/notepad-plus-plus.png" <<'PYEOF'
-import struct, sys
+# The application icon ships inside PowerEditor as a multi-size .ico with
+# dedicated artwork per size (e.g. crisp N++ at 32px vs full chameleon at 256px).
+# Extract all 32-bit layers into the freedesktop hicolor theme so desktops never
+# downscale the detailed 256px image into small taskbar/menu slots.
+python3 - "$scratch/tree/PowerEditor/src/icons/npp.ico" "$root/share/icons/hicolor" <<'PYEOF'
+import os, struct, sys, zlib
+
+def png_chunk(tag, payload):
+    return struct.pack('>I', len(payload)) + tag + payload + struct.pack('>I', zlib.crc32(tag + payload) & 0xffffffff)
+
+def dib32_to_png(chunk, width, height):
+    hdr_size = struct.unpack_from('<I', chunk, 0)[0]
+    bpp, compression = struct.unpack_from('<HI', chunk, 14)
+    if hdr_size < 40 or bpp != 32 or compression != 0:
+        return None
+    row_bytes = width * 4
+    px_offset = hdr_size
+    if len(chunk) < px_offset + row_bytes * height:
+        return None
+    raw = bytearray()
+    for y in range(height - 1, -1, -1):
+        raw.append(0)
+        start = px_offset + y * row_bytes
+        row = chunk[start:start + row_bytes]
+        for x in range(0, row_bytes, 4):
+            b, g, r, a = row[x], row[x + 1], row[x + 2], row[x + 3]
+            raw.extend((r, g, b, a))
+    ihdr = struct.pack('>IIBBBBB', width, height, 8, 6, 0, 0, 0)
+    return b'\x89PNG\r\n\x1a\n' + png_chunk(b'IHDR', ihdr) + png_chunk(b'IDAT', zlib.compress(bytes(raw), 9)) + png_chunk(b'IEND', b'')
+
 data = open(sys.argv[1], 'rb').read()
-count = struct.unpack('<H', data[4:6])[0]
-best = None
+out_root = sys.argv[2]
+count = struct.unpack_from('<H', data, 4)[0]
+extracted = {}
 for i in range(count):
-    e = data[6+i*16:6+i*16+16]
-    size, offset = struct.unpack('<I', e[8:12])[0], struct.unpack('<I', e[12:16])[0]
-    width = e[0] or 256
-    if data[offset:offset+4] == b'\x89PNG' and (best is None or width > best[0]):
-        best = (width, offset, size)
-if best is None:
-    raise SystemExit('no PNG image inside npp.ico')
-with open(sys.argv[2], 'wb') as out:
-    out.write(data[best[1]:best[1]+best[2]])
+    w, h, _colors, _res, _planes, bpp, size, offset = struct.unpack_from('<BBBBHHII', data, 6 + i * 16)
+    w = 256 if w == 0 else w
+    h = 256 if h == 0 else h
+    if w != h or bpp < 32:
+        continue
+    chunk = data[offset:offset + size]
+    if chunk[:8] == b'\x89PNG\r\n\x1a\n':
+        png = chunk
+    else:
+        png = dib32_to_png(chunk, w, h)
+    if png is not None:
+        extracted[w] = png
+
+for expected in (16, 32, 48, 64, 128, 256):
+    if expected not in extracted:
+        raise SystemExit(f'missing {expected}x{expected} 32-bit layer in npp.ico')
+    dst_dir = os.path.join(out_root, f'{expected}x{expected}', 'apps')
+    os.makedirs(dst_dir, exist_ok=True)
+    with open(os.path.join(dst_dir, 'notepad-plus-plus.png'), 'wb') as out:
+        out.write(extracted[expected])
 PYEOF
 
 install -m 0644 "$scratch/tree/linux-preview/packaging/notepad-plus-plus.desktop" "$root/share/applications/notepad-plus-plus.desktop"

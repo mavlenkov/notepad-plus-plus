@@ -48,6 +48,7 @@
 #include <QGroupBox>
 #include <QHBoxLayout>
 #include <QIcon>
+#include <QImageReader>
 #include <QInputDialog>
 #include <QKeyEvent>
 #include <QLabel>
@@ -9331,7 +9332,27 @@ extern "C" int open_window(int argc, char **argv, TrackEdit track, EditorGone ed
 	QTranslator qtBase;
 	if (!locale.isEmpty() && qtBase.load(QLocale(locale), "qtbase", "_", QLibraryInfo::path(QLibraryInfo::TranslationsPath)))
 		app.installTranslator(&qtBase);
-	app.setWindowIcon(QIcon(":/app/npp.ico"));
+	auto loadAppIcon = []() {
+		QImageReader reader(QStringLiteral(":/app/npp.ico"));
+		QMap<int, QImage> best;
+		const int count = reader.imageCount();
+		for (int i = 0; i < count; ++i)
+		{
+			if (!reader.jumpToImage(i))
+				continue;
+			QImage img = reader.read();
+			if (img.isNull() || img.width() != img.height())
+				continue;
+			const auto it = best.constFind(img.width());
+			if (it == best.constEnd() || img.depth() > it->depth())
+				best.insert(img.width(), img);
+		}
+		QIcon icon;
+		for (const QImage &img : std::as_const(best))
+			icon.addPixmap(QPixmap::fromImage(img));
+		return icon.isNull() ? QIcon(QStringLiteral(":/app/npp.ico")) : icon;
+	};
+	app.setWindowIcon(loadAppIcon());
 	PreviewWindow window(track, editorGone, forget, exportSpellings, load, restore, save, search, matches, stats, sort, fileLoader);
 	QStringList paths;
 	bool parseOptions = true, demo = false, noSession = false, openSession = false, monitor = false, foldersAsWorkspace = false;

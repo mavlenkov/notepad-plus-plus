@@ -134,7 +134,14 @@ def install_isolated(tarball, root):
                      "functionList/cpp.xml", "functionList/python.xml", "functionList/overrideMap.xml"):
         assert (libdir / required).exists(), f"runtime file installed: {required}"
     assert (target / "share/applications/notepad-plus-plus.desktop").exists()
-    assert (target / "share/icons/hicolor/256x256/apps/notepad-plus-plus.png").exists()
+    for sz in (16, 32, 48, 64, 128, 256):
+        icon = target / f"share/icons/hicolor/{sz}x{sz}/apps/notepad-plus-plus.png"
+        assert icon.exists(), f"missing {sz}x{sz} icon"
+        raw = icon.read_bytes()
+        assert raw[:8] == b"\x89PNG\r\n\x1a\n" and raw[12:16] == b"IHDR"
+        w, h = int.from_bytes(raw[16:20], "big"), int.from_bytes(raw[20:24], "big")
+        assert (w, h) == (sz, sz), f"icon {sz}x{sz} has dimensions {w}x{h}"
+        assert (icon.stat().st_mode & 0o777) == 0o644, oct(icon.stat().st_mode & 0o777)
     assert os.access(libdir / "npp-linux-preview", os.X_OK)
     for resource in (target / "share/applications/notepad-plus-plus.desktop",
                      libdir / "ui-languages.rcc"):
