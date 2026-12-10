@@ -1,55 +1,125 @@
-# Notepad++ for Linux (preview)
+# Notepad++ для Linux (неофициальный порт)
 
-This fork is developing an unofficial native Linux port of Notepad++. The Rust core handles file I/O, text encodings and search. The C++ interface uses Qt 6 and Scintilla, with Lexilla for syntax highlighting. The port follows the menus, keyboard shortcuts and translations of the original Windows editor.
+Неофициальный нативный порт редактора **Notepad++** для Linux (на базе upstream Notepad++ **8.9.9.1**, разработка ведётся в ветке `linux-port`).
 
-Linux development takes place on the `linux-port` branch in `linux-preview/`. To try the editor, run `./linux-preview/run.sh --demo` from the repository root. [Build and usage guide (Russian)](linux-preview/README.md) · [Porting status (Russian)](linux-preview/PORTING.md) · [Upstream Notepad++](https://github.com/notepad-plus-plus/notepad-plus-plus)
+Редактор сохраняет привычный интерфейс, структуру меню, сочетания клавиш, форматы конфигурационных файлов (`shortcuts.xml`, сессии, рабочие области) и переводы оригинального Notepad++, работая нативно в Linux (X11 и Wayland) без Wine.
 
-## About the upstream Windows editor
+---
 
-[![GitHub release](https://img.shields.io/github/release/notepad-plus-plus/notepad-plus-plus.svg)](https://github.com/notepad-plus-plus/notepad-plus-plus/releases/latest)&nbsp;&nbsp;&nbsp;&nbsp;[![Build Status](https://img.shields.io/github/actions/workflow/status/notepad-plus-plus/notepad-plus-plus/CI_build.yml)](https://github.com/notepad-plus-plus/notepad-plus-plus/actions/workflows/CI_build.yml)
-&nbsp;&nbsp;&nbsp;&nbsp;[![Join the discussions at https://community.notepad-plus-plus.org/](https://notepad-plus-plus.org/assets/images/NppCommunityBadge.svg)](https://community.notepad-plus-plus.org/)
+## Архитектура
 
-Notepad++ is a free (free as in both "free speech" and "free beer") source code
-editor and Notepad replacement that supports several programming languages and
-natural languages. Running in the MS Windows environment, its use is governed by
-[GPL License](LICENSE).
+- **Интерфейс (C++ / Qt 6)** — нативное окно, панели, диалоги, печать и интеграция с рабочим столом (KDE / freedesktop, X11 и Wayland).
+- **Редакторский движок (Scintilla + Lexilla + Boost.Regex)** — используется оригинальный стек редактирования, подсветки синтаксиса и регулярных выражений из upstream Notepad++.
+- **Ядро (Rust)** — чтение и запись файлов, работа с кодировками и конвертация, поиск и замена.
+- **Ресурсы и переводы** — меню, горячие клавиши и локализации берутся напрямую из ресурсов upstream Notepad++ (`PowerEditor/installer/nativeLang/`), дополненные переводами порта.
 
-See the [Notepad++ official site](https://notepad-plus-plus.org/) for more information.
+---
 
+## Что уже работает
 
-Notepad++ GPG Release Key
--------------------------
-_Since the release of version 7.6.5 Notepad++ is signed using GPG with the following key:_
+- **Вкладки и рабочее пространство**: закрепление и раскраска вкладок, две области редактирования (перенос и клонирование документа, синхронная прокрутка), отслеживание внешних изменений файла, режим мониторинга (`tail -f` / `-monitor`), история недавно закрытых файлов.
+- **Сессии и защита от потери данных**: автоматические снимки состояния и несохранённых черновиков, восстановление после аварийного завершения, ручное сохранение и загрузка XML-сессий (`-openSession`), запоминание недоступных файлов на съёмных носителях.
+- **Поиск и замена**: обычный, расширенный и Boost.Regex режимы, поиск и пакетная замена в файлах и в проектах, инкрементный поиск, 5 цветных стилей пометок, закладки.
+- **Кодировки и языки**: UTF-8/UTF-16 (с BOM и без), 46 региональных кодировок (включая Windows-1251, KOI8-R, CP866), автоопределение кодировки (`uchardet`), конвертация окончаний строк (LF / CRLF / CR), подсветка синтаксиса 90+ языков, пользовательские языки (UDL), свёртка кода, автодополнение и подсказки параметров.
+- **Редактирование**: генератор столбца (`Alt+C`), прямоугольное выделение и мультиредактирование, сортировка строк (лексикографическая, числовая, десятичная, локальная), операции с отступами, пробелами и регистром, переход к парной скобке (`Ctrl+B`).
+- **Панели**: «Папка как Проект», 3 «Проект-панели» (XML), «Список файлов», «Список функций» (Function List), «История буфера обмена», «Карта документа», «Таблица символов».
+- **Настройка и автоматизация**: запись, воспроизведение и сохранение макросов (`shortcuts.xml`), меню «Запуск» (`Run`), **Shortcut Mapper** (настройка горячих клавиш по 5 категориям с проверкой конфликтов), печать и параметры страницы.
+- **Плагины**: в комплект входит портированный плагин **XML Tools** (проверка синтаксиса, форматирование, XPath и др.).
 
-- **Signer:** Notepad++
-- **E-mail:** don.h@free.fr
-- **Key ID:** 0x8D84F46E
-- **Key fingerprint:** 14BC E436 2749 B2B5 1F8C 7122 6C42 9F1D 8D84 F46E
-- **Key type:** RSA 4096/4096
-- **Created:** 2019-03-11
-- **Expires:** 2027-03-13
+Актуальное покрытие команд главного меню и панелей: **362 из 369** (2 отложены осознанно — встроенный обновлятор WinGUp, 5 команд в работе), **100%** паритет структуры меню EN/RU.
 
-https://github.com/notepad-plus-plus/notepad-plus-plus/blob/master/nppGpgPub.asc
+---
 
+## Установка
 
-Supported OS
-------------
+Готовые сборки публикуются на странице [GitHub Releases](https://github.com/mavlenkov/notepad-plus-plus/releases).
 
-All the Windows systems still supported by Microsoft are supported by Notepad++. However, not all Notepad++ users can or want to use the newest system. Here is the [Supported systems information](SUPPORTED_SYSTEM.md) you may need in case you are one of them.
+### ALT Linux p11 (x86_64) — RPM
 
+```bash
+sudo rpm -Uvh notepad-plus-plus-*.x86_64.rpm
+notepad-plus-plus
+```
 
+Для удаления (настройки в `~/.config/notepad-plus-plus` сохраняются):
 
+```bash
+sudo rpm -e notepad-plus-plus
+```
 
-Build Notepad++
----------------
+### Portable-архив (Linux x86_64)
 
-Please follow [build guide](BUILD.md) to build Notepad++ from source.
+```bash
+# Проверка контрольной суммы
+sha256sum -c notepad-plus-plus-linux-x86_64-*.tar.xz.sha256
 
+# Распаковка и установка в ~/.local
+tar -xJf notepad-plus-plus-linux-x86_64-*.tar.xz
+cd notepad-plus-plus-linux-x86_64-*/
+./install.sh
 
-Contribution
-------------
+# Проверка
+~/.local/bin/notepad-plus-plus --version
+```
 
-Contributions are welcome. Be mindful of our [Contribution Rules](CONTRIBUTING.md) to increase the likelihood of your contribution getting accepted.
+Повторный запуск `./install.sh` новой версии поверх прежней обновляет файлы с сохранением настроек, сессий и черновиков. Для удаления используется `./uninstall.sh`.
 
-[Notepad++ Contributors](https://github.com/notepad-plus-plus/notepad-plus-plus/graphs/contributors)
+### Системные зависимости (runtime)
 
+- **Qt 6**: `Qt6Widgets`, `Qt6Gui`, `Qt6Core`, `Qt6DBus`, `Qt6Concurrent`, `Qt6Core5Compat`, `Qt6PrintSupport`
+- **GLib / GIO** (`libgio`), `libX11`
+- `shared-mime-info`, `xdg-utils` (для интеграции с рабочим столом)
+
+---
+
+## Сборка и запуск из исходников
+
+Из корня репозитория (ветка `linux-port`):
+
+```bash
+# Собрать и запустить
+./linux-preview/run.sh
+
+# Демонстрационный сеанс на тестовом файле
+./linux-preview/run.sh --demo
+
+# Только собрать без запуска
+./linux-preview/run.sh --build-only
+```
+
+### Сборка релизных пакетов
+
+```bash
+# Portable tarball + SHA-256 (в чистом клоне дерева)
+./linux-preview/packaging/build-package.sh
+
+# RPM для ALT p11 из собранного тарбола
+./linux-preview/packaging/fetch-rpmbuild.sh /tmp/rpmbuild-toolchain
+./linux-preview/packaging/build-rpm.sh \
+  linux-preview/work/packages/notepad-plus-plus-linux-x86_64-*.tar.xz \
+  /tmp/rpmbuild-toolchain
+```
+
+### Тесты
+
+```bash
+./linux-preview/test.sh
+```
+
+---
+
+## Документация
+
+- [Руководство пользователя](linux-preview/README.md) — подробное описание функций, горячих клавиш и режимов работы
+- [Статус портирования](linux-preview/PORTING.md) — детальная карта перенесённых и оставшихся возможностей
+- [Сверка покрытия меню](linux-preview/menu-coverage.md) — таблица команд относительно оригинального `Notepad_plus.rc`
+- [Установка и обновление portable-архива](linux-preview/packaging/INSTALL.md)
+- [Сборка и проверка RPM для ALT p11](linux-preview/packaging/RPM.md)
+
+---
+
+## Upstream и лицензия
+
+Проект основан на [Notepad++](https://github.com/notepad-plus-plus/notepad-plus-plus) и распространяется под лицензией **GPL-3.0** ([LICENSE](LICENSE)).
+
+Это независимый неофициальный форк для Linux. По вопросам и ошибкам Linux-порта создавайте issue в этом репозитории, а не в upstream Notepad++.
