@@ -9873,6 +9873,8 @@ extern "C" int open_window(int argc, char **argv, TrackEdit track, EditorGone ed
 	const auto platformLocale = locale.isEmpty() ? QStringLiteral("en_US") : QLocale(locale).name();
 	qputenv("LANGUAGE", platformLocale == "en_US" ? QByteArray("en_US") : platformLocale.toLatin1() + ":en_US");
 	QApplication app(argc, argv);
+	if (QGuiApplication::desktopFileName().isEmpty())
+		QGuiApplication::setDesktopFileName(QStringLiteral("notepad-plus-plus"));
 	QLocale::setDefault(regionalFormats);
 	app.setLayoutDirection(language.value("rtl").toBool() ? Qt::RightToLeft : Qt::LeftToRight);
 	QTranslator qtBase;
@@ -9898,7 +9900,7 @@ extern "C" int open_window(int argc, char **argv, TrackEdit track, EditorGone ed
 			icon.addPixmap(QPixmap::fromImage(img));
 		return icon.isNull() ? QIcon(QStringLiteral(":/app/npp.ico")) : icon;
 	};
-	app.setWindowIcon(loadAppIcon());
+	app.setWindowIcon(QIcon::fromTheme(QStringLiteral("notepad-plus-plus"), loadAppIcon()));
 	PreviewWindow window(track, editorGone, forget, exportSpellings, load, restore, save, search, matches, stats, sort, fileLoader);
 	QStringList paths;
 	bool parseOptions = true, demo = false, noSession = false, openSession = false, monitor = false, foldersAsWorkspace = false;

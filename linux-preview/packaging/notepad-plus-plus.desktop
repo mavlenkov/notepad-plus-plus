@@ -10,3 +10,4 @@ Categories=Utility;TextEditor;Development;
 MimeType=text/plain;application/xml;text/xml;application/x-notepad-plus-plus-workspace;
 Keywords=editor;text;code;
 StartupNotify=true
+StartupWMClass=npp-linux-preview
